@@ -832,7 +832,9 @@ def _split_history(live_shape="clean", size=4000):
 def test_the_budget_is_honoured_at_a_clean_boundary(archive):
     """The payload must actually fit the budget it was given."""
     msgs, head_len = _split_history("clean")
-    for budget in (600, 1200, 2000, 5000):
+    # The smallest budget must still admit the marker with its work notes
+    # (~520 tokens by design), so the sweep starts above that floor.
+    for budget in (1200, 2000, 5000):
         new, _, report = cc.fit_to_budget(msgs, budget_tokens=budget,
                                           head_len=head_len)
         assert report["compressed"] is True
@@ -840,7 +842,6 @@ def test_the_budget_is_honoured_at_a_clean_boundary(archive):
             f"budget {budget} not met: {cc.estimate_tokens(new)}")
         assert cc._pairs_ok(new)
         assert not cc._unanswered_calls(new)
-
 
 def test_a_tool_call_that_spans_the_boundary_stays_paired(archive):
     """
@@ -883,3 +884,111 @@ def test_the_compressed_payload_is_always_a_valid_request(archive):
                                          head_len=head_len)
             ok, why = _wire_is_valid(new)
             assert ok, f"{shape} @ {budget}: {why}"
+
+
+# ── Work notes ─────────────────────────────────────────────────────────────
+
+def _overflow_region(passes=2, size=3000):
+    """
+    A history whose passes overflow, holding every ingredient the work
+    notes must carry: the original prompt, a reasoning trace, tool calls
+    with a path argument, tool outputs and plain assistant progress prose.
+    ``size`` pads the payloads so the region is genuinely large.
+    """
+    filler = "detail " * (size // 7)
+    msgs = [system_msg()]
+    for i in range(passes):
+        msgs.append(user_msg(f"task {i}: fix the login bug in auth.py {filler}"))
+        msgs.append({
+            "role": "assistant",
+            "content": None,
+            "reasoning_content": (f"pass {i}: the token check runs before "
+                                  "refresh, so the stale token is reused"),
+            "tool_calls": [{
+                "id": f"n{i}",
+                "type": "function",
+                "function": {
+                    "name": "shell",
+                    "arguments": json.dumps({
+                        "bash": f"pytest tests/pass{i}.py",
+                        "path": "core/auth.py",
+                    }),
+                },
+            }],
+        })
+        msgs.append(tool_result_msg(tid=f"n{i}",
+                                    content="1 failed, 2 passed in 0.42s "
+                                            + filler))
+        msgs.append(assistant_msg(f"pass {i}: refresh flow fixed, "
+                                  "running the suite next " + filler))
+    return msgs
+
+
+def _marker_of(messages):
+    for m in messages:
+        content = str(m.get("content", "")) if isinstance(m, dict) else ""
+        if m.get("role") == "system" and "Compressed context" in content:
+            return content
+    return ""
+
+
+def test_compression_carries_work_notes(archive):
+    """The marker summarises the work instead of only naming the archive."""
+    msgs = _overflow_region()
+    new_msgs, _, report = cc.compress_forced(msgs, head_len=1, level=3,
+                                             protect_prompt=False)
+    assert report["compressed"] is True
+    body = _marker_of(new_msgs)
+    assert "WORK NOTES" in body
+    assert "fix the login bug" in body          # the original prompt survives
+    assert "token check" in body                # what the model thought
+    assert "shell" in body                      # the tools used
+    assert "core/auth.py" in body               # the paths touched
+    assert "refresh flow fixed" in body         # how far the work has gone
+    assert report["archive_ids"][0] in body     # raw text still reachable
+
+
+def test_work_notes_are_bounded(archive):
+    """Notes never grow with the region they summarise."""
+    huge = "word " * 20_000
+    msgs = [
+        system_msg(),
+        user_msg(f"huge task: {huge}"),
+        {"role": "assistant", "content": None,
+         "reasoning_content": huge,
+         "tool_calls": [{"id": "b1", "type": "function",
+                         "function": {"name": "read_file",
+                                      "arguments": json.dumps({"path": huge})}}]},
+        tool_result_msg(tid="b1", content=huge),
+        assistant_msg(huge),
+    ]
+    new_msgs, _, report = cc.compress_forced(msgs, head_len=1, level=3,
+                                             protect_prompt=False)
+    assert report["compressed"] is True
+    body = _marker_of(new_msgs)
+    assert "WORK NOTES" in body
+    assert len(body) < 2600, f"marker grew to {len(body)} chars"
+
+
+def test_the_notes_do_not_break_the_budget(archive):
+    """The sizing loop reserves room for the marker plus its notes."""
+    msgs = _overflow_region(passes=3, size=4000)
+    before = cc.estimate_tokens(msgs)
+    new, _, report = cc.fit_to_budget(msgs, budget_tokens=before // 3)
+    assert report["compressed"] is True
+    assert cc.estimate_tokens(new) <= before // 3
+    assert any("WORK NOTES" in str(m.get("content", "")) for m in new)
+
+
+def test_notes_say_when_nothing_was_thought(archive):
+    """A region without reasoning traces states that instead of failing."""
+    msgs = [system_msg(), user_msg("task: count the beans"),
+            tool_call_msg(tid="q1", name="shell", args='{"bash": "ls"}'),
+            tool_result_msg(tid="q1", content="beans.txt"),
+            assistant_msg("counted.")]
+    new_msgs, _, report = cc.compress_forced(msgs, head_len=1, level=3,
+                                             protect_prompt=False)
+    assert report["compressed"] is True
+    body = _marker_of(new_msgs)
+    assert "model thoughts: none captured" in body
+    assert "count the beans" in body

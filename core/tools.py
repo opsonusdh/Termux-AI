@@ -1,6 +1,7 @@
 import os
 import re
 import sys
+import stat
 import json
 import html
 import time
@@ -45,6 +46,7 @@ from core.models import (
     IMAGE_MODEL_SLOTS,
     get_subagent_rotation,
     normalize_intelligence_level,
+    reasoning_request_kwargs,
 )
 from core import shell_runner
 from core import html_markdown
@@ -53,6 +55,7 @@ from core import google_oauth
 from core import runtime_log
 from core import display_state
 from core import app_config
+from core import speech as _speech
 from core import notifier
 # Module-level import (not a `from ... import name`) so this file shares the
 # single global PluginManager instance rather than building a second one.
@@ -445,51 +448,6 @@ TOOLS_DESCRIPTION = [
                 "required": ["path", "content"],
             },
         },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "find_replace",
-            "description": (
-                "Find and replace all occurrences of a string in a file. "
-                "Supports both single-line and multi-line find/replace patterns. "
-                "Optionally restrict replacements to a specific line range (1-indexed). "
-                "Returns the number of replacements made."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "Absolute or ~ path to the file."
-                    },
-                    "find": {
-                        "type": "string",
-                        "description": "Text to find (can be multi-line)."
-                    },
-                    "replace": {
-                        "type": "string",
-                        "description": "Text to replace with (can be multi-line)."
-                    },
-                    "case_sensitive": {
-                        "type": "boolean",
-                        "description": "Whether the search is case-sensitive. Default: true.",
-                        "default": True
-                    },
-                    "segment_start": {
-                        "type": "integer",
-                        "description": "Start line number (1-indexed) for the segment to search within. Omit to search from the beginning.",
-                        "minimum": 1
-                    },
-                    "segment_end": {
-                        "type": "integer",
-                        "description": "End line number (1-indexed, inclusive) for the segment to search within. Omit to search to the end of file.",
-                        "minimum": 1
-                    }
-                },
-                "required": ["path", "find", "replace"]
-            }
-        }
     },
     {
         "type": "function",
@@ -1934,8 +1892,7 @@ TOOLS_DESCRIPTION = [
                         "description": (
                             "List of tool names the sub-AI is allowed to use. "
                             "If omitted, the sub-AI gets the core delegation toolkit "
-                            "(shell, read_file, write_file, find_replace, list_directory, "
-                            "search_files, search_in_files, index_files, browse_web, "
+                            "(shell, read_file, write_file, index_files, browse_web, "
                             "http_request, get_datetime, skill). Pass an explicit list to "
                             "widen or narrow it. A name that no delegated worker can run is "
                             "reported back in the report instead of being dropped "
@@ -2083,173 +2040,6 @@ TOOLS_DESCRIPTION = [
                     },
                 },
                 "required": ["prompt"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "search_in_files",
-            "description": (
-                "Search file contents recursively for text. "
-                "Supports filename glob filtering, case sensitivity, "
-                "bounded result count, and bounded per-file size."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "Directory to search.",
-                    },
-                    "query": {
-                        "type": "string",
-                        "description": "Text to find in file contents.",
-                    },
-                    "file_pattern": {
-                        "type": "string",
-                        "description": "Filename glob such as '*.py'. Default '*'.",
-                        "default": "*",
-                    },
-                    "case_sensitive": {
-                        "type": "boolean",
-                        "description": "Whether matching is case-sensitive.",
-                        "default": False,
-                    },
-                    "max_results": {
-                        "type": "integer",
-                        "description": "Maximum matching lines to return.",
-                        "default": 50,
-                        "minimum": 1,
-                        "maximum": 200,
-                    },
-                    "max_file_size_kb": {
-                        "type": "integer",
-                        "description": "Maximum file size to scan in KiB.",
-                        "default": 2048,
-                        "minimum": 1,
-                        "maximum": 16384,
-                    },
-                },
-                "required": ["path", "query"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "list_directory",
-            "description": (
-                "List files and directories at a given path. "
-                "Supports recursive listing with configurable depth."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "Absolute or ~ path to the directory.",
-                    },
-                    "recursive": {
-                        "type": "boolean",
-                        "description": "If true, list contents recursively. Default false.",
-                        "default": False,
-                    },
-                    "max_depth": {
-                        "type": "integer",
-                        "description": "Maximum depth for recursive listing. Default 3.",
-                        "default": 3,
-                        "minimum": 1,
-                        "maximum": 10,
-                    },
-                },
-                "required": ["path"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "search_files",
-            "description": (
-                "Search for files and directories matching a name pattern within a directory tree. "
-                "Uses glob-style matching and substring search. "
-                "Automatically skips .git, node_modules, __pycache__, and virtual environments."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "Root directory to search in.",
-                    },
-                    "pattern": {
-                        "type": "string",
-                        "description": "Glob pattern or substring to match filenames (e.g. '*.py', 'config', '*.json').",
-                    },
-                    "file_type": {
-                        "type": "string",
-                        "enum": ["all", "file", "dir"],
-                        "description": "Filter by type: 'all', 'file', or 'dir'. Default 'all'.",
-                        "default": "all",
-                    },
-                    "max_results": {
-                        "type": "integer",
-                        "description": "Maximum number of results to return. Default 50.",
-                        "default": 50,
-                    },
-                },
-                "required": ["path", "pattern"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "rename_file",
-            "description": (
-                "Rename or move a file or directory to a new path. "
-                "Creates parent directories if needed."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "old_path": {
-                        "type": "string",
-                        "description": "Current path of the file or directory.",
-                    },
-                    "new_path": {
-                        "type": "string",
-                        "description": "Destination path.",
-                    },
-                },
-                "required": ["old_path", "new_path"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "delete_file",
-            "description": (
-                "Delete a file or directory. "
-                "By default only deletes files and empty directories. "
-                "Set force=true to recursively delete non-empty directories."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "Path to the file or directory to delete.",
-                    },
-                    "force": {
-                        "type": "boolean",
-                        "description": "If true, recursively delete non-empty directories. Default false.",
-                        "default": False,
-                    },
-                },
-                "required": ["path"],
             },
         },
     },
@@ -2596,36 +2386,6 @@ TOOLS_DESCRIPTION = [
                         "default": True
                     }
                 },
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "get_uptime",
-            "description": (
-                "Retrieve system uptime and idle time. "
-                "Runs the `uptime` command on Linux/macOS and a PowerShell equivalent on Windows. "
-                "Returns a dict with 'uptime', 'idle_time', and 'raw' keys."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {},
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "get_hostname",
-            "description": (
-                "Retrieve the system hostname and fully qualified domain name (FQDN). "
-                "Uses socket.gethostname() and platform.node(). "
-                "Returns a dict with 'hostname' and 'fqdn' keys."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {},
             },
         },
     },
@@ -5730,7 +5490,7 @@ Rules:
 # argument any more, because a caller-chosen cap silently cuts a long answer
 # in the middle.  Instead:
 #   * a route whose provider is happy without the field does not send it
-#     (Google, NVIDIA and Ollama were verified to answer until they are
+#     (Google and NVIDIA were verified to answer until they are
 #     done — finish_reason "stop" — when the field is missing),
 #   * a route that needs the field sends the ceiling registered for it in
 #     core/models.py (Groq silently truncates at 3072 tokens when the field
@@ -5754,8 +5514,7 @@ _SUBAGENT_MAX_TOOL_RESULT = 10000     # characters of a tool result kept in cont
 # ~12 KB.  A caller that wants a wider set passes it explicitly through
 # available_tools.
 _SUBAGENT_DEFAULT_TOOLS: list[str] = [
-    "shell", "read_file", "write_file", "find_replace",
-    "list_directory", "search_files", "search_in_files", "index_files",
+    "shell", "read_file", "write_file", "index_files",
     "browse_web", "http_request", "get_datetime", "skill",
 ]
 
@@ -5767,15 +5526,9 @@ def _delegate_request_kwargs(entry: dict, messages: list[dict], budget: int | No
     if budget:
         kwargs["max_tokens"] = budget
     if entry.get("reasoning"):
-        if pid == "openrouter":
-            # Reasoning runs but stays in the provider's own reasoning fields,
-            # which is also what makes the cross-model reasoning carry work.
-            kwargs["extra_body"] = {"reasoning": {"enabled": True}}
-        elif pid == "nvidia":
-            # NVIDIA gates the Nemotron/GLM reasoning models on this flag.
-            kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": True}}
-        elif pid in ("groq", "ollama", "ollama-local"):
-            kwargs["reasoning_effort"] = "high"
+        # One source of truth (core/models.py): every mode — chat, agents and
+        # subtasks — runs reasoning at maximum effort, high being the floor.
+        kwargs.update(reasoning_request_kwargs(pid, entry))
     return kwargs
 
 
@@ -7473,73 +7226,133 @@ def search_in_files(
         return f"[ERROR] Directory not found: {path}"
 
     needle = query if case_sensitive else query.casefold()
+    needle_bytes = needle.encode("utf-8")
+    needle_is_ascii = needle.isascii()
+    file_pattern_cf = file_pattern.casefold()
+    max_file_bytes = max_file_size_kb * 1024
     skip_dirs = {
         ".git", "node_modules", "__pycache__", ".venv",
-        "venv", ".tox", ".mypy_cache",
+        "venv", ".tox", ".mypy_cache", ".pytest_cache",
+        ".wwebjs_cache", ".ruff_cache",
     }
     matches = []
     scanned = 0
     skipped = 0
+    timed_out = False
+    deadline = time.monotonic() + 25.0
 
     try:
         for root, dirs, files in os.walk(p, topdown=True, followlinks=False):
-            dirs[:] = [
-                d for d in dirs
-                if d not in skip_dirs
-                and not os.path.islink(os.path.join(root, d))
-            ]
+            if time.monotonic() > deadline:
+                timed_out = True
+                break
+
+            dirs[:] = sorted(
+                (
+                    d for d in dirs
+                    if d not in skip_dirs
+                    and not os.path.islink(os.path.join(root, d))
+                ),
+                key=str.casefold,
+            )
 
             for filename in sorted(files, key=str.casefold):
+                if time.monotonic() > deadline:
+                    timed_out = True
+                    break
+
+                if file_pattern != "*" and not fnmatch.fnmatchcase(
+                    filename.casefold(), file_pattern_cf
+                ):
+                    continue
+
                 full = os.path.join(root, filename)
 
-                # Never follow symlinked files into another target.
-                if os.path.islink(full):
+                # Never follow symlinks or block on special files (FIFOs/sockets).
+                try:
+                    st = os.lstat(full)
+                except OSError:
                     continue
-                if not fnmatch.fnmatchcase(filename.casefold(), file_pattern.casefold()):
+                if not stat.S_ISREG(st.st_mode):
                     continue
 
-                # A search must not become the way around the gate: a
-                # credential file inside the searched tree is skipped, not
-                # grepped.  The count is reported at the end so nothing is
-                # silently missing.
-                if confidential.is_confidential(full):
+                # Fast path/name confidentiality check first (no file I/O).
+                if confidential.is_confidential(full, content=False):
                     skipped += 1
                     continue
 
+                if st.st_size == 0 or st.st_size > max_file_bytes:
+                    continue
+
                 try:
-                    if os.path.getsize(full) > max_file_size_kb * 1024:
+                    with open(full, "rb") as fh:
+                        raw = fh.read()
+                except OSError:
+                    continue
+
+                # Skip binary files.
+                if b"\x00" in raw[:4096]:
+                    continue
+
+                # Whole-file quick filter before line splitting or content scan.
+                text = None
+                if case_sensitive:
+                    if needle_bytes not in raw:
+                        scanned += 1
+                        continue
+                elif needle_is_ascii and raw.isascii():
+                    if needle_bytes not in raw.lower():
+                        scanned += 1
+                        continue
+                else:
+                    text = raw.decode("utf-8", errors="replace")
+                    if needle not in text.casefold():
+                        scanned += 1
                         continue
 
-                    with open(
-                        full, "r", encoding="utf-8", errors="replace"
-                    ) as fh:
-                        for lineno, line in enumerate(fh, 1):
-                            haystack = line if case_sensitive else line.casefold()
-                            if needle in haystack:
-                                rel = os.path.relpath(full, p)
-                                matches.append(
-                                    f"{rel}:{lineno}: {line.rstrip()}"
-                                )
-                                if len(matches) >= max_results:
-                                    result = (
-                                        f"Content search for {query!r} in {p}\n"
-                                        f"{'=' * 60}\n"
-                                        f"{chr(10).join(matches)}\n"
-                                        f"... (truncated at {max_results} results)"
-                                    )
-                                    if skipped:
-                                        result += (
-                                            f"\nConfidential files skipped: "
-                                            f"{skipped}"
-                                        )
-                                    return result
-                    scanned += 1
-                except (OSError, UnicodeError):
+                # A search must not become the way around the gate: only run
+                # the expensive content-based secret scan on files that
+                # actually matched the query.
+                if confidential.is_confidential(full, content=True):
+                    skipped += 1
                     continue
+
+                if text is None:
+                    text = raw.decode("utf-8", errors="replace")
+
+                for lineno, line in enumerate(text.splitlines(), 1):
+                    haystack = line if case_sensitive else line.casefold()
+                    if needle in haystack:
+                        rel = os.path.relpath(full, p)
+                        matches.append(
+                            f"{rel}:{lineno}: {line.rstrip()}"
+                        )
+                        if len(matches) >= max_results:
+                            result = (
+                                f"Content search for {query!r} in {p}\n"
+                                f"{'=' * 60}\n"
+                                f"{chr(10).join(matches)}\n"
+                                f"... (truncated at {max_results} results)"
+                            )
+                            if skipped:
+                                result += (
+                                    f"\nConfidential files skipped: "
+                                    f"{skipped}"
+                                )
+                            return result
+                scanned += 1
+
+            if timed_out:
+                break
 
         if not matches:
             note = (f" ({skipped} confidential file(s) skipped)"
                     if skipped else "")
+            if timed_out:
+                return (
+                    f"Search timed out after 25s (scanned {scanned} files); "
+                    f"no matches found yet for {query!r} in {p}{note}."
+                )
             return f"No matches found for {query!r} in {p}{note}."
 
         result = (
@@ -7548,6 +7361,8 @@ def search_in_files(
             f"{chr(10).join(matches)}\n"
             f"Files scanned: {scanned}"
         )
+        if timed_out:
+            result += "\n... (stopped early at 25s time limit)"
         if skipped:
             result += f"\nConfidential files skipped: {skipped}"
         return result
@@ -7601,13 +7416,12 @@ def shell(bash: str, timeout: int = 30, total_timeout: int | None = None) -> str
     return shell_runner.describe(result, timeout)
 
 
-def _speak_blocking(text: str, debug: bool = False) -> str:
-    if debug:
-        print("speaking")
-
-    safe_text = shlex.quote(render_for_voice(text))
+def _speak_edge(text: str, voice: str) -> str:
+    """Synthesize with the existing edge-tts pipeline and play through mpv."""
+    safe_text = shlex.quote(text)
+    safe_voice = shlex.quote(voice)
     cmd = (
-        f'edge-tts --voice "en-US-AndrewNeural" '
+        f'edge-tts --voice {safe_voice} '
         f'--text {safe_text} '
         f'--write-media - | mpv -'
     )
@@ -7634,6 +7448,38 @@ def _speak_blocking(text: str, debug: bool = False) -> str:
                 pass
         return "Interrupted"
 
+    except Exception as e:
+        return f"[EXCEPTION] {e}"
+
+
+def _speak_blocking(text: str, debug: bool = False) -> str:
+    if debug:
+        print("speaking")
+
+    clean_text = render_for_voice(text)
+    try:
+        current = app_config.load_config()
+        edge_voice = str(
+            current.get("edge_tts_voice")
+            or app_config.DEFAULT_CONFIG["edge_tts_voice"]
+        )
+        chunks = _speech.chunk_speech_text(
+            clean_text, _speech.speech_chunk_limit(current))
+        for chunk in chunks:
+            # Every chunk gets a fresh run through the registered cloud-model
+            # rotation.  If a later chunk needs Edge, only that unplayed chunk
+            # is handed over — replaying the full reply would duplicate audio.
+            result = _speech.play_speech(chunk)
+            if result.played:
+                continue
+            if not result.use_edge:
+                return f"[ERROR] {result.detail}"
+            edge_result = _speak_edge(chunk, edge_voice)
+            if edge_result != "OK":
+                return edge_result
+        return "OK"
+    except KeyboardInterrupt:
+        return "Interrupted"
     except Exception as e:
         return f"[EXCEPTION] {e}"
 
@@ -7729,6 +7575,58 @@ def intermediate_print(text: str, voice: bool = False) -> None:
         speak(render_for_voice(text))
 
 
+def _run_termux_session_isolated(cmd: list, timeout: float):
+    """``subprocess.run(cmd, capture_output=True, text=True, timeout=...)`` for
+    termux-* commands, with the whole process tree in one killable group.
+
+    The direct calls in ``_check_battery`` / ``_check_network`` run
+    ``termux-battery-status`` / ``termux-wifi-connectioninfo`` — sh wrappers
+    that spawn the Termux:API ``termux-api`` binary.  A plain
+    ``subprocess.run(timeout=...)`` kills only the sh wrapper when the
+    Termux:API service stalls: the termux-api child survives, reparented to
+    PID 1, still holding this process's inherited stderr pipe.  Those orphans
+    are what wedged core/shell_runner's stream.close() in an uninterruptible
+    futex wait (see the run_background_diagnosis incident).  ``start_new_session``
+    puts the tree in one process group so ``killpg`` reaps it on timeout.
+    Semantics match ``subprocess.run`` without ``check``: a CompletedProcess is
+    always returned (callers parse ``result.stdout`` and handle errors
+    themselves), a stall raises TimeoutExpired after the group kill.
+    """
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        # communicate() itself never kills; do the group kill here so the
+        # termux-api grandchild cannot outlive the call holding our pipes.
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+        # The select loop inside communicate() already gave up, so no reader
+        # is blocked on these fds; close them so a survivor cannot pin them.
+        for pipe in (proc.stdout, proc.stderr):
+            try:
+                if pipe and not pipe.closed:
+                    pipe.close()
+            except Exception:
+                pass
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+
+
 def _check_battery(quiet: bool = False) -> dict:
     """Battery state.  ``quiet`` silences the wrapper's command trace."""
     try:
@@ -7754,9 +7652,8 @@ def _check_battery(quiet: bool = False) -> dict:
                 # own).  Report the timeout instead.
                 if "timed out" in str(e).lower():
                     return {"error": str(e)}
-            result = subprocess.run(
-                ["termux-battery-status"],
-                capture_output=True, text=True, timeout=8
+            result = _run_termux_session_isolated(
+                ["termux-battery-status"], timeout=8
             )
             data = json.loads(result.stdout)
             return {
@@ -7900,9 +7797,8 @@ def _check_network(quiet: bool = False) -> dict:
             # off.  It also reports the truth — whether the phone is
             # connected at all — where a scan only lists what is nearby.
             try:
-                result = subprocess.run(
-                    ["termux-wifi-connectioninfo"],
-                    capture_output=True, text=True, timeout=10
+                result = _run_termux_session_isolated(
+                    ["termux-wifi-connectioninfo"], timeout=10
                 )
                 data = json.loads(result.stdout)
                 ssid = data.get("ssid")
@@ -10487,13 +10383,7 @@ _SUB_TOOL_FUNCS: dict = {
     "shell":                      shell,
     "read_file":                  read_file,
     "write_file":                 write_file,
-    "find_replace":               find_replace,
     "index_files":                index_files,
-    "search_in_files":            search_in_files,
-    "search_files":               search_files,
-    "list_directory":             list_directory,
-    "rename_file":                rename_file,
-    "delete_file":                delete_file,
     "http_request":               http_request,
     "get_datetime":               get_datetime,
     # Operational manuals — a worker can load the same standards the parent does
@@ -10565,8 +10455,6 @@ _SUB_TOOL_FUNCS: dict = {
     "share_file":                 share_file,
     "share_text":                 share_text,
     "toggle_torch":               toggle_torch,
-    "get_hostname":               get_hostname,
-    "get_uptime":                 get_uptime,
     "make_decision":              make_decision,
 }
 

@@ -177,16 +177,24 @@ def is_voice_available():
     if not config.get("tts_enabled", False):
         return False
 
-    stt_path = os.path.expanduser(config["stt_path"])
-    if stt_path not in sys.path:
-        sys.path.append(stt_path)
-
+    # Spoken output needs the speaker stack only — edge-tts and mpv.  The
+    # microphone (Termux-STT) used to be required here too, which wrongly
+    # silenced the spoken permission alert (and any spoken reply) on a
+    # device that can play audio but cannot listen.  /speak and the
+    # microphone are independent controls.  A broken environment check
+    # still answers False instead of raising into the gate flow.
     try:
-        from main import listen  # noqa: F401
-
         check_cmd = "where edge-tts" if sys.platform == "win32" else "which edge-tts"
         if subprocess.run(
             check_cmd,
+            shell=True,
+            capture_output=True
+        ).returncode != 0:
+            return False
+
+        check_mpv = "where mpv" if sys.platform == "win32" else "which mpv"
+        if subprocess.run(
+            check_mpv,
             shell=True,
             capture_output=True
         ).returncode != 0:

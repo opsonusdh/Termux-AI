@@ -937,12 +937,17 @@ def run(
     # is still held open by a stray process can never block the caller.
     t_out.join(timeout=READER_JOIN_GRACE)
     t_err.join(timeout=READER_JOIN_GRACE)
-    for stream in (proc.stdout, proc.stderr):
-        try:
-            if stream and not stream.closed:
+    # Only close a stream if its background reader thread has actually finished.
+    # If a grandchild process leaked the pipe, the reader thread is still blocked
+    # inside stream.read1() holding the internal C-level lock of io.BufferedReader.
+    # Calling stream.close() while that lock is held deadlocks in futex_wait_queue_me,
+    # and because it is an uninterruptible C lock, even CTRL+C / SIGINT cannot break it.
+    for stream, thread in ((proc.stdout, t_out), (proc.stderr, t_err)):
+        if stream and not stream.closed and not thread.is_alive():
+            try:
                 stream.close()
-        except Exception:
-            pass
+            except Exception:
+                pass
 
     stdout = b"".join(out_chunks).decode("utf-8", errors="replace")
     stderr = b"".join(err_chunks).decode("utf-8", errors="replace")

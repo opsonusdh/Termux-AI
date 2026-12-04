@@ -23,7 +23,7 @@ Avoid: **Read everything → Consume context → Search again → Read everythin
 | Pattern | Characteristics | Efficient approach |
 |---|---|---|
 | **Single read** | Need to know what's in one file | Inspect size/type first → one targeted `read_file` call |
-| **Single targeted write** | One specific location to change | Read relevant target → minimal patch (`find_replace` / `segment`) → verify once |
+| **Single targeted write** | One specific location to change | Read relevant target → minimal patch (`write_file` segment mode) → verify once |
 | **Bulk transformation** | Same change in N places in a file | Read once → write a script → run once → verify |
 | **Multi-file transformation** | Same change across multiple files | One script iterating all files → run once → verify |
 | **Investigation** | Unknown state, need to discover | Shallow tree + symbol/keyword search → targeted reads → analyse |
@@ -34,7 +34,7 @@ Avoid: **Read everything → Consume context → Search again → Read everythin
 ## 2. Inspect, Search, and Read Selectively
 
 - **Inspect before reading:** Check file size, type, and whether a file is binary/compressed before opening. Never load multi-megabyte logs or binary files blindly.
-- **Search before reading:** Use `search_in_files`, `grep`/`rg`, `search_files`/`find`, `jq`, `yq`, or language parsers to locate matches before reading source files.
+- **Search before reading:** Use `grep`/`rg`, `find`, `jq`, `yq`, or language parsers via `shell` to locate matches before reading source files.
 - **Read selectively:** Use `head`, `tail`, `sed`/`awk`, or `read_file` with `segment_start`/`segment_end`. Expand the range only when surrounding context is insufficient.
 - **Chunk large files:** Process large logs/files one relevant chunk at a time, keep compact technical summaries, and discard raw noise.
 - **Handle file types appropriately:** Use structured queries for JSON/YAML/XML, page ranges for PDFs, sheet/range inspection for spreadsheets, content listings for archives, and dedicated inspection tools for binaries/images.

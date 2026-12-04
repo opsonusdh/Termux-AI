@@ -24,6 +24,7 @@ import core.display_state as display_state
 import core.runtime_log as runtime_log
 import core.ui as ui
 import core.app_config as app_config
+import core.speech as speech
 import core.notifier as notifier
 from core.tools import *
 import context_manager as _cm
@@ -254,6 +255,245 @@ def _handle_notify_command(command_low: str) -> bool:
     return False
 
 
+def _handle_autolisten_command(command_low: str) -> bool:
+    """Handle an ``/autolisten`` command.  Returns True when it was consumed.
+
+    Autolisten is the microphone loop — listen, transcribe, send — the
+    behaviour ``tts_enabled`` used to provide on the input side.  It is
+    independent of ``/speak`` (spoken output) and of ``/listen`` (a
+    one-shot capture that needs no config flag at all).
+    """
+    global config
+
+    if command_low in ("/autolisten true", "/autolisten on", "/autolisten enable",
+                       "autolisten true", "autolisten on"):
+        config = _update_config(autolisten=True)
+        print(ui.notice("ok", "Autolisten: ON — the AI listens and sends "
+                              "automatically. /listen still works for a "
+                              "one-shot capture you can edit first."))
+        return True
+
+    if command_low in ("/autolisten false", "/autolisten off", "/autolisten disable",
+                       "autolisten false", "autolisten off"):
+        config = _update_config(autolisten=False)
+        print(ui.notice("muted", "Autolisten: OFF — type normally, or use "
+                                 "/listen for a one-shot capture you can "
+                                 "edit before sending."))
+        return True
+
+    if command_low in ("/autolisten toggle", "autolisten toggle"):
+        # Read the current value from disk, not from the import-time
+        # snapshot, so the toggle reflects what is really in force.
+        new_state = not bool(_read_config().get("autolisten", False))
+        config = _update_config(autolisten=new_state)
+        print(ui.notice("ok" if new_state else "muted",
+                        f"Autolisten: {'ON' if new_state else 'OFF'}"))
+        return True
+
+    if command_low in ("/autolisten", "/autolisten status", "autolisten",
+                       "autolisten status"):
+        on = bool(_read_config().get("autolisten", False))
+        print(ui.notice("ok" if on else "muted",
+                        f"Autolisten: {'ON' if on else 'OFF'}"))
+        if on:
+            print(ui.hint("The AI listens and sends automatically; Ctrl+C "
+                          "at the prompt turns it off."))
+        return True
+
+    # An "/autolisten ..." with an argument that is not one of the known
+    # ones is still an autolisten command — a typo.  Consume it and show
+    # the usage instead of letting it fall through to the model.
+    if command_low.startswith("/autolisten ") or command_low.startswith("autolisten "):
+        print(ui.notice("warn", "Usage: /autolisten [true|false|toggle|status]"))
+        return True
+
+    return False
+
+
+def _handle_setvoice_command(command_low: str) -> bool:
+    """Choose a registered speech model, its voice, and the Edge voice."""
+    global config
+
+    if command_low == "/setvoice status":
+        settings = speech.get_speech_settings(_read_config())
+        if settings["mode"] == "edge-tts":
+            print(ui.notice(
+                "info", "Default speech: edge-tts only (cloud speech disabled)"))
+        else:
+            print(ui.notice(
+                "info",
+                f"Default speech: {settings['preferred_id'] or 'edge-tts only'} "
+                "(registered model fallback enabled)",
+            ))
+        if settings["preferred"] is not None:
+            label = "Cloud model" if settings["mode"] == "auto" \
+                else "Cloud model (when enabled)"
+            print(ui.notice("info", f"{label}: {settings['preferred_id']}"))
+            print(ui.notice(
+                "info", f"Model voice: {settings['preferred_voice']}"))
+        if settings["preferred_missing"]:
+            print(ui.notice(
+                "warn",
+                f"Saved model is not registered: {settings['requested_model']}; "
+                "using the registry order instead.",
+            ))
+        print(ui.notice("info", f"edge-tts voice: {settings['edge_voice']}"))
+        if settings["mode"] == "auto" and len(settings["routes"]) > 1:
+            order = " -> ".join(
+                speech.speech_model_id(slot) for slot, _ in settings["routes"])
+            print(ui.hint(f"Cloud fallback order: {order} -> edge-tts"))
+        return True
+
+    if command_low.startswith("/setvoice "):
+        print(ui.notice("warn", "Usage: /setvoice [status]"))
+        return True
+    if command_low != "/setvoice":
+        return False
+
+    current = _read_config()
+    settings = speech.get_speech_settings(current)
+    entries = speech.speech_models()
+    edge_option = len(entries) + 1
+    current_option = edge_option
+    if settings["mode"] == "auto" and settings["preferred"] in entries:
+        current_option = entries.index(settings["preferred"]) + 1
+    default_choice = str(current_option)
+
+    print(ui.notice(
+        "info",
+        "Choose a speech model and its voice. Other registered models are "
+        "fallbacks; edge-tts is the final fallback. Enter keeps the current value.",
+    ))
+    previous_provider = None
+    for index, slot in enumerate(entries, 1):
+        provider = slot["provider_id"]
+        if provider != previous_provider:
+            print(ui.hint(f"{provider}:"))
+            previous_provider = provider
+        label = str(slot.get("label") or slot["name"])
+        print(ui.hint(f"  {index} = {label} ({slot['name']})"))
+        voices = ", ".join(str(voice) for voice in slot.get("voices", ()))
+        if voices:
+            print(ui.hint(f"     voices: {voices}"))
+    print(ui.hint(
+        f"{edge_option} = edge-tts only; never use cloud speech"))
+
+    try:
+        selected = None
+        while selected is None:
+            answer = get_interactive_input(
+                f"Speech model [{default_choice}]: ", prefill=default_choice)
+            selected = speech.resolve_model_choice(
+                answer or default_choice, entries)
+            if selected is None:
+                print(ui.notice(
+                    "warn",
+                    f"Choose 1-{edge_option}, a listed model, or edge-tts."))
+
+        voice_map = dict(settings["voices"])
+        selected_route = settings["preferred_id"]
+        selected_voice = ""
+        if selected != "edge-tts":
+            selected_route = speech.speech_model_id(selected)
+            voice_config = dict(current)
+            voice_config["speech_model"] = selected_route
+            voice_config["speech_voices"] = voice_map
+            selected_voice = speech.get_speech_settings(
+                voice_config)["preferred_voice"]
+            selected_voice = selected_voice or str(
+                selected.get("default_voice") or "")
+            while True:
+                answer = get_interactive_input(
+                    f"{selected['name']} voice [{selected_voice}]: ",
+                    prefill=selected_voice,
+                )
+                voice = speech.resolve_voice_choice(
+                    answer, selected, selected_voice)
+                if voice is not None:
+                    selected_voice = voice
+                    break
+                print(ui.notice(
+                    "warn", "Choose a listed voice or its menu number."))
+            voice_map[selected_route] = selected_voice
+
+        edge = get_interactive_input(
+            f"edge-tts voice [{settings['edge_voice']}]: ",
+            prefill=settings["edge_voice"],
+        )
+    except (EOFError, KeyboardInterrupt):
+        print(ui.notice("muted", "Voice selection cancelled; settings unchanged."))
+        return True
+
+    edge = edge.strip() or settings["edge_voice"]
+    provider = "edge-tts" if selected == "edge-tts" else "auto"
+    config = _update_config(
+        speech_provider=provider,
+        speech_model=selected_route,
+        speech_voices=voice_map,
+        edge_tts_voice=edge,
+    )
+    if selected == "edge-tts":
+        detail = f"default: edge-tts only; edge-tts voice: {edge}"
+    else:
+        detail = (
+            f"default: {selected_route}; model voice: {selected_voice}; "
+            f"edge-tts fallback: {edge}"
+        )
+    print(ui.notice("ok", f"Voices saved — {detail}."))
+    return True
+
+
+def _handle_speak_command(command_low: str) -> bool:
+    """Handle a ``/speak`` command.  Returns True when it was consumed.
+
+    Stores under the historical ``tts_enabled`` config key — the same key
+    the reply pipeline and the permission gate already read — so spoken
+    replies, speech-formatted answers and the spoken permission alerts
+    all follow this one switch.  Independent of ``/autolisten``.
+
+    Slash forms only: bare ``speak ...`` is ordinary chat language
+    ("speak hindi with me"), unlike the command-like "autolisten".
+    """
+    global config
+
+    if command_low in ("/speak true", "/speak on", "/speak enable"):
+        config = _update_config(tts_enabled=True)
+        print(ui.notice("ok", "Speak: ON — replies are read aloud."))
+        if not HAS_TTS:
+            print(ui.notice("warn", "edge-tts or mpv is missing, so nothing "
+                                    "will actually sound — install them "
+                                    "(see README) to hear it."))
+        return True
+
+    if command_low in ("/speak false", "/speak off", "/speak disable"):
+        config = _update_config(tts_enabled=False)
+        print(ui.notice("muted", "Speak: OFF — replies stay on screen."))
+        return True
+
+    if command_low in ("/speak toggle",):
+        # Read the current value from disk, not from the import-time
+        # snapshot, so the toggle reflects what is really in force.
+        new_state = not bool(_read_config().get("tts_enabled", False))
+        config = _update_config(tts_enabled=new_state)
+        print(ui.notice("ok" if new_state else "muted",
+                        f"Speak: {'ON' if new_state else 'OFF'}"))
+        return True
+
+    if command_low in ("/speak", "/speak status"):
+        on = bool(_read_config().get("tts_enabled", False))
+        print(ui.notice("ok" if on else "muted",
+                        f"Speak: {'ON' if on else 'OFF'}"))
+        return True
+
+    # A "/speak ..." with an argument that is not one of the known ones is
+    # still a speak command — a typo.  Consume it and show the usage.
+    if command_low.startswith("/speak "):
+        print(ui.notice("warn", "Usage: /speak [true|false|toggle|status]"))
+        return True
+
+    return False
+
+
 # Notices emitted by the STT module while it is imported.  Collected rather
 # than printed inline; see the comment inside the try block below.
 STT_IMPORT_NOTICES: list[str] = []
@@ -275,26 +515,27 @@ try:
         line for line in _stt_stdout.getvalue().splitlines() if line.strip()
     ]
 
-    check_stt = "where edge-tts" if sys.platform == "win32" else "which edge-tts"
-    if subprocess.run(
-        check_stt,
-        shell=True,
-        capture_output=True
-    ).returncode != 0:
-        raise Exception("edge-tts not found")
-
-    check_mpv = "where mpv" if sys.platform == "win32" else "which mpv"
-    if subprocess.run(
-        check_mpv,
-        shell=True,
-        capture_output=True
-    ).returncode != 0:
-        raise Exception("mpv not found")
-
+    # Only the microphone is needed here: /listen and /autolisten work
+    # without a speaker stack, and /speak works without a microphone —
+    # the two directions are independent, so their dependencies are too.
     HAS_STT = True
 
 except Exception:
     HAS_STT = False
+
+# Spoken output needs edge-tts and mpv, not the microphone.  Kept as its
+# own flag so /speak is judged on its own dependencies.
+HAS_TTS = False
+try:
+    check_tts = "where edge-tts" if sys.platform == "win32" else "which edge-tts"
+    check_mpv = "where mpv" if sys.platform == "win32" else "which mpv"
+    if (
+        subprocess.run(check_tts, shell=True, capture_output=True).returncode == 0
+        and subprocess.run(check_mpv, shell=True, capture_output=True).returncode == 0
+    ):
+        HAS_TTS = True
+except Exception:
+    HAS_TTS = False
 
 # Start sys diagnosis in background immediately (after HAS_STT so the
 # diagnosis helpers are defined).
@@ -307,13 +548,22 @@ except Exception:
 # cursor to column 0.  The data itself still reaches the model as a system
 # message (_get_diag_history), so nothing is lost by keeping the probe mute.
 _diag_executor = ThreadPoolExecutor(max_workers=1)
-_diag_future   = _diag_executor.submit(run_background_diagnosis)
+_diag_future   = None
+
+
+def _start_background_diagnosis():
+    """Launch the one-shot environment diagnosis exactly once, on demand."""
+    global _diag_future
+    if _diag_future is None:
+        _diag_future = _diag_executor.submit(run_background_diagnosis)
+    return _diag_future
 
 
 def _get_diag_history():
     """Return a one-shot system message with diagnosis data, or None."""
     try:
-        if _diag_future.done():
+        # None until chat_loop() started the probe - imports must not.
+        if _diag_future is not None and _diag_future.done():
             result = _diag_future.result()
             if result:
                 return {
@@ -1177,6 +1427,12 @@ def _show_help() -> None:
         "/notify [true|false|toggle|status]   (ping me when the AI waits",
         "                             for a permission, a confirmation or an",
         "                             answer)",
+        "/listen   (one-shot: listen, drop the transcript in the input",
+        "           field, edit it, press Enter to send)",
+        "/autolisten [true|false|toggle|status]   (mic loop: listen and",
+        "           send automatically — independent of /speak)",
+        "/speak [true|false|toggle|status]   (read replies aloud)",
+        "/setvoice [status]   (choose a registered model and both voices)",
         "/normal /chat",
         "/help /commands",
     ]
@@ -1292,6 +1548,11 @@ def chat_loop():
     )
     global config
 
+    # Kick off the one-shot environment probe here (moved out of import time
+    # - see the note above _diag_executor).  It overlaps with the startup UI,
+    # and its data reaches the first turn through _get_diag_history().
+    _start_background_diagnosis()
+
     # A second session would open a second listener on the same gateway and
     # answer every incoming message twice.
     others = _other_sessions()
@@ -1351,20 +1612,27 @@ def chat_loop():
     # Single status row with the essential settings.
     detail_state = "EXPANDED" if display_state.is_expanded() else "COLLAPSED"
     ai_mode = _autonomous_status_str(config).split(" (")[0]
-    tts_mode = "voice" if (HAS_STT and config.get("tts_enabled")) else "text"
+    autolisten_on = bool(config.get("autolisten"))
+    speak_on = bool(config.get("tts_enabled"))
     notify_on = bool(config.get("notify", True))
     print(ui.status_row([
         ("mode", ai_mode, "info"),
         ("details", detail_state, "muted"),
-        ("input", tts_mode, "muted"),
+        ("autolisten", "ON" if autolisten_on else "OFF",
+         "ok" if autolisten_on else "muted"),
+        ("speak", "ON" if speak_on else "OFF",
+         "ok" if speak_on else "muted"),
         ("notify", "ON" if notify_on else "OFF",
          "ok" if notify_on else "muted"),
     ]))
 
     # Keyboard hint line.
-    print(ui.hint("Enter = send  •  Ctrl+N = new line  •  Ctrl+O (or /expand, /collapse) = toggle details"))
+    print(ui.hint("Enter = send  •  Ctrl+N = new line  •  /listen = say it once, edit, send  •  Ctrl+O (or /expand, /collapse) = toggle details"))
 
-    if HAS_STT and config.get("tts_enabled"):
+    # /speak reads replies, permission requests and questions, but it never
+    # greets on startup by itself.  The greeting belongs to hands-free voice
+    # mode: autolisten enables the feature and /speak supplies the audio.
+    if HAS_TTS and config.get("autolisten") and config.get("tts_enabled"):
         try:
             greeting_prompt = (
                 "SYSTEM: Start the conversation naturally like a friendly assistant. "
@@ -1380,7 +1648,7 @@ def chat_loop():
 
             print("\nAI (Voice) > ")
             runtime_log.log_user_input(greeting_prompt, source="greeting")
-            reply = ask_ai(greeting_prompt, history=greeting_history, voice=config.get("tts_enabled", False))
+            reply = ask_ai(greeting_prompt, history=greeting_history, voice=config.get("tts_enabled", False) and HAS_TTS)
             print(render_markdown_terminal(reply))
             speak(reply, block=True)
             runtime_log.log_assistant_reply(reply, voice=True)
@@ -1399,7 +1667,7 @@ def chat_loop():
             # A missing or corrupt config.json must not kill the session —
             # keep the last known-good settings and carry on.
             print(ui.notice("warn", f"Could not read config.json ({e}); keeping the previous settings."))
-        if not config.get("tts_enabled") or not HAS_STT:
+        if not config.get("autolisten") or not HAS_STT:
             try:
                 user_input = get_interactive_input(ui.prompt("YOU"))
             except EOFError:
@@ -1415,8 +1683,8 @@ def chat_loop():
                     print(ui.notice("muted", "No speech detected"))
                     continue
             except KeyboardInterrupt:
-                print(ui.notice("info", "Voice mode cancelled. Switching to typing mode."))
-                config = _update_config(tts_enabled=False)
+                print(ui.notice("info", "Auto-listen cancelled. Switching to typing mode."))
+                config = _update_config(autolisten=False)
                 continue
             except Exception as e:
                 print(ui.notice("error", f"STT error: {e}"))
@@ -1424,20 +1692,61 @@ def chat_loop():
 
         if not user_input:
             continue
+
+        # /listen — one-shot capture: listen once, then drop the transcript
+        # into the input field so the user can edit it before sending.
+        # Unlike /autolisten it does not loop and never sends on its own.
+        if user_input.strip().casefold() in ("/listen", "/listen."):
+            if not HAS_STT:
+                print(ui.notice("warn", "STT is not available — install Termux-STT and run its setup (see README)."))
+                continue
+            print(ui.notice("info", "Listening..."))
+            try:
+                transcript = listen(once=True, calibrate_once=True,
+                                    use_groq=config.get("use_groq", False))
+            except KeyboardInterrupt:
+                print(ui.notice("muted", "Listen cancelled."))
+                continue
+            except Exception as e:
+                print(ui.notice("error", f"STT error: {e}"))
+                continue
+            if not transcript:
+                print(ui.notice("muted", "No speech detected"))
+                continue
+            print(f"\n{ui.prompt('YOU (Voice)')}{transcript}")
+            print(ui.hint("Edit the transcript if needed, then press Enter to send."))
+            try:
+                user_input = get_interactive_input(ui.prompt("YOU"), prefill=transcript)
+            except EOFError:
+                break
+            if not user_input or not user_input.strip():
+                continue
+
         if user_input.lower() in ("exit", "quit", "exit.", "quit.", "/exit", "/quit", "/exit.", "/quit."):
             print(ui.notice("info", "Session ended."))
             break
+        # Legacy voice switches: "start voice" used to flip the single
+        # tts_enabled flag that drove both the microphone and the speaker.
+        # It now sets both independent flags at once, so the old habit
+        # keeps its old effect; /autolisten and /speak move them apart.
         if user_input.lower() in ["start voice.", "start voice"]:
-            config = _update_config(tts_enabled=True)
+            config = _update_config(autolisten=True, tts_enabled=True)
+            print(ui.notice("ok", "Voice mode: ON — auto-listen and speak enabled."))
+            print(ui.hint("/autolisten and /speak now control them separately."))
             continue
         if user_input.lower() in ["start voice local.", "start voice local"]:
-            config = _update_config(tts_enabled=True, use_groq=False)
+            config = _update_config(autolisten=True, tts_enabled=True, use_groq=False)
+            print(ui.notice("ok", "Voice mode: ON (local STT) — auto-listen and speak enabled."))
+            print(ui.hint("/autolisten and /speak now control them separately."))
             continue
         if user_input.lower() in ["start voice remote.", "start voice remote"]:
-            config = _update_config(tts_enabled=True, use_groq=True)
+            config = _update_config(autolisten=True, tts_enabled=True, use_groq=True)
+            print(ui.notice("ok", "Voice mode: ON (remote STT) — auto-listen and speak enabled."))
+            print(ui.hint("/autolisten and /speak now control them separately."))
             continue
         if user_input.lower() in ("stop voice.", "stop voice"):
-            config = _update_config(tts_enabled=False)
+            config = _update_config(autolisten=False, tts_enabled=False)
+            print(ui.notice("muted", "Voice mode: OFF — auto-listen and speak disabled."))
             continue
 
         command = user_input.strip()
@@ -1487,7 +1796,7 @@ def chat_loop():
         if command_low in ("/agent auto", "agent auto"):
             import llm_client
             while True:
-                result = llm_client.run_agent_step(voice=config.get("tts_enabled", False))
+                result = llm_client.run_agent_step(voice=config.get("tts_enabled", False) and HAS_TTS)
                 print(render_markdown_terminal(f"**Agent Status:** {result}"))
                 if "No pending" in result or "failed" in result.lower():
                     break
@@ -1508,12 +1817,12 @@ def chat_loop():
                     reply = ask_agent(
                         inline_prompt,
                         history=list(agent_history),
-                        voice=config.get("tts_enabled", False),
+                        voice=config.get("tts_enabled", False) and HAS_TTS,
                     )
                     print("\nAgent AI >")
                     print(render_markdown_terminal(reply))
                     runtime_log.log_assistant_reply(reply, agent=True)
-                    if config.get("tts_enabled") and HAS_STT:
+                    if config.get("tts_enabled") and HAS_TTS:
                         speak(reply, block=True)
                     metadata = get_last_response_metadata()
                     assistant_msg = {"role": "assistant", "content": reply}
@@ -1557,6 +1866,12 @@ def chat_loop():
         # the plumbing works by sending one test notification.
         if _handle_notify_command(command_low):
             continue
+        if _handle_autolisten_command(command_low):
+            continue
+        if _handle_setvoice_command(command_low):
+            continue
+        if _handle_speak_command(command_low):
+            continue
         if command_low in ("/help", "/commands"):
             _show_help()
             continue
@@ -1580,7 +1895,7 @@ def chat_loop():
                 reply = ask_agent(
                     user_input,
                     history=list(agent_history),
-                    voice=config.get("tts_enabled", False),
+                    voice=config.get("tts_enabled", False) and HAS_TTS,
                 )
             except KeyboardInterrupt:
                 print(ui.notice("warn", "Interrupted."))
@@ -1592,7 +1907,7 @@ def chat_loop():
             print("\nAgent AI >")
             print(render_markdown_terminal(reply))
             runtime_log.log_assistant_reply(reply, agent=True)
-            if config.get("tts_enabled") and HAS_STT:
+            if config.get("tts_enabled") and HAS_TTS:
                 speak(reply, block=True)
             metadata = get_last_response_metadata()
             assistant_msg = {"role": "assistant", "content": reply}
@@ -1632,7 +1947,7 @@ def chat_loop():
             reply = ask_ai(
                 user_input,
                 history=call_history,
-                voice=config.get("tts_enabled", False),
+                voice=config.get("tts_enabled", False) and HAS_TTS,
             )
 
         except KeyboardInterrupt:
@@ -1643,7 +1958,7 @@ def chat_loop():
             print(ui.notice("error", f"Error: {e}"))
             continue
 
-        if config.get("tts_enabled") and HAS_STT:
+        if config.get("tts_enabled") and HAS_TTS:
             print("\nAI (Voice) >")
             runtime_log.log_assistant_reply(reply, voice=True)
         else:
@@ -1651,7 +1966,7 @@ def chat_loop():
             runtime_log.log_assistant_reply(reply)
 
         print(render_markdown_terminal(reply))
-        if config.get("tts_enabled") and HAS_STT:
+        if config.get("tts_enabled") and HAS_TTS:
             speak(reply, block=True)
 
         # Close the chunk with the final reply, then trigger background summarization.

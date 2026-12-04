@@ -15,3 +15,4 @@ def test_show_help_output(capsys):
     captured = capsys.readouterr()
     assert "Available commands" in captured.out
     assert "/help" in captured.out
+    assert "/setvoice [status]" in captured.out

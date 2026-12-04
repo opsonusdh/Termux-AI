@@ -736,3 +736,54 @@ def test_the_default_toolkit_reaches_the_worker(fake_llm):
     calls = _route_calls(fake_llm)
     advertised = {t["function"]["name"] for t in (calls[0].get("tools") or [])}
     assert advertised == set(tools._SUBAGENT_DEFAULT_TOOLS)
+# ── reasoning effort ──────────────────────────────────────────────────────────
+
+def test_effort_selection_always_reaches_high():
+    """'high' is the floor: a missing or weaker request still yields high."""
+    assert models.select_reasoning_effort() == "high"
+    assert models.select_reasoning_effort(None, "") == "high"
+    assert models.select_reasoning_effort("low", "medium") == "high"
+    assert models.select_reasoning_effort("low", "high") == "high"
+    assert models.select_reasoning_effort("max") == "high"
+    assert models.select_reasoning_effort("xhigh", "medium") == "high"
+
+
+def test_every_chat_and_agent_slot_runs_at_high_effort():
+    """Normal and agent mode slots carry the high-effort default."""
+    for slot in models.MODEL_SLOTS + models.AGENT_MODEL_SLOTS:
+        assert slot.get("reasoning_effort") == "high"
+
+
+def test_reasoning_request_kwargs_by_provider():
+    """One source of truth maps a slot onto provider-native parameters."""
+    assert models.reasoning_request_kwargs(
+        "google", {"reasoning_effort": "high"}) == {"reasoning_effort": "high"}
+    # The floor holds even when a slot asks for less.
+    assert models.reasoning_request_kwargs(
+        "groq", {"reasoning_effort": "medium"}) == {"reasoning_effort": "high"}
+    openrouter = models.reasoning_request_kwargs("openrouter", {})
+    assert openrouter["extra_body"]["reasoning"]["enabled"] is True
+    assert openrouter["extra_body"]["reasoning"]["effort"] == "high"
+    nvidia_on = models.reasoning_request_kwargs("nvidia", {})
+    assert (nvidia_on["extra_body"]["chat_template_kwargs"]
+            ["enable_thinking"]) is True
+    # A slot that explicitly turns thinking off (decision bolt) opts out.
+    assert models.reasoning_request_kwargs(
+        "nvidia", {"enable_thinking": False}) == {}
+    assert models.reasoning_request_kwargs("unknown", {}) == {}
+
+
+def test_subtask_routes_run_at_high_effort():
+    """Subtask mode builds its request from the same source of truth."""
+    for entries in models.SUBAGENT_TIERS.values():
+        for entry in entries:
+            assert entry["reasoning_effort"] == "high"
+            kwargs = tools._delegate_request_kwargs(entry, [], None)
+            pid = entry["provider_id"]
+            if pid in ("google", "groq"):
+                assert kwargs["reasoning_effort"] == "high"
+            elif pid == "openrouter":
+                assert kwargs["extra_body"]["reasoning"]["effort"] == "high"
+            elif pid == "nvidia":
+                assert (kwargs["extra_body"]["chat_template_kwargs"]
+                        ["enable_thinking"]) is True

@@ -4,19 +4,59 @@ All notable changes to Termux-AI will be documented in this file.
 
 ---
 
-## [Unreleased]
+## [3.6.0] - 2026-12-04
 
 ### Added
 
-- **A second free decision model** (`core/models.py`): `perplexity/pplx-decider-v1.3:free` is *unlisted* — absent from OpenRouter's model catalogue (all 474 ids checked on 2026-11-24) yet served by the Decisions API under the revision `perplexity/pplx-decider-v1.3-20261112` (provider "Perplexity"), zero-priced (`usage.cost = 0`), ~1 s, and noul-only: a `choice` or a `score` question answers HTTP 400, exactly like Respan. On an identical 8-case wake-relevance probe it answered 6/8 where respan answered 5/8 — positives near-certain (P > 0.99), weak on negatives that are generic imperatives ("turn on the lights please"). It joins `DECISION_MODEL_SLOTS` as the second decisions/noul slot: respan first, pplx its fallback, then the NVIDIA and Gemini chat routes. `free_route_violations()` stays empty.
+- **Independent voice input and output controls** (`core/interface.py`, `core/input_handler.py`, `core/app_config.py`, `core/permissions.py`): the historical `tts_enabled` flag no longer controls the microphone and speaker as one indivisible mode.
+  - **`/listen`** captures speech once and prefills the editable input buffer with the transcript; Enter sends it only after the user has had a chance to correct it. It needs no persistent config flag.
+  - **`/autolisten true · false · toggle · status`** controls the automatic listen-transcribe-send loop under the new `autolisten` config key. Ctrl+C at the prompt disables only this loop.
+  - **`/speak true · false · toggle · status`** controls spoken replies, permission requests and questions under the existing `tts_enabled` key. It works without a microphone, while speech input no longer requires a speaker stack.
+  - The startup status row reports `autolisten` and `speak` separately. `start voice` and `stop voice` remain as compatibility switches that change both settings together.
+- **Registry-driven cloud speech and an interactive voice picker** (`core/speech.py`, `core/models.py`, `core/interface.py`, `core/tools.py`): `/setvoice` selects a registered speech model, its voice and the `edge-tts` fallback voice; `/setvoice status` reports the saved selection. Provider endpoints, request options, voices, character limits and audio format are declarative registry entries rather than provider-specific branches in the playback loop. The initial registry contains HeyGen Voice 1 Turbo through OpenRouter, with per-key/model failure handling, raw PCM playback through `mpv`, remembered per-route voices and Edge as the final fallback. Selecting **edge-tts only** disables cloud speech requests.
+- **A persistent direct-agent conversation mode** (`core/interface.py`, `core/llm_client.py`, `core/AGENT_PROMPT.md`, `paths.py`): `/agent` now enters direct agent chat, and `/agent <request>` enters it and handles the request immediately. Direct mode keeps its own history and loads a dedicated engineering addendum covering inspection, implementation, verification and deliverables. `/agent auto` retains the legacy Supervisor → Worker → Critic project runner; `/normal` and `/chat` return to ordinary conversation.
+- **Terminal-friendly mathematics** (`core/renderer.py`): common inline and display LaTeX is rendered as readable Unicode, including fractions, roots, scripts, Greek letters, operators, matrices and nested expressions. Display math is centred and wrapped by terminal width without dropping content. Code spans and fenced code remain literal, while escaped dollars and currency are not mistaken for math.
+- **Bounded work notes in compressed-context markers** (`core/context_compressor.py`): when old turns are archived, the marker now retains a deterministic, size-capped summary of the original prompt, captured reasoning, latest progress note, tools and paths used, and the newest tool-result tail. The complete raw segment remains available through `retrieve_archive`; the notes provide continuity without requiring every archive to be read back immediately.
+
+### Changed
+
+- **The decision chain uses native typed answers end to end where available** (`core/models.py`, `core/tools.py`): `perplexity/pplx-decider-v1.3:free` is now the primary route and answers **noul, choice and score** questions natively. Respan remains a noul-only fallback, followed by the full-contract pplx-decider-flash model and the NVIDIA/Gemini chat routes. Choices and scales therefore retain the decision model's own distributions instead of unnecessarily going through chat emulation; if no typed model answers, a scale can still be derived from cumulative noul questions. This corrects the earlier provisional note that incorrectly classified pplx-decider as noul-only.
+- **Chat, agent and sub-agent model routing was refreshed and simplified** (`core/models.py`, `core/llm_client.py`): provider-native reasoning parameters now come from one helper, with `high` as the effort floor across ordinary chat, direct agents and delegated workers. A reasoning run that exhausts its budget falls back to another route instead of retrying the same route at weaker effort or entering an endless continuation loop. The editable sub-agent registry produces the intelligence tiers from one source of truth, with explicit high → medium → low fallback ladders.
+- **The model-facing tool catalogue is smaller** (`core/tools.py`, `core/llm_client.py`, `instructions/skills/INDEX.md`): eight redundant file/system tools — `find_replace`, `search_in_files`, `search_files`, `list_directory`, `rename_file`, `delete_file`, `get_uptime` and `get_hostname` — were removed from the schemas and dispatch registries. Their documented shell equivalents remain available through `shell`, reducing prompt size without adding a parallel file API.
+- **Configuration defaults have one canonical definition** (`core/app_config.py`, `core/interface.py`, `core/tools.py`, `core/permissions.py`): interface, permission and sleep-mode consumers share the same defaults, including notification and voice settings. Missing keys are filled when an existing config is loaded, so the new speech and auto-listen settings do not require a manual migration.
+- **The README is a usage guide again** (`README.md`, `CHANGELOG.md`): requirements, setup, commands, voice, plugins, notifications, configuration and API keys stay up front; long design narratives and historical walkthroughs remain in the changelog appendix, and `PROJECT_STRUCTURE.md` remains the canonical module map.
 
 ### Fixed
 
-- **A send failure no longer prints during a gateway restart** (`core/whatsapp_manager.py`): while the Termux-WP node gateway comes back up, its HTTP API answers 500 and every queued send printed `[WhatsApp] Send error: 500 Server Error: Internal Server Error for url: http://localhost:3000/api/send` in red — one line per queued message, in the middle of the chat. The print is now gated behind `self.debug` like every other send-path message; the failure itself is unchanged (the call still returns `False`).
+- **Long speech continues from a natural boundary instead of stopping or repeating** (`core/speech.py`, `core/tools.py`): spoken text is divided into ordered chunks within the smallest configured route limit, preferring paragraph and sentence endings, then whitespace, with a lossless hard split only when nothing natural fits. Every chunk receives a fresh cloud-model rotation. If a later chunk needs Edge, only that unplayed chunk is sent there; audio already played is never replayed. The same bounded path is used in Edge-only mode.
+- **PCM playback no longer dies at a flat 30-second timeout** (`core/speech.py`): the watchdog is calculated from the audio's sample rate, channels, encoding and byte length, with a safety margin. Container-compressed audio uses a separate generous watchdog and `mpv` performs format detection.
+- **`/speak` alone no longer greets the user at startup** (`core/interface.py`): the automatic greeting requires **both** `autolisten` and `tts_enabled`. Enabling spoken output still reads replies, permission requests and questions, but opening the app no longer produces an unsolicited greeting unless hands-free voice mode is active.
+- **A surviving grandchild cannot wedge shell cleanup** (`core/shell_runner.py`, `core/tools.py`, `tools/wrapper_termux_battery_status.py`, `tools/wrapper_termux_wifi_scaninfo.py`): stdout/stderr streams are closed only after their reader threads finish, avoiding an uninterruptible buffered-reader lock wait. Termux diagnostic commands run in isolated process sessions, kill the whole process group on timeout and stop descendants from retaining caller pipes.
+- **Startup work happens at runtime, not import time** (`core/interface.py`, `core/__main__.py`): the environment diagnosis starts inside `chat_loop()` and overlaps the startup UI, rather than running as an import side effect. Entry-point path ordering also prefers the real `core.interface` implementation over stale root-level shadow modules.
+- **WhatsApp gateway restarts no longer spam expected send failures** (`core/whatsapp_manager.py`): HTTP send errors while the gateway is unavailable are printed only in debug mode. The send still reports failure to its caller.
+- **Terminal rendering handles hostile and malformed input more safely** (`core/renderer.py`): untrusted control characters cannot move the cursor, ring the bell, change the title or forge internal stash tokens. Nested links, unmatched delimiters, deeply nested LaTeX and many inline spans degrade to readable text rather than leaking placeholders or failing recursively.
+
+### Removed
+
+- **Ollama is no longer an active inference provider** (`core/models.py`, `core/llm_client.py`): the Ollama Cloud and Ollama-local provider entries, model routes and environment-key mappings were removed from the active runtime. The README and provider examples now list the supported Google, OpenRouter, Groq and NVIDIA routes.
+
+### Security
+
+- **Secret-name matching avoids pathological regex backtracking** (`core/confidential.py`): the credential-prefix pattern now uses explicit identifier segments, preserving matching while preventing crafted names from causing catastrophic regex behaviour.
 
 ### Documentation
 
-- **The README was slimmed to what a user needs** (`README.md`, `CHANGELOG.md`): the general description, the usage guide (requirements, setup, commands, voice, WhatsApp, plugins, notifications, configuration, API keys) and the license line stay; the long feature narratives, the permission-gate and tool-display deep dives, the browser internals, the session-log walkthrough, the plugin/Google-OAuth walkthrough and the directory tree moved to the [Appendix](#appendix--guides-moved-from-the-readme) below — the directory tree had drifted next to `PROJECT_STRUCTURE.md` anyway, which remains its canonical home. The README gained an index and now weighs ~150 lines instead of 789.
+- **The 3.6.0 documentation matches the implemented interface** (`README.md`, `CHANGELOG.md`): direct agent commands, all three voice controls, `/setvoice`, speech dependencies and config keys, startup-greeting behaviour, long-reply continuation, supported providers, native decision models, math rendering and context work notes are documented. Ollama was removed from the active-provider examples, and the MCP command list now includes `connect` and `disconnect`.
+
+### Upgrade notes
+
+- **Existing configs need no manual key migration.** Missing speech and `autolisten` keys receive defaults automatically. Run `/setvoice` once to choose a preferred model and voices, or select **edge-tts only** to prevent cloud speech requests.
+- **To retain the old hands-free startup behaviour, enable both voice flags**: `/autolisten true` and `/speak true`. An existing config with only `tts_enabled: true` will still speak responses and prompts, but will neither run the microphone loop nor play the startup greeting.
+- **Ollama users need another configured provider.** Existing Ollama entries in a local key file are harmless but are not used by the active runtime; configure Google, OpenRouter, Groq or NVIDIA instead.
+
+### Tests
+
+- **Regression coverage tracks the changed surfaces**: voice chunking/provider rotation/playback timing and command behaviour (`tests/test_speech.py`, `tests/test_voice_commands.py`), math and renderer safety (`tests/test_renderer_math.py`), session isolation and subprocess cleanup (`tests/test_session_isolation.py`, `tests/test_shell_runner.py`), context work notes, reasoning parameters, runtime prompt loading and the reduced tool registry.
 
 ## [3.5.0] - 2026-11-24
 

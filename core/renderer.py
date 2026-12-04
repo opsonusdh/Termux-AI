@@ -38,6 +38,17 @@ STRIKE_OFF  = "\033[29m"   # Crossed-out / strikethrough OFF
 
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*[mK]|\x1b\][^\x1b]*(?:\x1b\\|\x07)")
 
+# Untrusted Markdown must never be able to move the cursor, ring the bell,
+# change the terminal title, or forge this module's NUL-based stash tokens.
+# Newlines and tabs remain layout input; CRLF/CR are normalized first.  The
+# renderer adds its own trusted ANSI/OSC sequences only after this pass.
+_TERMINAL_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def _sanitize_terminal_text(value: str) -> str:
+    text = str(value).replace("\r\n", "\n").replace("\r", "\n")
+    return _TERMINAL_CONTROL_RE.sub("", text)
+
 BOLD_RE        = re.compile(r"(?<!\\)\*\*(.+?)\*\*")
 ITALIC_RE      = re.compile(r"(?<!\\)(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)")
 INLINE_CODE_RE = re.compile(r"(?<!\\)`([^`]+)`")
@@ -55,7 +66,7 @@ SETEXT_H2_RE      = re.compile(r"^\s*-+\s*$")
 LIST_ITEM_RE      = re.compile(r"^(\s*)[-*+•]\s+(.+)$")
 ORDERED_LIST_RE   = re.compile(r"^(\s*)((?:\d+|[A-Za-z]|[IVXLCDMivxlcdm]+)[.)])\s+(.+)$")
 TASK_ITEM_RE      = re.compile(r"^\[([ xX])\]\s+(.+)$")
-ESCAPED_MD_RE     = re.compile(r"\\([\\`*_{}\[\]()#+\-.!|>~])")
+ESCAPED_MD_RE     = re.compile(r"\\([\\`*_{}\[\]()#+\-.!|>~$])")
 
 # Voice renderer regex
 _STRIKE_RE_VOICE    = re.compile(r"~~(.+?)~~")
@@ -64,6 +75,15 @@ _LINK_RE_VOICE      = re.compile(r"\[([^\]]+)\]\([^\)]*\)")
 _BARE_URL_RE        = re.compile(r"https?://\S+")
 _TABLE_ROW_RE       = re.compile(r"^\s*\|.*\|\s*$")
 _TABLE_ROW_NOPIPE_RE = re.compile(r"^\s*[^|].*[^|]\s*$")
+
+# -----------------------------
+# Math rendering regex & constants
+# -----------------------------
+
+# Math delimiters are scanned instead of matched with one large regex.  This
+# lets the renderer distinguish escaped/currency dollars and skip code spans.
+MATH_COLOR = CYAN
+MATH_BOLD = BOLD
 
 # -----------------------------
 # Voice renderer config
@@ -77,6 +97,626 @@ _TEXT_PLACEHOLDER = "You can see the text in our conversation history."
 _TABLE_PLACEHOLDER = "See the table in our conversation history."
 
 _TEXT_FENCE_LABELS = {"text", "txt", ""}
+
+
+# ============================================================
+# Math Rendering (LaTeX → Unicode for terminal)
+# ============================================================
+
+# LaTeX command → Unicode mapping
+_LATEX_UNICODE_MAP: dict[str, str] = {
+    # Greek letters
+    r"\alpha": "α", r"\beta": "β", r"\gamma": "γ", r"\delta": "δ",
+    r"\epsilon": "ε", r"\varepsilon": "ε", r"\zeta": "ζ", r"\eta": "η",
+    r"\theta": "θ", r"\vartheta": "ϑ", r"\iota": "ι", r"\kappa": "κ",
+    r"\lambda": "λ", r"\mu": "μ", r"\nu": "ν", r"\xi": "ξ",
+    r"\omicron": "ο", r"\pi": "π", r"\varpi": "ϖ", r"\rho": "ρ",
+    r"\varrho": "ϱ", r"\sigma": "σ", r"\varsigma": "ς", r"\tau": "τ",
+    r"\upsilon": "υ", r"\phi": "φ", r"\varphi": "φ", r"\chi": "χ",
+    r"\psi": "ψ", r"\omega": "ω",
+    r"\Gamma": "Γ", r"\Delta": "Δ", r"\Theta": "Θ", r"\Lambda": "Λ",
+    r"\Xi": "Ξ", r"\Pi": "Π", r"\Sigma": "Σ", r"\Upsilon": "Υ",
+    r"\Phi": "Φ", r"\Psi": "Ψ", r"\Omega": "Ω",
+
+    # Binary operators & relations
+    r"\pm": "±", r"\mp": "∓", r"\times": "×", r"\div": "÷",
+    r"\cdot": "·", r"\ast": "∗", r"\star": "⋆", r"\circ": "∘",
+    r"\bullet": "•", r"\oplus": "⊕", r"\ominus": "⊖", r"\otimes": "⊗",
+    r"\oslash": "⊘", r"\odot": "⊙", r"\cap": "∩", r"\cup": "∪",
+    r"\sqcap": "⊓", r"\sqcup": "⊔", r"\vee": "∨", r"\wedge": "∧",
+    r"\setminus": "∖", r"\wr": "≀",
+
+    # Relations
+    r"\le": "≤", r"\leq": "≤", r"\ge": "≥", r"\geq": "≥",
+    r"\ll": "≪", r"\gg": "≫", r"\prec": "≺", r"\succ": "≻",
+    r"\preceq": "⪯", r"\succeq": "⪰", r"\subset": "⊂", r"\supset": "⊃",
+    r"\subseteq": "⊆", r"\supseteq": "⊇", r"\sqsubset": "⊏", r"\sqsupset": "⊐",
+    r"\in": "∈", r"\notin": "∉", r"\ni": "∋", r"\owns": "∋",
+    r"\mid": "∣", r"\nmid": "∤", r"\parallel": "∥", r"\nparallel": "∦",
+    r"\sim": "∼", r"\simeq": "≃", r"\approx": "≈", r"\cong": "≅",
+    r"\equiv": "≡", r"\propto": "∝", r"\neq": "≠", r"\ne": "≠",
+    r"\not\equiv": "≢", r"\models": "⊧", r"\vdash": "⊢", r"\dashv": "⊣",
+
+    # Arrows
+    r"\to": "→", r"\rightarrow": "→", r"\leftarrow": "←",
+    r"\Rightarrow": "⇒", r"\Leftarrow": "⇐", r"\Leftrightarrow": "⇔",
+    r"\iff": "⇔", r"\implies": "⇒", r"\impliedby": "⇐",
+    r"\mapsto": "↦", r"\longmapsto": "⟼",
+    r"\uparrow": "↑", r"\downarrow": "↓", r"\updownarrow": "↕",
+    r"\Uparrow": "⇑", r"\Downarrow": "⇓", r"\Updownarrow": "⇕",
+
+    # Set / logic
+    r"\emptyset": "∅", r"\varnothing": "∅", r"\infty": "∞",
+    r"\forall": "∀", r"\exists": "∃", r"\nexists": "∄",
+    r"\neg": "¬", r"\lnot": "¬", r"\land": "∧", r"\lor": "∨",
+    r"\top": "⊤", r"\bot": "⊥", r"\models": "⊧", r"\vdash": "⊢",
+
+    # Calculus / analysis
+    r"\partial": "∂", r"\nabla": "∇", r"\int": "∫", r"\oint": "∮",
+    r"\iint": "∬", r"\iiint": "∭", r"\oint": "∮", r"\sum": "∑",
+    r"\prod": "∏", r"\coprod": "∐", r"\lim": "lim", r"\limsup": "lim sup",
+    r"\liminf": "lim inf", r"\sup": "sup", r"\inf": "inf",
+    r"\max": "max", r"\min": "min", r"\det": "det", r"\deg": "deg",
+    r"\log": "log", r"\ln": "ln", r"\exp": "exp", r"\sin": "sin",
+    r"\cos": "cos", r"\tan": "tan", r"\cot": "cot", r"\sec": "sec",
+    r"\csc": "csc", r"\arcsin": "arcsin", r"\arccos": "arccos",
+    r"\arctan": "arctan", r"\sinh": "sinh", r"\cosh": "cosh",
+    r"\tanh": "tanh", r"\operatorname": "",  # handled specially
+
+    # Brackets / delimiters
+    r"\langle": "⟨", r"\rangle": "⟩", r"\lceil": "⌈", r"\rceil": "⌉",
+    r"\lfloor": "⌊", r"\rfloor": "⌋", r"\lbrace": "{", r"\rbrace": "}",
+    r"\lbrack": "[", r"\rbrack": "]", r"\vert": "|", r"\Vert": "‖",
+
+    # Accents (combining - handled in post-processing)
+    r"\hat": "^", r"\widehat": "^", r"\tilde": "~", r"\widetilde": "~",
+    r"\bar": "¯", r"\overline": "¯", r"\underline": "_",
+    r"\vec": "→", r"\overrightarrow": "→", r"\overleftarrow": "←",
+    r"\dot": "̇", r"\ddot": "̈", r"\dddot": "⃛", r"\ddddot": "⃜",
+
+    # Misc symbols
+    r"\cdots": "⋯", r"\ldots": "…", r"\vdots": "⋮", r"\ddots": "⋱",
+    r"\pm": "±", r"\mp": "∓", r"\times": "×", r"\div": "÷",
+    r"\aleph": "ℵ", r"\beth": "ℶ", r"\gimel": "ℷ", r"\daleth": "ℸ",
+    r"\hbar": "ℏ", r"\hslash": "ℏ", r"\imath": "ı", r"\jmath": "ȷ",
+    r"\ell": "ℓ", r"\wp": "℘", r"\Re": "ℜ", r"\Im": "ℑ",
+    r"\nabla": "∇", r"\partial": "∂", r"\triangle": "△",
+    r"\triangleleft": "◁", r"\triangleright": "▷",
+    r"\square": "□", r"\blacksquare": "■",
+    r"\diamond": "◇", r"\Diamond": "◇",
+    r"\clubsuit": "♣", r"\diamondsuit": "♦",
+    r"\heartsuit": "♥", r"\spadesuit": "♠",
+    r"\angle": "∠", r"\measuredangle": "∡", r"\sphericalangle": "∢",
+    r"\perp": "⟂", r"\parallel": "∥", r"\nparallel": "∦",
+    r"\because": "∵", r"\therefore": "∴", r"\ratio": "∶",
+    r"\propto": "∝", r"\sim": "∼", r"\approx": "≈",
+    r"\cong": "≅", r"\simeq": "≃", r"\equiv": "≡",
+    r"\neq": "≠", r"\ne": "≠", r"\le": "≤", r"\leq": "≤",
+    r"\ge": "≥", r"\geq": "≥", r"\ll": "≪", r"\gg": "≫",
+    r"\subset": "⊂", r"\supset": "⊃", r"\subseteq": "⊆",
+    r"\supseteq": "⊇", r"\in": "∈", r"\notin": "∉",
+    r"\ni": "∋", r"\owns": "∋", r"\mid": "∣", r"\nmid": "∤",
+    r"\vdash": "⊢", r"\dashv": "⊣", r"\models": "⊧",
+    r"\parallel": "∥", r"\nparallel": "∦",
+
+    # Script / blackboard / fraktur (common math alphabets)
+    r"\mathbb{R}": "ℝ", r"\mathbb{C}": "ℂ", r"\mathbb{N}": "ℕ",
+    r"\mathbb{Z}": "ℤ", r"\mathbb{Q}": "ℚ", r"\mathbb{H}": "ℍ",
+    r"\mathbb{P}": "ℙ", r"\mathbb{E}": "𝔼", r"\mathbb{F}": "𝔽",
+    r"\mathcal{A}": "𝒜", r"\mathcal{B}": "ℬ", r"\mathcal{C}": "𝒞",
+    r"\mathcal{D}": "𝒟", r"\mathcal{E}": "ℰ", r"\mathcal{F}": "ℱ",
+    r"\mathcal{G}": "𝒢", r"\mathcal{H}": "ℋ", r"\mathcal{I}": "ℐ",
+    r"\mathcal{L}": "ℒ", r"\mathcal{M}": "ℳ", r"\mathcal{N}": "𝒩",
+    r"\mathcal{O}": "𝒪", r"\mathcal{P}": "𝒫", r"\mathcal{Q}": "𝒬",
+    r"\mathcal{R}": "ℛ", r"\mathcal{S}": "𝒮", r"\mathcal{T}": "𝒯",
+    r"\mathcal{U}": "𝒰", r"\mathcal{V}": "𝒱", r"\mathcal{W}": "𝒲",
+    r"\mathcal{X}": "𝒳", r"\mathcal{Y}": "𝒴", r"\mathcal{Z}": "𝒵",
+    r"\mathfrak{a}": "𝔞", r"\mathfrak{b}": "𝔟", r"\mathfrak{g}": "𝔤",
+    r"\mathfrak{h}": "𝔥", r"\mathfrak{m}": "𝔪", r"\mathfrak{n}": "𝔫",
+    r"\mathfrak{p}": "𝔭", r"\mathfrak{q}": "𝔮", r"\mathfrak{r}": "𝔯",
+    r"\mathfrak{A}": "𝔄", r"\mathfrak{B}": "𝔅", r"\mathfrak{G}": "𝔊",
+    r"\mathfrak{H}": "ℌ", r"\mathfrak{M}": "𝔐", r"\mathfrak{N}": "𝔑",
+    r"\mathfrak{P}": "𝔓", r"\mathfrak{Q}": "𝔔", r"\mathfrak{R}": "ℜ",
+    r"\mathfrak{X}": "𝔛", r"\mathfrak{Y}": "𝔜",
+
+    # Spacing
+    r"\,": " ", r"\;": "  ", r"\:": " ", r"\!": "",
+    r"\quad": "    ", r"\qquad": "        ",
+}
+
+# Sub/superscript character maps.  A script is converted inline only when
+# every character has a faithful Unicode form; otherwise explicit grouping is
+# retained so e^{x/2} never becomes the misleading ex/2.
+_SUBSCRIPT_MAP = str.maketrans(
+    "0123456789+-=()aeioruvx",
+    "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑᵢₒᵣᵤᵥₓ",
+)
+_SUPERSCRIPT_MAP = str.maketrans(
+    "0123456789+-=()abcdefghijklmnoprstuvwxyz",
+    "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ᵃᵇᶜᵈᵉᶠᵍʰⁱʲᵏˡᵐⁿᵒᵖʳˢᵗᵘᵛʷˣʸᶻ",
+)
+
+_STYLE_ALPHABETS: dict[str, dict[str, str]] = {}
+for _command, _unicode in _LATEX_UNICODE_MAP.items():
+    _style_match = re.fullmatch(
+        r"\\(mathbb|mathcal|mathfrak)\{([^{}])\}", _command
+    )
+    if _style_match:
+        _STYLE_ALPHABETS.setdefault(_style_match.group(1), {})[
+            _style_match.group(2)
+        ] = _unicode
+
+
+def _format_script(value: str, superscript: bool) -> str:
+    """Return a readable script without dropping significant grouping."""
+    value = value.strip()
+    marker = "^" if superscript else "_"
+    if not value:
+        return marker
+    table = _SUPERSCRIPT_MAP if superscript else _SUBSCRIPT_MAP
+    if all(ord(char) in table for char in value):
+        return value.translate(table)
+    return f"{marker}({value})"
+
+
+def _simple_math_atom(value: str) -> bool:
+    return bool(re.fullmatch(r"[^\s+*/=<>≤≥,;:−-]+", value))
+
+
+def _fraction_term(value: str) -> str:
+    value = value.strip()
+    if _simple_math_atom(value):
+        return value
+    if len(value) >= 2 and value[0] == "(" and value[-1] == ")":
+        return value
+    return f"({value})"
+
+
+_MAX_LATEX_NESTING = 80
+
+
+class _LatexParser:
+    """Small balanced parser for presentation-oriented LaTeX math.
+
+    It deliberately does not try to evaluate math.  It preserves the expression
+    while replacing common TeX constructs with terminal-friendly Unicode.
+    """
+
+    def __init__(self, source: str):
+        self.source = source
+        self.pos = 0
+        self.depth = 0
+
+    def parse(self, in_group: bool = False) -> str:
+        output: list[str] = []
+        while self.pos < len(self.source):
+            char = self.source[self.pos]
+            if char == "}":
+                if in_group:
+                    break
+                self.pos += 1
+                continue
+            if char == "{":
+                output.append(self._braced_group())
+                continue
+            if char == "\\":
+                output.append(self._parse_command())
+                continue
+            if char in "^_":
+                self.pos += 1
+                output.append(_format_script(self._argument(), char == "^"))
+                continue
+            if char == "&":
+                output.append(" ")
+                self.pos += 1
+                continue
+            if char == "~":
+                output.append(" ")
+                self.pos += 1
+                continue
+            output.append(char)
+            self.pos += 1
+        return "".join(output)
+
+    def _braced_group(self) -> str:
+        """Consume a braced group, degrading to raw text at the depth limit."""
+        if self.depth >= _MAX_LATEX_NESTING:
+            # _raw_group() scans iteratively, so adversarial nesting cannot
+            # exhaust Python's call stack.  The untouched inner expression is
+            # more useful than crashing or silently discarding it.
+            return self._raw_group()
+        self.pos += 1
+        self.depth += 1
+        try:
+            value = self.parse(in_group=True)
+        finally:
+            self.depth -= 1
+        if self.pos < len(self.source) and self.source[self.pos] == "}":
+            self.pos += 1
+        return value
+
+    def _skip_spaces(self) -> None:
+        while self.pos < len(self.source) and self.source[self.pos].isspace():
+            self.pos += 1
+
+    def _argument(self) -> str:
+        self._skip_spaces()
+        if self.pos >= len(self.source):
+            return ""
+        if self.source[self.pos] == "{":
+            return self._braced_group()
+        if self.source[self.pos] == "\\":
+            return self._parse_command()
+        value = self.source[self.pos]
+        self.pos += 1
+        return value
+
+    def _raw_group(self) -> str:
+        """Consume one balanced braced group without converting its contents."""
+        self._skip_spaces()
+        if self.pos >= len(self.source) or self.source[self.pos] != "{":
+            return self._argument()
+        self.pos += 1
+        start = self.pos
+        depth = 1
+        while self.pos < len(self.source):
+            char = self.source[self.pos]
+            if char == "\\":
+                self.pos = min(len(self.source), self.pos + 2)
+                continue
+            if char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0:
+                    value = self.source[start:self.pos]
+                    self.pos += 1
+                    return value
+            self.pos += 1
+        return self.source[start:]
+
+    def _optional_index(self) -> str | None:
+        self._skip_spaces()
+        if self.pos >= len(self.source) or self.source[self.pos] != "[":
+            return None
+        self.pos += 1
+        start = self.pos
+        depth = 1
+        while self.pos < len(self.source):
+            char = self.source[self.pos]
+            if char == "\\":
+                self.pos = min(len(self.source), self.pos + 2)
+                continue
+            if char == "[":
+                depth += 1
+            elif char == "]":
+                depth -= 1
+                if depth == 0:
+                    value = self.source[start:self.pos]
+                    self.pos += 1
+                    return _latex_to_unicode(value)
+            self.pos += 1
+        return _latex_to_unicode(self.source[start:])
+
+    def _environment(self, environment: str) -> str:
+        environment = environment.strip()
+        end_pattern = re.compile(
+            r"\\end\s*\{\s*" + re.escape(environment) + r"\s*\}"
+        )
+        end_match = end_pattern.search(self.source, self.pos)
+        if end_match:
+            body = self.source[self.pos:end_match.start()]
+            self.pos = end_match.end()
+        else:
+            body = self.source[self.pos:]
+            self.pos = len(self.source)
+
+        rows = body.split(r"\\")
+        converted_rows = [
+            [_latex_to_unicode(cell) for cell in row.split("&")]
+            for row in rows
+        ]
+        matrix_delimiters = {
+            "matrix": ("", ""),
+            "pmatrix": ("(", ")"),
+            "bmatrix": ("[", "]"),
+            "Bmatrix": ("{", "}"),
+            "vmatrix": ("|", "|"),
+            "Vmatrix": ("‖", "‖"),
+            "smallmatrix": ("", ""),
+        }
+        if environment in matrix_delimiters:
+            left, right = matrix_delimiters[environment]
+            body_text = "; ".join(
+                ", ".join(cell for cell in row if cell) for row in converted_rows
+            )
+            return f"{left}{body_text}{right}"
+        if environment == "cases":
+            body_text = "; ".join(
+                ", ".join(cell for cell in row if cell) for row in converted_rows
+            )
+            return "{" + body_text
+        if environment in {"aligned", "align", "alignat", "gathered", "gather", "split"}:
+            return "\n".join("".join(row) for row in converted_rows)
+        return "\n".join(", ".join(row) for row in converted_rows)
+
+    def _parse_command(self) -> str:
+        if self.source[self.pos] == "\\":
+            self.pos += 1
+        if self.pos >= len(self.source):
+            return "\\"
+
+        char = self.source[self.pos]
+        if char == "\\":
+            self.pos += 1
+            return "\n"
+        if char in "{}$%#&_":
+            self.pos += 1
+            return char
+        if char in ",;:!":
+            self.pos += 1
+            return "" if char == "!" else " "
+        if not char.isalpha():
+            self.pos += 1
+            return _LATEX_UNICODE_MAP.get("\\" + char, char)
+
+        start = self.pos
+        while self.pos < len(self.source) and self.source[self.pos].isalpha():
+            self.pos += 1
+        name = self.source[start:self.pos]
+        command = "\\" + name
+
+        if name in {"left", "right"}:
+            if self.pos < len(self.source) and self.source[self.pos] == ".":
+                self.pos += 1
+            return ""
+        if name in {"displaystyle", "textstyle", "scriptstyle", "scriptscriptstyle", "limits", "nolimits"}:
+            return ""
+        if name == "begin":
+            return self._environment(self._raw_group())
+        if name == "end":
+            self._raw_group()
+            return ""
+        if name in {"frac", "dfrac", "tfrac", "nicefrac"}:
+            numerator = self._argument()
+            denominator = self._argument()
+            return f"{_fraction_term(numerator)}/{_fraction_term(denominator)}"
+        if name == "sqrt":
+            index = self._optional_index()
+            argument = self._argument()
+            value = argument if _simple_math_atom(argument) else f"({argument})"
+            if index is None:
+                return "√" + value
+            if index == "3":
+                return "∛" + value
+            if index == "4":
+                return "∜" + value
+            return f"√[{index}]" + value
+        if name == "binom":
+            top = self._argument()
+            bottom = self._argument()
+            return f"({top} choose {bottom})"
+        if name in {"text", "textrm", "textit", "textbf", "textsf", "texttt", "operatorname"}:
+            if self.pos < len(self.source) and self.source[self.pos] == "*":
+                self.pos += 1
+            return self._argument()
+        if name in {"mathrm", "mathbf", "mathit", "mathsf", "mathtt", "mathnormal", "boldsymbol", "bm"}:
+            return self._argument()
+        if name in _STYLE_ALPHABETS:
+            argument = self._argument()
+            alphabet = _STYLE_ALPHABETS[name]
+            return "".join(alphabet.get(char, char) for char in argument)
+        if name in {"hat", "widehat", "tilde", "widetilde", "bar", "overline", "underline", "vec", "overrightarrow", "overleftarrow", "dot", "ddot", "dddot", "ddddot"}:
+            argument = self._argument()
+            combining = {
+                "hat": "\u0302", "widehat": "\u0302",
+                "tilde": "\u0303", "widetilde": "\u0303",
+                "bar": "\u0304", "overline": "\u0305", "underline": "\u0332",
+                "vec": "\u20d7", "overrightarrow": "\u20d7", "overleftarrow": "\u20d6",
+                "dot": "\u0307", "ddot": "\u0308", "dddot": "\u20db", "ddddot": "\u20dc",
+            }[name]
+            return "".join(char + combining for char in argument)
+        if name == "not":
+            if self.pos < len(self.source) and self.source[self.pos] == "\\":
+                value = self._parse_command()
+            else:
+                value = self._argument()
+            return {
+                "=": "≠", "≡": "≢", "∈": "∉", "∋": "∌",
+                "⊂": "⊄", "⊃": "⊅", "⊆": "⊈", "⊇": "⊉",
+                "≈": "≉", "∼": "≁", "≅": "≇", "∣": "∤", "∥": "∦",
+            }.get(value, "¬" + value)
+        if name in {"hspace", "vspace", "label", "tag"}:
+            self._argument()
+            return ""
+        if command in _LATEX_UNICODE_MAP:
+            return _LATEX_UNICODE_MAP[command]
+        # Unknown commands remain legible instead of taking their argument or
+        # surrounding text with them.  The slash is TeX syntax, not the name.
+        return name
+
+
+def _latex_to_unicode(latex_str: str) -> str:
+    """Convert common LaTeX math to readable Unicode without evaluating it."""
+    if not latex_str:
+        return ""
+    source = _sanitize_terminal_text(latex_str).strip()
+    try:
+        rendered = _LatexParser(source).parse()
+    except RecursionError:
+        # Commands such as a long chain of ``\sqrt\sqrt…`` recurse without
+        # braced groups.  Keep the expression legible rather than allowing
+        # untrusted model output to crash the interface.
+        rendered = source
+    rendered = re.sub(r"[\t\r\f\v ]+", " ", rendered)
+    rendered = re.sub(r" *\n *", "\n", rendered)
+    return rendered.strip()
+
+
+def render_inline_math(latex_str: str) -> str:
+    """Render inline math without resetting a surrounding bold/italic span."""
+    unicode_math = _latex_to_unicode(latex_str)
+    return f"{MATH_COLOR}{unicode_math}{COLOR_RESET}"
+
+
+def _wrap_math_by_width(text: str, width: int) -> List[str]:
+    """Wrap math losslessly by display width, preferring operator boundaries."""
+    width = max(1, width)
+    if text == "":
+        return [""]
+
+    output: list[str] = []
+    break_characters = " +-−=≤≥<>→←⇒⇐,;"
+    for logical_line in text.split("\n"):
+        remaining = logical_line
+        if not remaining:
+            output.append("")
+            continue
+        while display_width(remaining) > width:
+            prefix = truncate_to_width(remaining, width)
+            if not prefix:  # A narrow column cannot fit even one wide glyph.
+                prefix = remaining[0]
+            cut = len(prefix)
+            operator = max(prefix.rfind(char) for char in break_characters)
+            if operator >= max(1, cut // 2):
+                cut = operator + 1
+            output.append(remaining[:cut].rstrip())
+            remaining = remaining[cut:].lstrip()
+        output.append(remaining)
+    return output or [""]
+
+
+def render_display_math(latex_str: str, term_width: int) -> List[str]:
+    """Render and centre display math, wrapping without discarding content."""
+    unicode_math = _latex_to_unicode(latex_str)
+    lines = _wrap_math_by_width(unicode_math, max(1, term_width))
+    centered: list[str] = []
+    for line in lines:
+        padding = max(0, (term_width - display_width(line)) // 2)
+        centered.append(" " * padding + f"{MATH_COLOR}{MATH_BOLD}{line}{RESET}")
+    return centered
+
+
+def _is_escaped(text: str, index: int) -> bool:
+    backslashes = 0
+    index -= 1
+    while index >= 0 and text[index] == "\\":
+        backslashes += 1
+        index -= 1
+    return backslashes % 2 == 1
+
+
+def _math_span_at(text: str, start: int) -> tuple[int, str, bool] | None:
+    """Return ``(end, content, display)`` for math beginning at *start*."""
+    if _is_escaped(text, start):
+        return None
+    if text.startswith(r"\(", start):
+        opener_length, closer, display = 2, r"\)", False
+    elif text.startswith(r"\[", start):
+        opener_length, closer, display = 2, r"\]", True
+    elif text.startswith("$$", start):
+        opener_length, closer, display = 2, "$$", True
+    elif text.startswith("$", start):
+        opener_length, closer, display = 1, "$", False
+    else:
+        return None
+
+    content_start = start + opener_length
+    if content_start >= len(text):
+        return None
+    if not display and text[content_start].isspace():
+        return None
+
+    search = content_start
+    while search < len(text):
+        end = text.find(closer, search)
+        if end < 0:
+            return None
+        if _is_escaped(text, end):
+            search = end + len(closer)
+            continue
+        # A single-dollar span closes at the first valid dollar, even when
+        # the next character opens an adjacent span ("$x$$x$").  A true
+        # display opener was already recognized by the "elif" above.
+        content = text[content_start:end]
+        if not display and "\n" in content:
+            return None
+        if not content.strip():
+            return None
+        if closer == "$":
+            if end == content_start or text[end - 1].isspace():
+                search = end + 1
+                continue
+            # Pandoc's currency guard: a dollar immediately before a digit is
+            # much more likely to start a price than to close inline math.
+            if end + 1 < len(text) and text[end + 1].isdigit():
+                search = end + 1
+                continue
+            # An unescaped dollar inside the candidate content would itself
+            # have closed the span; matching past it glues separate dollar
+            # segments together ($5 and $10; US$5 ... must never be math).
+            if any(
+                not _is_escaped(text, pos)
+                for pos in range(content_start, end)
+                if text[pos] == "$"
+            ):
+                search = end + 1
+                continue
+        return end + len(closer), content, display
+    return None
+
+
+def _stash_inline_math(text: str) -> tuple[str, list[str]]:
+    """Stash math spans, leaving malformed and escaped delimiters untouched."""
+    output: list[str] = []
+    stash: list[str] = []
+    index = 0
+    while index < len(text):
+        span = _math_span_at(text, index)
+        if span is None:
+            # An unmatched opener is stashed verbatim so the later escape
+            # pass cannot eat its backslash: a model writing "\(" meant
+            # math that never closed, and "(\" would hide the intent.
+            opener = next(
+                (
+                    candidate
+                    for candidate in (r"\(", r"\[", "$$", "$")
+                    if text.startswith(candidate, index)
+                    and not _is_escaped(text, index)
+                ),
+                None,
+            )
+            if opener is None:
+                output.append(text[index])
+                index += 1
+            else:
+                stash.append(opener)
+                output.append(f"\x00M{len(stash) - 1}\x00")
+                index += len(opener)
+            continue
+        end, content, _ = span
+        token = f"\x00M{len(stash)}\x00"
+        stash.append(render_inline_math(content))
+        output.append(token)
+        index = end
+    return "".join(output), stash
+
+
+def _display_math_block(lines: Sequence[str], start: int) -> tuple[str, int] | None:
+    """Read a standalone display block and return its content and next line."""
+    first = lines[start].lstrip()
+    remaining = "\n".join([first, *lines[start + 1:]])
+    span = _math_span_at(remaining, 0)
+    if span is None:
+        return None
+    end, content, display = span
+    if not display:
+        return None
+    same_line_tail = remaining[end:].split("\n", 1)[0]
+    if same_line_tail.strip():
+        return None
+    consumed_newlines = remaining[:end].count("\n")
+    return content, start + consumed_newlines + 1
 
 
 # ============================================================
@@ -187,6 +827,7 @@ def highlight_code(code: str, lang: str = '', style: str = 'monokai') -> str:
     Highlight code using pygments.
     Returns ANSI-colored code string.
     """
+    code = _sanitize_terminal_text(code)
     pyg = _get_pygments()
     if not pyg:
         return code
@@ -393,9 +1034,16 @@ def _stash(pattern: re.Pattern, text: str, formatter, prefix: str = "") -> tuple
 
 
 def _restore_stash(text: str, stash: Sequence[str], prefix: str = "") -> str:
-    for i, value in enumerate(stash):
-        text = text.replace(f"\x00{prefix}{i}\x00", value)
-    return text
+    """Restore one stash in a single pass, without token-replacement cascades."""
+    if not stash:
+        return text
+    token_re = re.compile(r"\x00" + re.escape(prefix) + r"([0-9]+)\x00")
+
+    def repl(match: re.Match) -> str:
+        index = int(match.group(1))
+        return stash[index] if index < len(stash) else match.group(0)
+
+    return token_re.sub(repl, text)
 
 
 def _apply_emphasis(text: str) -> str:
@@ -443,19 +1091,110 @@ def _osc8_link(url: str, text: str) -> str:
         _osc8_link("https://google.com", "\\033[4;34mhttps://google.com\\033[0m")
         _osc8_link("https://example.com", "Example Site")
     """
-    return f"\033]8;;{url}\033\\{text}\033]8;;\033\\"
+    safe_url = _sanitize_terminal_text(url).replace("\n", "").replace("\t", "")
+    return f"\033]8;;{safe_url}\033\\{text}\033]8;;\033\\"
 
+
+def _delimiter_pairs(text: str, opener: str, closer: str) -> dict[int, int]:
+    """Return balanced, unescaped delimiter offsets in one linear scan."""
+    pairs: dict[int, int] = {}
+    stack: list[int] = []
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char == "\\" and index + 1 < len(text):
+            index += 2
+            continue
+        if char == opener:
+            stack.append(index)
+        elif char == closer and stack:
+            pairs[stack.pop()] = index
+        index += 1
+    return pairs
+
+
+def _markdown_link_at(
+    text: str,
+    start: int,
+    bracket_pairs: dict[int, int] | None = None,
+    paren_pairs: dict[int, int] | None = None,
+) -> tuple[int, str, str, bool] | None:
+    """Parse one inline link/image with balanced labels and destinations."""
+    image = text.startswith("![", start)
+    if not image and not text.startswith("[", start):
+        return None
+    if _is_escaped(text, start):
+        return None
+
+    if bracket_pairs is None:
+        bracket_pairs = _delimiter_pairs(text, "[", "]")
+    if paren_pairs is None:
+        paren_pairs = _delimiter_pairs(text, "(", ")")
+
+    label_open = start + 1 if image else start
+    label_end = bracket_pairs.get(label_open)
+    if label_end is None or not text.startswith("](", label_end):
+        return None
+    destination_open = label_end + 1
+    destination_end = paren_pairs.get(destination_open)
+    if destination_end is None:
+        return None
+    return (
+        destination_end + 1,
+        text[label_open + 1:label_end],
+        text[destination_open + 1:destination_end],
+        image,
+    )
+
+
+def _stash_markdown_links(text: str, image: bool) -> tuple[str, list[str]]:
+    """Stash links without truncating nested parentheses or malformed input."""
+    if ("![" if image else "[") not in text:
+        return text, []
+    bracket_pairs = _delimiter_pairs(text, "[", "]")
+    paren_pairs = _delimiter_pairs(text, "(", ")")
+    output: list[str] = []
+    stash: list[str] = []
+    prefix = "I" if image else "L"
+    index = 0
+    while index < len(text):
+        candidate = text.startswith("![", index) if image else text.startswith("[", index)
+        parsed = (
+            _markdown_link_at(text, index, bracket_pairs, paren_pairs)
+            if candidate else None
+        )
+        if parsed is None or parsed[3] != image:
+            output.append(text[index])
+            index += 1
+            continue
+        end, label, destination, _ = parsed
+        if image:
+            value = _osc8_link(
+                destination,
+                f"{MAG}{UNDER}{label.strip() or 'image'}{UNDER_OFF}{COLOR_RESET}",
+            )
+        else:
+            value = _osc8_link(
+                destination,
+                f"{UNDER}{BLUE}{label}{UNDER_OFF}{COLOR_RESET}",
+            )
+        stash.append(value)
+        output.append(f"\x00{prefix}{len(stash) - 1}\x00")
+        index = end
+    return "".join(output), stash
 
 def render_inline(text: str) -> str:
     """Apply inline markdown formatting for terminal output.
 
-    Architecture — three-stash pipeline:
+    Architecture — five-stash pipeline:
+      M (math)  — inline math $...$ and \\(...)\\), rendered to Unicode.
       C (code)  — backtick spans, stashed verbatim before any processing.
+      I (image) — ``![alt](url)`` turned into a linked image label.
       L (link)  — ``[display](url)`` turned into an OSC 8 hyperlink.
       U (url)   — bare ``https?://`` URLs turned into OSC 8 hyperlinks.
 
     Each stash uses a distinct single-letter prefix so their placeholder
-    tokens (``\\x00C0\\x00``, ``\\x00L0\\x00``, ``\\x00U0\\x00``, …) never
+    tokens (``\\x00M0\\x00``, ``\\x00C0\\x00``, ``\\x00L0\\x00``, ``\\x00U0\\x00``, …) never
     collide, fixing the original single-namespace collision bug.
 
     Nesting — bold / italic close with targeted off-codes (\\033[22m /
@@ -469,8 +1208,11 @@ def render_inline(text: str) -> str:
     """
     if not text:
         return ""
+    text = _sanitize_terminal_text(text)
+    if not text:
+        return ""
 
-    # ── 1. Code spans — literal; stash before any other processing ──────────
+    # ── 0. Code spans — literal; stash before math so `$x$` in code stays literal ───
     text, code_stash = _stash(
         INLINE_CODE_RE,
         text,
@@ -478,27 +1220,14 @@ def render_inline(text: str) -> str:
         prefix="C",
     )
 
+    # ── 1. Inline math $...$ and \(...\) — render to Unicode ────────────────
+    text, math_stash = _stash_inline_math(text)
+
     # ── 2. Markdown images ![alt](url) → compact linked image label ────────
-    text, image_stash = _stash(
-        IMAGE_RE,
-        text,
-        lambda m: _osc8_link(
-            m.group(2),
-            f"{MAG}{UNDER}{m.group(1).strip() or 'image'}{UNDER_OFF}{COLOR_RESET}",
-        ),
-        prefix="I",
-    )
+    text, image_stash = _stash_markdown_links(text, image=True)
 
     # ── 3. Markdown links [display](url) → pretty name + OSC 8 hyperlink ───
-    text, link_stash = _stash(
-        LINK_RE,
-        text,
-        lambda m: _osc8_link(
-            m.group(2),
-            f"{UNDER}{BLUE}{m.group(1)}{UNDER_OFF}{COLOR_RESET}",
-        ),
-        prefix="L",
-    )
+    text, link_stash = _stash_markdown_links(text, image=False)
 
     # ── 4. Bare https?:// URLs not already covered by a link stash ──────────
     text, url_stash = _stash(
@@ -523,6 +1252,7 @@ def render_inline(text: str) -> str:
     text = _restore_stash(text, url_stash,  prefix="U")
     text = _restore_stash(text, link_stash, prefix="L")
     text = _restore_stash(text, image_stash, prefix="I")
+    text = _restore_stash(text, math_stash, prefix="M")
     text = _restore_stash(text, code_stash, prefix="C")
 
     return text
@@ -547,17 +1277,22 @@ def split_md_table_row(line: str) -> List[str]:
 
     for ch in s:
         if escaped:
+            # Keep the escape pair verbatim; render_inline's escape pass
+            # un-escapes it (so \| becomes a literal pipe in the cell).
+            cur.append("\\")
             cur.append(ch)
             escaped = False
         elif ch == "\\":
             escaped = True
         elif ch == "|":
-            cells.append("".join(cur).strip().replace(r"\|", "|"))
+            cells.append("".join(cur).strip())
             cur = []
         else:
             cur.append(ch)
 
-    cells.append("".join(cur).strip().replace(r"\|", "|"))
+    if escaped:
+        cur.append("\\")
+    cells.append("".join(cur).strip())
 
     # For no-outer-pipe tables, preserve the split only if it actually looks tabular.
     if not has_outer_pipes and len(cells) < 2:
@@ -639,6 +1374,66 @@ def _wrap_plain_by_width(text: str, width: int) -> List[str]:
 
     if cur:
         lines.append(cur)
+
+    return lines or [""]
+
+
+def _wrap_rendered_by_width(text: str, width: int) -> List[str]:
+    """Word-wrap rendered prose without splitting ANSI control sequences.
+
+    Inline Markdown has already been rendered when this helper runs, so layout
+    is based on terminal display width rather than Markdown or LaTeX source
+    length.  Words wider than the column are hard-broken without losing text.
+    """
+    width = max(1, width)
+    if not text or display_width(text) <= width:
+        return [text]
+
+    lines: List[str] = []
+    current = ""
+
+    for word in re.findall(r"\S+", text):
+        candidate = word if not current else f"{current} {word}"
+        if display_width(candidate) <= width:
+            current = candidate
+            continue
+
+        if current:
+            lines.append(current)
+            current = ""
+
+        if display_width(word) <= width:
+            current = word
+            continue
+
+        # Hard-break an over-long word.  Escape sequences are appended whole
+        # and contribute zero columns; visible characters never get discarded.
+        chunk = ""
+        chunk_width = 0
+        index = 0
+        while index < len(word):
+            escape = ANSI_ESCAPE.match(word, index)
+            if escape:
+                chunk += escape.group(0)
+                index = escape.end()
+                continue
+
+            char = word[index]
+            char_width = display_width(char)
+            if chunk_width and chunk_width + char_width > width:
+                lines.append(chunk)
+                chunk = ""
+                chunk_width = 0
+                continue
+
+            chunk += char
+            chunk_width += char_width
+            index += 1
+
+        current = chunk
+
+    if current:
+        lines.append(current)
 
     return lines or [""]
 
@@ -1008,13 +1803,20 @@ def render_markdown_terminal(text: str, highlight_code_blocks: bool = True) -> s
         text: Markdown text to render
         highlight_code_blocks: Whether to apply syntax highlighting to code blocks (default: True)
     """
+    text = _sanitize_terminal_text(text)
     term_width, _ = _term_size()
 
-    # Pre-process <thought> XML tags into distinct rendered blocks
+    # Display math ($$...$$ / \[...\]) is detected per-line in the loop below,
+    # after the code-fence check, so fenced code containing "$$" is never
+    # rewritten as math.
+    # Pre-render thought blocks behind NUL tokens.  Source NULs were removed
+    # above, so only these trusted tokens can select the generated ANSI blocks.
+    thought_blocks: List[List[str]] = []
+
     def _repl_think(m):
         content = m.group(1) or m.group(2) or ""
-        rendered_lines = _render_thinking_block(content, term_width)
-        return "\n" + "\n".join(rendered_lines) + "\n"
+        thought_blocks.append(_render_thinking_block(content, term_width))
+        return f"\n\x00T{len(thought_blocks) - 1}\x00\n"
 
     text = re.sub(r"<(?:thought|think)>\s*(.*?)\s*</(?:thought|think)>", _repl_think, text, flags=re.DOTALL)
 
@@ -1030,6 +1832,12 @@ def render_markdown_terminal(text: str, highlight_code_blocks: bool = True) -> s
     while i < num_lines:
         line = lines[i]
         stripped = line.strip()
+
+        thought_token = re.fullmatch(r"\x00T([0-9]+)\x00", stripped)
+        if thought_token:
+            rendered.extend(thought_blocks[int(thought_token.group(1))])
+            i += 1
+            continue
 
         # Code block open / close. Supports backtick and tilde fences.
         fence = FENCE_RE.match(line)
@@ -1050,6 +1858,17 @@ def render_markdown_terminal(text: str, highlight_code_blocks: bool = True) -> s
             code_lines.append(line.rstrip())
             i += 1
             continue
+
+        # Standalone display math ($$...$$ or \[...\]) — rendered centred on
+        # its own lines.  The startswith gate keeps long documents O(n): only
+        # candidate openers pay for the join-and-scan.
+        if stripped.startswith("$$") or stripped.startswith("\\["):
+            display_block = _display_math_block(lines, i)
+            if display_block is not None:
+                content, next_i = display_block
+                rendered.extend(render_display_math(content, term_width))
+                i = next_i
+                continue
 
         # Setext headings. Must run before divider detection because --- can
         # be either a level-2 heading underline or a horizontal rule.
@@ -1139,8 +1958,9 @@ def render_markdown_terminal(text: str, highlight_code_blocks: bool = True) -> s
             i += 1
             continue
 
-        # Normal text
-        rendered.append(render_inline(line))
+        # Normal prose wraps to the terminal after inline rendering.  Other
+        # block types keep their own layout rules (or deliberate no-wrap rule).
+        rendered.extend(_wrap_rendered_by_width(render_inline(line), term_width))
         i += 1
 
     # Unclosed code block safety net

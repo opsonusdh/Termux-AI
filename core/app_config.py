@@ -38,6 +38,19 @@ import paths  # noqa: E402
 DEFAULT_CONFIG: dict = {
     "stt_path":    os.path.join(paths.ROOT, "Termux-STT"),
     "tts_enabled": False,
+    # "auto" starts at the preferred SPEECH_MODEL_SLOTS entry and falls
+    # back through the registry; "edge-tts" disables all cloud requests.
+    "speech_provider": "auto",
+    # Provider/model route id (for example openrouter/vendor/model:free).
+    # Blank selects the first registered model. Voices are remembered per
+    # route so switching models does not discard earlier choices.
+    "speech_model": "",
+    "speech_voices": {},
+    "edge_tts_voice": "en-US-AndrewNeural",
+    # The microphone loop (/autolisten): listen and send automatically.
+    # Independent of tts_enabled (/speak), which only controls spoken
+    # output; /listen is a one-shot capture and needs no config key.
+    "autolisten":  False,
     "use_groq":    False,
     "show_details": False,
     "autonomous":  False,
@@ -48,6 +61,26 @@ DEFAULT_CONFIG: dict = {
     "spill_trigger_tokens": 4000,
     "spill_enabled":        True,
 }
+
+
+def parse_speech_provider(value) -> str | None:
+    """Return the canonical speech provider name, or None for invalid input.
+
+    "heygen" and "openrouter" are legacy config spellings of "auto".
+    The numeric aliases remain for callers of the original two-option menu.
+    """
+    aliases = {
+        "1": "auto",
+        "auto": "auto",
+        "cloud": "auto",
+        "heygen": "auto",
+        "openrouter": "auto",
+        "2": "edge-tts",
+        "edge": "edge-tts",
+        "edge-tts": "edge-tts",
+        "edge_tts": "edge-tts",
+    }
+    return aliases.get(str(value or "").strip().casefold())
 
 
 def load_config() -> dict:

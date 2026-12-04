@@ -764,18 +764,133 @@ def list_archives() -> str:
 
 
 # ══════════════════════════════════════════════════════════════════════════
+# Work notes
+# ══════════════════════════════════════════════════════════════════════════
+
+_MARKER_TOKEN_ESTIMATE = 600        # ≈ 2400 chars: pointer + capped notes
+
+_NOTE_PROMPT_CHARS = 450            # the original prompt, kept verbatim
+_NOTE_THOUGHT_CHARS = 400           # what the model thought
+_NOTE_PROGRESS_CHARS = 300          # how far the work has gone
+_NOTE_OUTPUT_CHARS = 150            # the newest tool output, tail
+_NOTE_MAX_TOOLS = 12                # distinct tool names listed
+_NOTE_MAX_FILES = 10                # distinct paths listed
+_NOTE_TOTAL_CHARS = 1900            # hard cap for the whole notes block
+
+_FILE_ARG_KEYS = ("path", "file_path", "file", "target", "output_path")
+
+
+def _excerpt(text: str, limit: int, tail: bool = False) -> str:
+    """Collapse whitespace and cut to ``limit`` chars, head or tail first."""
+    flat = " ".join(str(text).split())
+    if len(flat) <= limit:
+        return flat
+    return ("…" + flat[-limit:]) if tail else (flat[:limit] + "…")
+
+
+def _extract_work_notes(messages: list[dict]) -> str:
+    """
+    Summarise an archived region into bounded, mechanical work notes.
+
+    This is what replaces "the messages are gone, here is an archive id":
+    the model that continues the work reads, in one bounded block, the
+    original prompt it was answering, what it thought, how far the work
+    got, and the details worth keeping.  Nothing here calls a model — the
+    summary is assembled deterministically from the raw messages at the
+    moment they are archived (the raw text stays retrievable by id).
+    """
+    prompt = ""
+    thoughts = ""
+    progress = ""
+    last_output = ""
+    tools: list[str] = []
+    files: list[str] = []
+
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        content = msg.get("content")
+
+        if role == "user" and not prompt and isinstance(content, str):
+            prompt = _excerpt(content, _NOTE_PROMPT_CHARS)
+
+        elif role == "assistant":
+            # The canonical reasoning key is ``reasoning_content``
+            # (llm_client normalises to it); ``reasoning`` is the legacy alias.
+            for key in ("reasoning_content", "reasoning"):
+                value = msg.get(key)
+                if isinstance(value, str) and value.strip():
+                    thoughts = _excerpt(value, _NOTE_THOUGHT_CHARS, tail=True)
+            if msg.get("tool_calls"):
+                for tc in msg["tool_calls"]:
+                    if not isinstance(tc, dict):
+                        continue
+                    fn = tc.get("function") or {}
+                    name = str(fn.get("name") or "?")
+                    if name not in tools:
+                        tools.append(name)
+                    try:
+                        args = json.loads(fn.get("arguments") or "{}")
+                    except (ValueError, TypeError):
+                        args = {}
+                    if isinstance(args, dict):
+                        for fkey in _FILE_ARG_KEYS:
+                            fval = args.get(fkey)
+                            if (isinstance(fval, str) and fval
+                                    and fval not in files):
+                                files.append(fval)
+            elif isinstance(content, str) and content.strip():
+                # Plain prose is the model's own progress statement; the
+                # head carries the sentence that states what was done.
+                progress = _excerpt(content, _NOTE_PROGRESS_CHARS)
+
+        elif role == "tool" and isinstance(content, str) and content.strip():
+            last_output = _excerpt(content, _NOTE_OUTPUT_CHARS, tail=True)
+
+    lines = ["WORK NOTES (auto-summary of the compressed region):"]
+    if prompt:
+        lines.append(f"- original prompt: {prompt}")
+    lines.append(f"- model thoughts: {thoughts or 'none captured'}")
+    if progress:
+        lines.append(f"- progress (last assistant note): {progress}")
+    if tools:
+        shown = ", ".join(tools[:_NOTE_MAX_TOOLS])
+        extra = len(tools) - _NOTE_MAX_TOOLS
+        if extra > 0:
+            shown += f" …+{extra} more"
+        lines.append(f"- tools used: {shown}")
+    if files:
+        shown = ", ".join(files[:_NOTE_MAX_FILES])
+        extra = len(files) - _NOTE_MAX_FILES
+        if extra > 0:
+            shown += f" …+{extra} more"
+        lines.append(f"- paths touched: {shown}")
+    if last_output:
+        lines.append(f"- newest tool result (tail): {last_output}")
+
+    notes = "\n".join(lines)
+    if len(notes) > _NOTE_TOTAL_CHARS:
+        notes = notes[:_NOTE_TOTAL_CHARS] + "…"
+    return notes
+
+
+# ══════════════════════════════════════════════════════════════════════════
 # Region compression
 # ══════════════════════════════════════════════════════════════════════════
 
 def _marker_text(archive_id: str, segments: int, raw_chars: int,
-                 new_chars: int) -> str:
-    return (
+                 new_chars: int, notes: str = "") -> str:
+    text = (
         f"[Compressed context {archive_id} — {segments} earlier segment(s) "
         f"(reasoning details, tool calls and tool outputs) compressed from "
         f"{raw_chars:,} to ~{new_chars:,} chars. The raw text is archived: "
         f"call retrieve_archive('{archive_id}') to read it back (it pages in "
         f"slices), then continue the work from there.]"
     )
+    if notes:
+        text += "\n\n" + notes
+    return text
 
 
 def _compress_region(messages: list[dict], budget_tokens: int | None = None,
@@ -918,7 +1033,7 @@ def _compress_region(messages: list[dict], budget_tokens: int | None = None,
                 + sum(comp_sizes[:k])
                 + sum(raw_sizes[k:])
                 + suffix_tokens
-                + 70                       # the marker message itself
+                + _MARKER_TOKEN_ESTIMATE   # the marker message + work notes
             )
             # A budget of None means "compress every eligible segment" — that
             # is the reactive path, where the provider already told us the
@@ -1000,6 +1115,7 @@ def _commit(groups: list[dict], chosen: list[int], level: int,
             len(chosen),
             _chars_of(raw_messages),
             compressed_new_chars,
+            notes=_extract_work_notes(raw_messages),
         ),
     })
 

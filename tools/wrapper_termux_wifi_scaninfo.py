@@ -1,6 +1,8 @@
 """Wrapper for Wi-Fi scan info command (Termux and Windows compatible).
 """
+import os
 import sys
+import signal
 import subprocess
 import json
 import re
@@ -8,6 +10,49 @@ import re
 GRAY  = "\033[90m"
 RED   = "\033[31m"
 RESET = "\033[0m"
+
+
+def _run_termux_command(cmd: list, timeout: float) -> str:
+    """Run a termux-* command in its own session; kill the whole group on timeout.
+
+    ``termux-wifi-scaninfo`` is an sh wrapper that spawns the Termux:API
+    ``termux-api`` binary.  When the Termux:API service stalls (Wi-Fi off is
+    enough), a plain ``subprocess.check_output(timeout=...)`` kills only the
+    sh wrapper: the termux-api child survives, reparented to PID 1, still
+    holding the caller's inherited stderr pipe.  Those orphans are what wedged
+    core/shell_runner's stream.close() in an uninterruptible futex wait.
+    ``start_new_session`` puts the whole tree in one process group so
+    ``killpg`` reaps both; ``stderr=DEVNULL`` means even a survivor holds no
+    caller pipe.  check_output semantics: the captured stdout is returned, a
+    non-zero exit raises CalledProcessError, a stall raises TimeoutExpired.
+    """
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        # Best-effort group kill; the original TimeoutExpired is re-raised so
+        # the caller's "timed out" handling keeps working.
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+        raise
+    if proc.returncode != 0:
+        raise subprocess.CalledProcessError(proc.returncode, cmd, output=out)
+    return out
 
 # Default timeout for Wi-Fi scan (can hang if Wi-Fi is off).
 # A scan of the visible networks is the *fallback* for the network check —
@@ -74,7 +119,7 @@ def get_wifi_scan_info(quiet: bool = False) -> list:
     try:
         if not quiet:
             print(f"{GRAY}[EXECUTING] termux-wifi-scaninfo{RESET}")
-        result = subprocess.check_output(['termux-wifi-scaninfo'], text=True, timeout=WIFI_SCAN_TIMEOUT)
+        result = _run_termux_command(['termux-wifi-scaninfo'], timeout=WIFI_SCAN_TIMEOUT)
         if result.strip() and not quiet:
             print(f"{GRAY}[OUT]\n{result.strip()}{RESET}")
         return json.loads(result)

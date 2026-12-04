@@ -2,6 +2,12 @@
 
 This directory is the authoritative instruction/skill system for Termux-AI. The system prompt is intentionally small: this index routes work, and the selected skills contain the detailed rules.
 
+## Mandatory reading before every task
+
+Read this **entire file** with the file-reading tool in the current session before acting on any task. This includes **Shell Equivalents for Removed File & System Tools** below: those tool-usage instructions are mandatory operational rules, not optional reference material. Use the documented shell equivalents for find/replace, searching, file discovery, directory listing, renaming, deletion, uptime, and hostname instead of expecting the removed tools to be available.
+
+Reading only `core/bootstrap`, a partial section, the skill catalogue, or a remembered copy does not satisfy this requirement. No task is exempt, even when no additional domain skill applies.
+
 ## Precedence
 
 1. Current user request and runtime safety constraints.
@@ -64,6 +70,61 @@ execution/verification by the core skills.
 - `skill-creator` → `skills/imported/skill-creator/SKILL.md` — domain; use when trigger matches.
 - `web-login` → `skills/imported/web-login/SKILL.md` — domain; use when the user wants to sign into a website in the browser tool without exposing credentials.
 - `xlsx` → `skills/imported/xlsx/SKILL.md` — document/artifact; use when trigger matches.
+
+## Shell Equivalents for Removed File & System Tools
+
+Excess file and system tools (`find_replace`, `search_in_files`, `search_files`, `list_directory`, `rename_file`, `delete_file`, `get_uptime`, `get_hostname`) are intentionally omitted from the tool schema list to save context tokens. Use `shell` with these standard equivalents instead:
+
+- **Find and replace in a file** (replaces `find_replace`):
+  ```bash
+  python3 -c '
+  from pathlib import Path
+  p = Path("path/to/file")
+  text = p.read_text(encoding="utf-8")
+  old = """..."""
+  new = """..."""
+  assert old in text, "pattern not found"
+  p.write_text(text.replace(old, new), encoding="utf-8")
+  '
+  ```
+  *(For case-insensitive or line-range edits, slice `text.splitlines(True)[start-1:end]` or use `re.sub(..., flags=re.IGNORECASE)`.)*
+
+- **Search text in files** (replaces `search_in_files`):
+  ```bash
+  grep -rn -i --exclude-dir={.git,node_modules,__pycache__,.venv,.pytest_cache,.wwebjs_cache} "query" path/
+  # filter by filename glob:
+  grep -rn -i --include="*.py" --exclude-dir={.git,node_modules,__pycache__} "query" path/
+  ```
+
+- **Find files or directories by name** (replaces `search_files`):
+  ```bash
+  find path/ -maxdepth 5 -not -path '*/.git/*' -not -path '*/node_modules/*' -iname '*pattern*'
+  ```
+
+- **List directory contents** (replaces `list_directory`):
+  ```bash
+  ls -la path/
+  # recursive tree up to depth 3:
+  find path/ -maxdepth 3 -not -path '*/.git/*' -not -path '*/node_modules/*'
+  ```
+
+- **Move or rename a file/directory** (replaces `rename_file`):
+  ```bash
+  mkdir -p "$(dirname new_path)" && mv old_path new_path
+  ```
+
+- **Delete a file or directory** (replaces `delete_file`):
+  ```bash
+  rm path/to/file        # single file
+  rmdir path/to/dir      # empty directory
+  rm -r path/to/dir      # non-empty directory (only when intended)
+  ```
+
+- **System uptime & hostname** (replaces `get_uptime`, `get_hostname`):
+  ```bash
+  uptime
+  hostname && hostname -f 2>/dev/null || true
+  ```
 
 ## Selection rules
 

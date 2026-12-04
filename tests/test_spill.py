@@ -75,7 +75,9 @@ def test_the_full_text_is_on_disk(spill_home):
 def test_the_notice_names_the_file_and_how_to_read_it(spill_home):
     out = spill.spill_result("browse_web", _big(), {"url": "https://x"})
     assert "read_file(path=" in out
-    assert "search_in_files(path=" in out
+    assert "shell(bash=" in out
+    assert "grep -n" in out
+    assert "search_in_files" not in out
     assert "Full output:" in out
     assert ".txt" in out
 
@@ -103,17 +105,6 @@ def test_reading_a_spill_file_is_exempt(spill_home):
     # And the call really does come through untouched.
     content = _big("z", 9000)
     assert spill.spill_result("read_file", content, {"path": relative}) == content
-
-
-def test_searching_inside_the_spill_directory_is_exempt(spill_home):
-    out = spill.spill_result("browse_web", _big(), {"url": "https://x"})
-    path = _path_from_notice(out)
-    directory = os.path.relpath(os.path.dirname(path), REPO_ROOT)
-
-    assert spill.reads_spill_dir("search_in_files", {"path": directory})
-    assert not spill.should_spill(
-        "search_in_files", {"path": directory}, _big("z", 9000)
-    )
 
 
 def test_a_read_outside_the_spill_directory_is_not_exempt(spill_home):

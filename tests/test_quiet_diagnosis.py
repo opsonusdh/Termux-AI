@@ -62,19 +62,48 @@ def _load_wrapper(name: str):
     return module
 
 
+class _FakePopenHandle:
+    """Minimal ``Popen`` handle: ``communicate()`` answers the payload."""
+
+    returncode = 0
+    pid = 1
+
+    def __init__(self, payload: str):
+        self.payload = payload
+        self.stdout = None
+        self.stderr = None
+
+    def communicate(self, timeout=None):
+        return self.payload, ""
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+
 class _FakeSubprocess:
-    """Stands in for the ``subprocess`` module inside a wrapper."""
+    """Stands in for the ``subprocess`` module inside a wrapper.
+
+    The wrappers run termux-* commands through their session-isolated
+    ``_run_termux_command`` (``Popen`` + ``communicate`` + ``killpg`` on
+    timeout) instead of ``check_output``, so the fake implements ``Popen``.
+    """
 
     class TimeoutExpired(Exception):
         pass
+
+    class CalledProcessError(Exception):
+        pass
+
+    PIPE = object()
+    DEVNULL = object()
 
     def __init__(self, payload: str):
         self.payload = payload
         self.commands = []
 
-    def check_output(self, cmd, **kwargs):
+    def Popen(self, cmd, **kwargs):
         self.commands.append(cmd)
-        return self.payload
+        return _FakePopenHandle(self.payload)
 
     def run(self, cmd, **kwargs):  # pragma: no cover - not used on the happy path
         raise AssertionError(f"unexpected subprocess.run: {cmd}")
@@ -197,6 +226,26 @@ def test_the_interface_imports_the_quiet_probe():
     from core import tools as ct
 
     assert iface.run_background_diagnosis is ct.run_background_diagnosis
+
+
+def test_importing_the_interface_does_not_start_the_probe():
+    """The probe must be started by chat_loop(), never at import time.
+
+    Import-time it spawned ``termux-battery-status`` inside *whatever*
+    process imported ``core.interface`` — including a pytest run, which is
+    how the stream.close() deadlock was reached from the shell tool.  A bare
+    import must leave the probe unstarted; only ``chat_loop()`` kicks it off.
+    """
+    import core.interface as iface
+
+    assert iface._diag_future is None, (
+        "importing core.interface started the background diagnosis"
+    )
+    source = open(os.path.join(REPO_ROOT, "core", "interface.py"),
+                  encoding="utf-8").read()
+    assert "_start_background_diagnosis()" in source.split("def chat_loop")[1], (
+        "chat_loop() must kick off the probe"
+    )
 
 
 # ── 3. the raw-mode input path cannot staircase ──────────────────────────────

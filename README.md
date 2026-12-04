@@ -2,6 +2,8 @@
 
 A modular, self-correcting autonomous AI agent for Termux. Orion runs entirely on-device, uses free cloud LLM APIs for inference, and exposes a terminal chat loop with tool use, persistent memory, voice I/O and a full agentic execution layer.
 
+**Version: 3.6.0.** The [changelog](CHANGELOG.md#unreleased) covers independent voice controls, long-speech continuation, direct agent mode, Unicode math rendering, refreshed model routing and reliability fixes.
+
 ---
 
 ## Index
@@ -38,8 +40,8 @@ A modular, self-correcting autonomous AI agent for Termux. Orion runs entirely o
 | Node.js (WhatsApp) | `pkg install nodejs` |
 | Chromium (browser tools) | `pkg install chromium` |
 | `prompt_toolkit` (optional) | `pip install prompt_toolkit` |
-| `edge-tts` + `mpv` (voice, optional) | `pip install edge-tts` · `pkg install mpv` |
-| [Termux-STT](https://github.com/opsonusdh/Termux-STT) (voice, optional) | see repo |
+| `edge-tts` + `mpv` (spoken output, optional) | `pip install edge-tts` · `pkg install mpv` |
+| [Termux-STT](https://github.com/opsonusdh/Termux-STT) (speech input, optional) | see repo |
 | [Termux-WP](https://github.com/opsonusdh/Termux-WP) (WhatsApp, optional) | see repo |
 
 ---
@@ -50,11 +52,12 @@ A modular, self-correcting autonomous AI agent for Termux. Orion runs entirely o
 git clone https://github.com/opsonusdh/Termux-AI ~/Termux-AI
 cd ~/Termux-AI
 bash setup.sh
-nano config/api.keys   # copy config/api.keys.template and fill it in
+cp config/api.keys.template config/api.keys
+nano config/api.keys   # fill in the providers you want to use
 python core
 ```
 
-Free API keys: [Google AI Studio](https://aistudio.google.com/) • [Groq Console](https://console.groq.com/) • [NVIDIA NIM](https://build.nvidia.com/) • [OpenRouter](https://openrouter.ai/) • [Ollama](https://ollama.com/dashboard/)
+Free API keys: [Google AI Studio](https://aistudio.google.com/) • [Groq Console](https://console.groq.com/) • [NVIDIA NIM](https://build.nvidia.com/) • [OpenRouter](https://openrouter.ai/)
 
 ---
 
@@ -62,42 +65,76 @@ Free API keys: [Google AI Studio](https://aistudio.google.com/) • [Groq Consol
 
 ### Chat & agent mode
 
-`python core` starts the chat loop. `/agent` switches to agent mode:
+`python core` starts the chat loop. `/agent` enables a persistent direct-agent conversation for coding, debugging, research and other multi-step work:
 
-```
-YOU > /agent          # run one step: resolve next task → worker → critic
-YOU > /agent auto     # loop until no pending tasks or a failure
-YOU > /agent [prompt] # direct agent prompt with custom instructions
-YOU > /normal         # back to chat mode
+```text
+YOU > /agent                 # enter direct agent mode
+YOU > /agent fix the bug     # enter agent mode and handle this request now
+YOU > /agent auto            # run the legacy Supervisor → Worker → Critic loop
+YOU > /normal                # return to ordinary chat (/chat also works)
 ```
 
-Tasks are initialized in normal chat (`initialize_project`, `add_subtask`) and persist across restarts.
+Direct agent mode keeps its own conversation history and adds engineering-specific instructions for inspection, implementation and verification. `/agent auto` is the project-task runner: tasks are initialized in normal chat with `initialize_project` and `add_subtask`, and persist across restarts.
 
 ### Commands
 
 | Command | Action |
 |---|---|
-| `/session list · save · resume <id> · new · delete <id>` | manage saved conversations; `new` starts a clean context |
-| `/notify true · false · toggle · status` | push a notification when the AI waits for you |
-| `/autonomous on · off · semi · status` | control the permission gate |
-| `/expand` / `/collapse` (or `Ctrl+O`) | toggle full tool/reasoning detail |
-| `/plugin list · status · enable · disable · setup · disconnect` | manage plugins |
-| `/mcp list · status · tools · add · remove · enable · disable · refresh` | manage MCP servers |
-| `start voice` / `stop voice` | toggle voice input + TTS output |
+| `/session list · save · resume <id> · new · delete <id>` | Manage saved conversations; `new` starts a clean context |
+| `/notify true · false · toggle · status` | Push a notification when the AI waits for you |
+| `/autonomous on · off · semi · status` | Control the permission gate |
+| `/agent`, `/agent <request>` | Enter persistent direct agent mode, optionally with an immediate request |
+| `/agent auto` | Run the project Supervisor → Worker → Critic loop |
+| `/normal` / `/chat` | Return to ordinary conversation |
+| `/listen` | Listen once, prefill the input with the transcript, then edit and press Enter |
+| `/autolisten true · false · toggle · status` | Control the automatic listen-and-send microphone loop |
+| `/speak true · false · toggle · status` | Control spoken replies, permission requests and questions |
+| `/setvoice`, `/setvoice status` | Choose the speech model and voices, or inspect the current selection |
+| `start voice` / `stop voice` | Legacy switch: auto-listen + speak together |
+| `/expand` / `/collapse` (or `Ctrl+O`) | Toggle full tool/reasoning detail |
+| `/plugin list · status · enable · disable · setup · disconnect` | Manage plugins |
+| `/mcp list · status · tools · add · remove · enable · disable · connect · disconnect · refresh` | Manage MCP servers |
+| `/help` / `/commands` | Show the in-app command list |
 
 Keys: `Enter` sends · `Ctrl+N` inserts a newline · `Ctrl+O` toggles expanded tool detail.
 
 ### Voice mode
 
-Requires [Termux-STT](https://github.com/opsonusdh/Termux-STT), `edge-tts` and `mpv`:
+Speech input and output have separate dependencies and switches:
+
+| Capability | Requirements |
+|---|---|
+| `/listen`, `/autolisten` | [Termux-STT](https://github.com/opsonusdh/Termux-STT) |
+| `/speak` | `mpv`; `edge-tts` for the final speech fallback |
+| Registered cloud speech | An OpenRouter API key and `mpv` |
+
+Install the speech-input and fallback components:
 
 ```bash
 cd ~/Termux-AI
 git clone https://github.com/opsonusdh/Termux-STT
 cd Termux-STT && bash setup.sh
+cd ~/Termux-AI
+pip install edge-tts
+pkg install mpv
 ```
 
-Then `start voice`, or set `"tts_enabled": true` in `config/config.json`.
+The three voice controls are independent — turn on only what you need:
+
+```text
+YOU > /listen           # one-shot: speak, edit the transcript, Enter sends
+YOU > /autolisten true  # mic loop: listen and send automatically
+YOU > /speak true       # read replies, permission requests and questions aloud
+YOU > /setvoice         # choose a cloud model/voice and the edge-tts voice
+```
+
+`/setvoice status` shows the active route and voices. In `auto` mode, speech starts with your preferred registered cloud model, tries the remaining registered routes after a failure, and finally uses `edge-tts`. Choose **edge-tts only** in `/setvoice` to disable cloud speech requests. Voice selections are remembered per model.
+
+Long replies are split at the latest suitable paragraph or sentence boundary within the model's character limit, with whitespace and hard-split fallbacks when necessary. Each chunk gets a fresh cloud-model attempt; if a later chunk falls back to Edge, already-played audio is not repeated. Playback waits for the actual audio duration instead of a flat 30-second cutoff.
+
+The startup greeting belongs to hands-free voice mode: it plays only when **both** `/autolisten` and `/speak` are enabled. `/speak` by itself never greets you when the app opens.
+
+The corresponding config keys are `"autolisten"` and `"tts_enabled"`. `start voice` still works and turns both on at once; Ctrl+C at the auto-listen prompt disables only the microphone loop.
 
 ### WhatsApp
 
@@ -117,7 +154,7 @@ Then: `/plugin setup whatsapp` (pairs this device), `/plugin enable whatsapp`. A
 
 ### Notifications
 
-```
+```text
 YOU > /notify true      # on — and a test notification proves the plumbing
 YOU > /notify false     # off
 ```
@@ -126,13 +163,18 @@ With `"notify": true` (the default), a system notification is pushed whenever th
 
 ### Configuration
 
-`config/config.json`:
+`config/config.json` is backward-compatible: missing keys receive their defaults when the configuration is loaded.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `stt_path` | string | `~/Termux-AI/Termux-STT` | Path to Termux-STT |
-| `tts_enabled` | boolean | `false` | Start in voice mode |
-| `use_groq` | boolean | `false` | Use Groq TTS |
+| `autolisten` | boolean | `false` | Listen and send automatically |
+| `tts_enabled` | boolean | `false` | Speak replies, permission requests and questions |
+| `speech_provider` | `"auto"` \| `"edge-tts"` | `"auto"` | Use the cloud registry with Edge fallback, or Edge only |
+| `speech_model` | string | `""` | Preferred `provider/model` speech route; blank uses registry order |
+| `speech_voices` | object | `{}` | Saved voice selection for each speech route |
+| `edge_tts_voice` | string | `"en-US-AndrewNeural"` | Voice used by the Edge fallback |
+| `use_groq` | boolean | `false` | Use Groq for speech-to-text |
 | `show_details` | boolean | `false` | Expanded tool output by default |
 | `autonomous` | `false` \| `"semi"` \| `true` | `false` | Permission-gate level (`false` = ask, `"semi"` = ask on secrets only, `true` = full) |
 | `notify` | boolean | `true` | Notify when the AI waits for you |
@@ -140,18 +182,18 @@ With `"notify": true` (the default), a system notification is pushed whenever th
 | `spill_enabled` | boolean | `true` | Set `false` to keep every result inline |
 | `mcp_servers` | list | `[]` | MCP servers to connect (stdio or HTTP) |
 
+Prefer `/setvoice` for speech settings: it validates model and voice selections and preserves existing choices.
+
 ### API keys
 
-`config/api.keys` — multiple keys per provider rotate round-robin; an empty list skips the provider. `ollama-local` needs no key.
+`config/api.keys` supports multiple keys per provider, rotated round-robin; an empty list skips the provider. Cloud speech uses the `openrouter` key list. Keep this file local and never commit real keys.
 
 ```json
 {
   "google":     ["key1", "key2"],
   "openrouter": ["key1"],
   "groq":       ["key1"],
-  "nvidia":     ["key1"],
-  "ollama":     ["your-ollama-key"],
-  "ollama-local": ["No-Need"]
+  "nvidia":     ["key1"]
 }
 ```
 
@@ -159,14 +201,16 @@ With `"notify": true` (the default), a system notification is pushed whenever th
 
 ## Features at a glance
 
-- **Multi-provider fallback** — Google Gemini, OpenRouter, Groq, NVIDIA, Ollama; keys rotate on rate limits, transient server errors skip to the next model.
-- **Tool use** — shell with per-stage timeouts, file editing, web browsing (Chromium or fallback), image generation, device sensors, camera, WhatsApp, Google plugins, MCP servers.
-- **Permission gate** — every shell command is checked; confidential files (keys, tokens, credentials) are gated in every mode.
-- **Decision model chain** — `make_decision` and the wake-word check use free decision models instead of guesses; yes/no answers come back as probabilities.
-- **Context memory** — chunked, progressively compressed history; raw text is archived and retrievable by id.
+- **Multi-provider fallback** — Google Gemini, OpenRouter, Groq and NVIDIA; keys rotate on rate limits, and transient failures move to another route.
+- **Provider-native reasoning** — chat, direct agents and delegated workers share centralized high-effort reasoning settings; a route that exhausts its reasoning budget falls back instead of looping or silently weakening the next attempt.
+- **Decision model chain** — `make_decision` and wake-word relevance use free decision models for native yes/no, choice and scale questions, with measured probabilities where the provider supplies them.
+- **Direct agent mode** — persistent engineering conversations with a dedicated prompt, plus the legacy Supervisor → Worker → Critic project runner under `/agent auto`.
+- **Tool use** — shell with per-stage and chain-wide timeouts, file editing, web browsing, image generation, device sensors, camera, WhatsApp, Google plugins and MCP servers.
+- **Permission gate** — shell commands are checked, and confidential files, credentials and credential-reading scripts remain gated in every mode.
+- **Terminal rendering** — Markdown, syntax highlighting, tables, links and common LaTeX math rendered as Unicode; code and currency stay literal, and untrusted terminal control characters are neutralized.
+- **Context memory** — chunked, progressively compressed history with bounded work notes; raw archived text remains retrievable by id.
 - **Persistent memory** — two-tier RAG (`memories.txt` + indexed code/docs).
-- **Agent mode** — Supervisor → Worker → Critic loop with delegation by intelligence level.
-- **Voice I/O** — STT via Termux-STT, TTS via `edge-tts` + `mpv`.
+- **Voice I/O** — independent speech input/output controls, registry-driven cloud speech, Edge fallback and natural continuation for long replies.
 - **Skills** — fifteen core operational manuals loaded on demand via `skill(name)`.
 
 Detailed feature and design notes live in [CHANGELOG.md](CHANGELOG.md#appendix--guides-moved-from-the-readme); the module map is in [PROJECT_STRUCTURE.md](PROJECT_STRUCTURE.md).

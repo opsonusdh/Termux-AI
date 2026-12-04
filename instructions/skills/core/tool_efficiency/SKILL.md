@@ -19,7 +19,7 @@ Before any substantial read or tool call, ask: *"Do I need all of this informati
 
 ## Inspect & search before reading
 - Check file size, type, encoding, and binary/compressed status before opening. Never dump huge logs or plain-text-read binaries.
-- Search first (`search_in_files`, `grep`/`rg`, `search_files`, `jq`, `yq`, AST/DB queries) instead of reading whole files or repos.
+- Search first (`grep`/`rg`, `find`, `jq`, `yq`, AST/DB queries via `shell`) instead of reading whole files or repos.
 - Read selectively (`head`, `tail`, `read_file` with `segment_start`/`segment_end`, PDF page ranges, spreadsheet sheet/range) and expand only when context is insufficient.
 
 ## Large files & file types

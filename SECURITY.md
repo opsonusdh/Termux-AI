@@ -77,8 +77,8 @@ Beyond these known paths, the permission gate recognises a confidential file by
 **its name or its content** — a `.env`, an `id_rsa`, a `credentials.json`, a file
 that happens to hold a provider token under an innocent name. The gate asks before
 reading one, and refuses outright in autonomous mode (nobody is there to answer).
-Uploads and shares go through the same gate, and `search_in_files` / `index_files`
-skip confidential files rather than grepping them.
+Uploads and shares go through the same gate, and `index_files` leaves
+confidential files out of the index.
 
 Do not commit secrets, tokens, or personal data into the repository. Git history remembers everything like a vindictive archivist.
 

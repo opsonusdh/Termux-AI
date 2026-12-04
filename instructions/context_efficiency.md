@@ -32,9 +32,8 @@ When looking for specific information, search for it rather than reading the ent
 
 Use appropriate tools:
 
-- `grep` or `rg` (or `search_in_files`) for keyword and pattern searches.
-- File search tools (`search_files`) for exact terms or semantic/filename searches.
-- `find` for locating files by name or extension.
+- `grep` or `rg` via `shell` for keyword and pattern searches.
+- `find` via `shell` for locating files by name or extension.
 - `jq` for querying JSON.
 - `yq` for querying YAML.
 - Database queries for structured databases.

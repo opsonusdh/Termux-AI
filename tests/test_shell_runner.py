@@ -15,6 +15,7 @@ These tests cover the behaviour that matters:
 import os
 import signal
 import sys
+import threading
 import time
 
 import pytest
@@ -155,6 +156,46 @@ def test_a_hanging_grandchild_cannot_block_the_call():
     assert res.stage_timed_out
     time.sleep(0.5)
     assert _alive_leaked() == []
+
+
+def test_a_pipe_holding_grandchild_cannot_deadlock_stream_close():
+    """A successful stage whose grandchild keeps the pipe open must return.
+
+    This is the hangfix incident shape: the stage exits, a grandchild
+    (reparented to PID 1) still holds the stdout/stderr pipe, so the reader
+    thread stays blocked inside ``BufferedReader.read1`` holding the C-level
+    lock.  The old unconditional ``stream.close()`` then deadlocked in
+    ``futex_wait_queue_me`` — uninterruptible, ignoring CTRL+C, wedging the
+    whole interface until the session was killed.  run() must instead skip
+    the close and come back.
+    """
+    outcome = {}
+
+    def _run():
+        outcome["res"] = sr.run(
+            f"echo {MARKER}-stage-ok && python3 -c \"import subprocess,time; "
+            f"subprocess.Popen(['python3','-c','import time; time.sleep(300)  # {MARKER}']); "
+            'time.sleep(1)"',
+            timeout=15,
+        )
+
+    worker = threading.Thread(target=_run, daemon=True)
+    worker.start()
+    worker.join(60)
+    assert not worker.is_alive(), (
+        "run() never returned while a grandchild held the pipe — "
+        "stream.close() deadlocked again"
+    )
+    res = outcome["res"]
+    assert res.returncode == 0
+    assert f"{MARKER}-stage-ok" in res.stdout
+    # The grandchild must still be alive here: that is the proof the pipe was
+    # genuinely held while run() came back, so the close-skip guard was really
+    # exercised and the pass is not vacuous.  The autouse fixture reaps it.
+    time.sleep(0.5)
+    assert _alive_leaked() != [], (
+        "the scenario was vacuous — nothing held the pipe when run() returned"
+    )
 
 
 # ── shell semantics must survive the rewrite ────────────────────────────────

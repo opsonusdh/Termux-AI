@@ -30,10 +30,12 @@ import context_manager as _cm
 import context_compressor as _cc
 import core.display_state as display_state
 from core.models import (PROVIDERS, MODEL_SLOTS, AGENT_MODEL_SLOTS,
-                       model_supports_vision)
+                       model_supports_vision, reasoning_request_kwargs)
 
 with open(paths.PROMPT_FILE, encoding="utf-8") as file:
     SYSTEM_PROMPT = file.read()
+with open(paths.AGENT_PROMPT_FILE, encoding="utf-8") as file:
+    _AGENT_SYSTEM_PROMPT = file.read()
 
 
 def _load_api_keys() -> dict[str, list[str]]:
@@ -66,8 +68,6 @@ def _load_api_keys() -> dict[str, list[str]]:
         "google":     ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
         "groq":       ["GROQ_API_KEY"],
         "nvidia":     ["NVIDIA_API_KEY"],
-        "ollama":     ["OLLAMA_API_KEY"],
-        "ollama-local": ["OLLAMA_API_KEY"],
     }
     for provider, env_vars in env_map.items():
         existing = res.get(provider, [])
@@ -1014,19 +1014,12 @@ def _make_client(provider_id: str, api_key: str | None) -> OpenAI:
             "HTTP-Referer": "https://github.com/opsonusdh/Termux-AI",
             "X-Title": "Termux-AI",
         }
-    # Ollama-local runs on-device — if the server isn't running the connection
-    # hangs until the OS gives up. Ollama cloud can be slow to connect as well.
-    # A short timeout + max_retries=0 ensures we fail fast (≈6s) and hand off
-    # to the next provider's retry logic.
     client_kwargs: dict = {
         "api_key": api_key or "no-key",
         "base_url": PROVIDERS[provider_id]["base_url"],
     }
     if headers:
         client_kwargs["default_headers"] = headers
-    if provider_id in ("ollama", "ollama-local"):
-        client_kwargs["timeout"] = httpx.Timeout(60.0, connect=5.0, read=60.0, write=30.0)
-        client_kwargs["max_retries"] = 0
     return OpenAI(**client_kwargs)
 
 
@@ -1520,29 +1513,6 @@ def _dispatch_tool(tool_call: dict, voice: bool = False) -> str:
     except Exception:
         toggle_torch = None
     started = time.monotonic()
-    # Lazy import for get_hostname (wrapper functions live in tools/wrapper_*.py,
-    # not core/tools.py, so 'from tools import *' does not bring them in)
-    try:
-        import importlib.util
-        import os as _os
-        _wrapper_path = _os.path.join(_os.path.dirname(__file__), '..', 'tools', 'wrapper_system_hostname.py')
-        _spec = importlib.util.spec_from_file_location("wrapper_system_hostname", _wrapper_path)
-        _wrapper_module = importlib.util.module_from_spec(_spec)
-        _spec.loader.exec_module(_wrapper_module)
-        get_hostname = _wrapper_module.get_hostname
-    except Exception:
-        get_hostname = lambda: {"error": "wrapper_system_hostname not available"}
-
-    try:
-        import importlib.util
-        import os as _os
-        _wrapper_path = _os.path.join(_os.path.dirname(__file__), '..', 'tools', 'wrapper_system_uptime.py')
-        _spec = importlib.util.spec_from_file_location("wrapper_system_uptime", _wrapper_path)
-        _wrapper_module = importlib.util.module_from_spec(_spec)
-        _spec.loader.exec_module(_wrapper_module)
-        get_uptime = _wrapper_module.get_uptime
-    except Exception:
-        get_uptime = lambda: {"error": "wrapper_system_uptime not available"}
     routes = {
         "shell":        lambda: shell(
                                 bash         = g("bash", ""),
@@ -1575,14 +1545,6 @@ def _dispatch_tool(tool_call: dict, voice: bool = False) -> str:
                                 segment_start = g("segment_start"),
                                 segment_end   = g("segment_end"),
                                 unit          = g("unit", "lines"),
-                           ),
-        "find_replace":    lambda: find_replace(
-                                path           = g("path", ""),
-                                find           = g("find", ""),
-                                replace        = g("replace", ""),
-                                case_sensitive = _safe_bool(g("case_sensitive", True)),
-                                segment_start  = g("segment_start"),
-                                segment_end    = g("segment_end"),
                            ),
         "index_files":     lambda: index_files(
                                 path             = g("path", ""),
@@ -1817,33 +1779,6 @@ def _dispatch_tool(tool_call: dict, voice: bool = False) -> str:
                                  cfg_scale = g("cfg_scale", None),
                                  negative_prompt = g("negative_prompt", None),
                               ),
-        "list_directory":    lambda: list_directory(
-                                path      = g("path", "."),
-                                recursive = _safe_bool(g("recursive", False)),
-                                max_depth = int(g("max_depth", 3)),
-                             ),
-        "search_in_files":  lambda: search_in_files(
-                                path             = g("path", "."),
-                                query            = g("query", ""),
-                                file_pattern     = g("file_pattern", "*"),
-                                case_sensitive   = _safe_bool(g("case_sensitive", False)),
-                                max_results      = int(g("max_results", 50)),
-                                max_file_size_kb = int(g("max_file_size_kb", 2048)),
-                             ),
-        "search_files":      lambda: search_files(
-                                path        = g("path", "."),
-                                pattern     = g("pattern", ""),
-                                file_type   = g("file_type", "all"),
-                                max_results = int(g("max_results", 50)),
-                             ),
-        "rename_file":       lambda: rename_file(
-                                old_path = g("old_path", ""),
-                                new_path = g("new_path", ""),
-                             ),
-        "delete_file":       lambda: delete_file(
-                                path  = g("path", ""),
-                                force = _safe_bool(g("force", False)),
-                             ),
         "http_request":      lambda: http_request(
                                 url     = g("url", ""),
                                 method  = g("method", "GET"),
@@ -1913,8 +1848,6 @@ def _dispatch_tool(tool_call: dict, voice: bool = False) -> str:
                                 default  = _safe_bool(g("default", True)),
                               ),
 "toggle_torch":      lambda: toggle_torch(on=_safe_bool(g("on", True))) if toggle_torch else "toggle_torch not available",
-        "get_hostname":      lambda: get_hostname(),
-        "get_uptime":        lambda: get_uptime() if get_uptime else "get_uptime not available",
         "manage_mcp":        lambda: manage_mcp(
                                 action      = g("action", "list"),
                                 server      = g("server", ""),
@@ -2114,18 +2047,6 @@ def _display_working_trace(text: str) -> None:
 
     print(f"{GRAY}[End working trace]{RESET}\n")
 
-
-
-_AGENT_SYSTEM_PROMPT = """You are the direct coding and reasoning agent version for Termux-AI.
-
-Solve the user's task, especially software engineering, debugging, code editing,
-project investigation, and multi-step reasoning.
-
-Use the available project tools actively. Inspect real files before making
-assumptions, edit files when asked, execute tests/commands when appropriate,
-and verify changes. Never claim a change was made unless a tool actually made it.
-Preserve the existing architecture unless a change is necessary for correctness.
-"""
 
 
 def _ask_with_slots(
@@ -2379,23 +2300,10 @@ def _ask_with_slots(
                 if max_tok is not None:
                     kwargs["max_tokens"] = max_tok
 
-                # Native reasoning controls documented by the providers.
-                # Agent/normal routing keeps provider-native reasoning separate
-                # from assistant content so it can be displayed and reused safely.
-                if pid == "groq":
-                    effort = slot_cfg.get("reasoning_effort", "high")
-                    kwargs["reasoning_effort"] = effort
-                elif pid == "openrouter":
-                    kwargs["extra_body"] = {
-                        "reasoning": {"enabled": True}
-                    }
-                elif pid == "nvidia" and slot_cfg.get("enable_thinking"):
-                    kwargs["extra_body"] = {
-                        "chat_template_kwargs": {"enable_thinking": True}
-                    }
-                elif pid in ("ollama", "ollama-local"):
-                    effort = slot_cfg.get("reasoning_effort", "high")
-                    kwargs["reasoning_effort"] = effort
+                # One source of truth for the provider-native reasoning
+                # controls (core/models.py): chat, agents and subtasks all run
+                # reasoning at maximum effort, high being the floor.
+                kwargs.update(reasoning_request_kwargs(pid, slot_cfg))
 
                 _dbg(
                     f"\u2192 API call [{pid}/{model_name}] | "
@@ -2611,20 +2519,16 @@ def _ask_with_slots(
 
                     if retry_count == 0:
                         reasoning_exhaustion_retries[exhaustion_key] = 1
-                        retry_cfg = slot_cfg.copy()
 
-                        # Groq supports a reasoning-effort control. Drop from
-                        # "high" to "medium" once so a final answer has room.
-                        if pid == "groq" and kwargs.get("reasoning_effort") == "high":
-                            retry_cfg["reasoning_effort"] = "medium"
-                            slot_cfg = retry_cfg
-                            max_tok = slot_cfg["max_tokens"]
-                            print(
-                                f"{YELLOW}[{pid}/{model_name}] "
-                                f"Reasoning budget exhausted before a final answer. "
-                                f"Retrying once with reasoning_effort=medium.{RESET}"
-                            )
-                            continue
+                        # Effort stays at the registered maximum (high): a
+                        # reasoning run that filled the window falls back to
+                        # another route rather than being asked again with a
+                        # weaker effort.
+                        print(
+                            f"{YELLOW}[{pid}/{model_name}] "
+                            f"Reasoning budget exhausted before a final answer. "
+                            f"Falling back instead of continuing the same reasoning loop.{RESET}"
+                        )
 
                         print(
                             f"{YELLOW}[{pid}/{model_name}] "

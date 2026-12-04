@@ -152,7 +152,7 @@ Retention priority order:
 
 Prefer:
 
-- Inspecting file size/type and searching (`grep`, `search_in_files`, `jq`) before reading
+- Inspecting file size/type and searching (`grep`, `jq`, and similar commands via `shell`) before reading
 - Selective line/segment reads instead of dumping full files
 - Short technical summaries of long files after reading them (preserving exact errors, paths, symbols, and config values)
 - Checking `git diff`, timestamps, or hashes instead of re-reading unchanged files

@@ -32,6 +32,17 @@ from core import llm_client, tools as tools_mod  # noqa: E402
 
 LLM_PATH = os.path.join(REPO_ROOT, "core", "llm_client.py")
 
+REMOVED_TOOLS = (
+    "find_replace",
+    "search_in_files",
+    "search_files",
+    "list_directory",
+    "rename_file",
+    "delete_file",
+    "get_uptime",
+    "get_hostname",
+)
+
 
 # ── Static reading of the dispatch table ─────────────────────────────────────
 
@@ -159,6 +170,45 @@ def test_every_worker_tool_is_advertised():
 def test_the_worker_registry_entries_are_callable():
     for name, func in tools_mod._SUB_TOOL_FUNCS.items():
         assert callable(func), f"{name} is in the worker registry but not callable"
+
+
+def test_removed_file_and_system_tools_stay_out_of_model_registries():
+    removed = set(REMOVED_TOOLS)
+    schemas = {e["function"]["name"] for e in tools_mod.TOOLS_DESCRIPTION}
+
+    assert not (removed & schemas)
+    assert not (removed & set(_route_nodes()))
+    assert not (removed & set(tools_mod._SUB_TOOL_FUNCS))
+    assert not (removed & set(tools_mod._SUBAGENT_DEFAULT_TOOLS))
+
+    delegate_schema = next(
+        entry for entry in tools_mod.TOOLS_DESCRIPTION
+        if entry["function"]["name"] == "delegate_subtask"
+    )
+    description = delegate_schema["function"]["parameters"]["properties"][
+        "available_tools"
+    ]["description"]
+    assert all(name not in description for name in REMOVED_TOOLS)
+
+
+@pytest.mark.parametrize("name", REMOVED_TOOLS)
+def test_removed_tools_cannot_be_dispatched(name, monkeypatch, capsys):
+    monkeypatch.setattr(
+        llm_client.plugin_manager, "is_tool_allowed", lambda _name: True
+    )
+    result = llm_client._dispatch_tool({
+        "function": {"name": name, "arguments": "{}"},
+    })
+    capsys.readouterr()
+    assert result == f"[ERROR] Unknown tool: {name}"
+
+    worker_result = tools_mod._dispatch_sub_tool(name, "{}")
+    assert "not supported" in worker_result
+
+    schemas, granted, dropped = tools_mod._select_sub_tools([name], 5)
+    assert schemas is None
+    assert granted == []
+    assert dropped == [name]
 
 
 # ── The two behaviours that were silent ─────────────────────────────────────

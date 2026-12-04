@@ -18,6 +18,7 @@ if REPO_ROOT not in sys.path:
 if os.path.join(REPO_ROOT, "core") not in sys.path:
     sys.path.insert(0, os.path.join(REPO_ROOT, "core"))
 
+import paths  # noqa: E402
 from core import llm_client, permissions, tools  # noqa: E402
 
 
@@ -84,6 +85,40 @@ def test_every_request_carries_the_runtime_context(caller, monkeypatch):
     assert "[RUNTIME CONTEXT]" in captured["system"]
     assert "[PERMISSIONS]" in captured["system"]
     assert "- coding —" in captured["system"]
+
+
+# ── the direct-agent Markdown addendum ────────────────────────────────────────
+
+def test_agent_addendum_is_loaded_from_markdown():
+    with open(paths.AGENT_PROMPT_FILE, encoding="utf-8") as file:
+        expected = file.read()
+    assert llm_client._AGENT_SYSTEM_PROMPT == expected
+    assert expected.startswith("# ORION DIRECT AGENT ADDENDUM")
+
+
+def test_only_agent_requests_include_the_agent_addendum(monkeypatch):
+    captured = {}
+
+    def _capture(prompt, history, voice, system_content, model_slots):
+        captured[prompt] = system_content
+        return "ok"
+
+    monkeypatch.setattr(llm_client, "SYSTEM_PROMPT", "BASE PROMPT MARKER")
+    monkeypatch.setattr(llm_client, "_AGENT_SYSTEM_PROMPT", "AGENT ADDENDUM MARKER")
+    monkeypatch.setattr(llm_client, "build_memory_block", lambda prompt: "")
+    monkeypatch.setattr(llm_client, "runtime_context_block", lambda: "RUNTIME MARKER")
+    monkeypatch.setattr(llm_client, "_ask_with_slots", _capture)
+
+    llm_client.ask_ai("chat")
+    llm_client.ask_agent("agent")
+
+    assert "AGENT ADDENDUM MARKER" not in captured["chat"]
+    agent_system = captured["agent"]
+    assert agent_system.count("BASE PROMPT MARKER") == 1
+    assert agent_system.count("AGENT ADDENDUM MARKER") == 1
+    assert agent_system.index("BASE PROMPT MARKER") < agent_system.index(
+        "AGENT ADDENDUM MARKER"
+    ) < agent_system.index("RUNTIME MARKER")
 
 
 # ── the skill tool is dispatchable ────────────────────────────────────────────

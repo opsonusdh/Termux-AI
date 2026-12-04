@@ -9,8 +9,8 @@ near the top.
 
 So the oversized result is written to ``data/spill/<session>/`` and the model
 receives the head, the tail and the path.  The rest is still there —
-``read_file`` and ``search_in_files`` reach it — but it costs nothing until
-somebody asks for it.
+``read_file`` or a ``shell`` grep can reach it — but it costs nothing
+until somebody asks for it.
 
 Two rules make this safe:
 
@@ -68,8 +68,6 @@ SPILL_RETENTION_DAYS = 7
 #: A call that reads inside the spill directory is exempt from spilling.
 _SPILL_PATH_TOOLS = {
     "read_file": "path",
-    "search_in_files": "path",
-    "list_directory": "path",
 }
 
 _UNSAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -291,8 +289,8 @@ def spill_result(
         f"\n\n[SPILLED] {omitted:,} characters of this result were written to "
         f"disk instead of being sent inline.\n"
         f"Full output: {relative}\n"
-        f"Read it with read_file(path=\"{relative}\"), or grep it with "
-        f"search_in_files(path=\"{os.path.dirname(relative)}\", query=\"…\").\n"
+        f"Read it with read_file(path=\"{relative}\"), or search it with "
+        f"shell(bash=\"grep -n '…' {relative}\").\n"
     )
 
     return head + notice + tail

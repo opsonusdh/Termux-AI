@@ -279,8 +279,12 @@ _CONTENT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 #: A secret-shaped *name* bound to a value.  The name may carry a prefix
 #: ("OPENAI_API_KEY"), because that is how environment variables are written.
+#:
+#: The prefix is a series of identifiers separated by _ or -, ending with a
+#: separator (e.g. "OPENAI_", "my-custom-", "GOOGLE_CLOUD_").  This avoids
+#: the catastrophic backtracking of the original (?:[A-Za-z0-9_]+[_-])*.
 _SECRET_NAME_RE = (
-    r"(?:[A-Za-z0-9_]+[_-])*"
+    r"(?:[A-Za-z0-9]+(?:[_-][A-Za-z0-9]+)*[_-])?"
     r"(?:api[_-]?keys?|api[_-]?secrets?|apikeys?|secret[_-]?keys?|secrets?"
     r"|access[_-]?tokens?|refresh[_-]?tokens?|auth[_-]?tokens?"
     r"|bearer[_-]?tokens?|client[_-]?secrets?|private[_-]?keys?"

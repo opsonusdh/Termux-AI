@@ -22,10 +22,13 @@ VERSION = "3.5.0"
 _CORE = Path(__file__).resolve().parent
 _ROOT = _CORE.parent
 
-if str(_CORE) not in sys.path:
-    sys.path.insert(0, str(_CORE))
-if str(_ROOT) not in sys.path:
-    sys.path.insert(0, str(_ROOT))
+# Keep flat imports anchored to core/.  The repository root is second so a
+# stale root-level interface.py cannot shadow the real command loop when the
+# application is started with ``python core``.
+sys.path[:] = [str(_CORE), str(_ROOT)] + [
+    path for path in sys.path
+    if path not in (str(_CORE), str(_ROOT))
+]
 
 def ensure_termux_property() -> None:
     if sys.platform == "win32" or os.name == "nt":

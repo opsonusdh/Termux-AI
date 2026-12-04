@@ -108,8 +108,9 @@ try:
         # handles (see core/interface.py chat_loop). Suggesting commands that
         # do not exist turns a typo into a message silently sent to the model.
         commands = [
-            '/agent', '/autonomous', '/chat', '/collapse', '/details',
-            '/e', '/expand', '/c', '/normal', '/notify', '/mcp',
+            '/agent', '/autolisten', '/autonomous', '/chat', '/collapse',
+            '/details', '/e', '/expand', '/c', '/listen', '/normal',
+            '/notify', '/mcp', '/setvoice', '/speak',
         ]
         
         # Filter commands that start with current word
@@ -170,17 +171,18 @@ if not _HAS_PROMPT_TOOLKIT:
         pass
 
 
-def _fallback_multiline_input(prompt_str: str) -> str:
+def _fallback_multiline_input(prompt_str: str, prefill: str = "") -> str:
     """
     Multiline terminal input used when prompt_toolkit is unavailable.
 
     Enter (or Ctrl+J) submits. Ctrl+N inserts a newline for a multiline
     message — mirrors the prompt_toolkit key bindings above so behavior
-    doesn't change if this degraded fallback ever kicks in.
+    doesn't change if this degraded fallback ever kicks in.  ``prefill``
+    seeds the editable line (the /listen transcript).
     """
     if os.name == "nt":
-        return _fallback_windows_input(prompt_str)
-    return _fallback_posix_input(prompt_str)
+        return _fallback_windows_input(prompt_str, prefill=prefill)
+    return _fallback_posix_input(prompt_str, prefill=prefill)
 
 
 def _stdin_is_tty() -> bool:
@@ -191,7 +193,7 @@ def _stdin_is_tty() -> bool:
         return False
 
 
-def _fallback_windows_input(prompt_str: str) -> str:
+def _fallback_windows_input(prompt_str: str, prefill: str = "") -> str:
     import msvcrt
 
     # Non-interactive stdin (pipe / redirect): plain line input. msvcrt.getwch()
@@ -201,6 +203,11 @@ def _fallback_windows_input(prompt_str: str) -> str:
 
     print(prompt_str, end="", flush=True)
     lines = [""]
+    if prefill:
+        # Seed the editable line (the /listen transcript) — backspace
+        # below still edits it before Enter submits.
+        lines[0] = prefill
+        print(prefill, end="", flush=True)
     while True:
         ch = msvcrt.getwch()
         if ch == "\x03":
@@ -226,7 +233,7 @@ def _fallback_windows_input(prompt_str: str) -> str:
     return "\n".join(lines)
 
 
-def _fallback_posix_input(prompt_str: str) -> str:
+def _fallback_posix_input(prompt_str: str, prefill: str = "") -> str:
     import termios
     import tty
 
@@ -242,6 +249,12 @@ def _fallback_posix_input(prompt_str: str) -> str:
     except termios.error:
         return input(prompt_str)
     lines = [""]
+    if prefill:
+        # Seed the editable line (the /listen transcript) — backspace
+        # below still edits it before Enter submits.
+        lines[0] = prefill
+        sys.stdout.write(prefill)
+        sys.stdout.flush()
     try:
         tty.setraw(fd)
         # ``tty.setraw`` also clears OPOST, so the tty stops expanding "\n"
@@ -296,27 +309,33 @@ def _fallback_posix_input(prompt_str: str) -> str:
     return "\n".join(lines)
 
 
-def get_interactive_input(prompt_str: str = "\nYOU > ") -> str:
+def get_interactive_input(prompt_str: str = "\nYOU > ", prefill: str = "") -> str:
     """
     Get interactive input from the user with full arrow-key editing,
     multiline support, persistent history, and tab completion.
+
+    ``prefill`` seeds the editable input line — used by ``/listen``, which
+    drops the STT transcript into the field so the user can correct it
+    before pressing Enter.  It is ignored when stdin is not a terminal.
     """
     raw_input = ""
 
     if _HAS_PROMPT_TOOLKIT and _pt_session is not None:
         try:
             # prompt_toolkit supports ANSI escape codes in prompt via ANSI wrapper
-            raw_input = _pt_session.prompt(ANSI(prompt_str))
+            if prefill:
+                raw_input = _pt_session.prompt(ANSI(prompt_str), default=prefill)
+            else:
+                raw_input = _pt_session.prompt(ANSI(prompt_str))
         except (EOFError, KeyboardInterrupt):
             raise
         except Exception:
             # Fallback to standard prompt
             raw_input = input(prompt_str)
     else:
-        raw_input = _fallback_multiline_input(prompt_str)
+        raw_input = _fallback_multiline_input(prompt_str, prefill=prefill)
 
     cleaned = raw_input.strip()
     if not cleaned:
         return ""
-
     return cleaned
