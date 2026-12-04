@@ -13,6 +13,7 @@ A modular, self-correcting autonomous AI agent for Termux. Orion runs entirely o
    <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=opsonusdh/termux-ai&type=date&legend=bottom-right" />
  </picture>
 </a>
+
 ---
 
 ## Index
