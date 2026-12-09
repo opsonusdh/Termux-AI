@@ -66,7 +66,8 @@ cd ~/Termux-AI
 bash setup.sh
 cp config/api.keys.template config/api.keys
 nano config/api.keys   # fill in the providers you want to use
-python core
+python core   # For terminal interface
+python -m web   # For web interface
 ```
 
 Free API keys: [Google AI Studio](https://aistudio.google.com/) • [Groq Console](https://console.groq.com/) • [NVIDIA NIM](https://build.nvidia.com/) • [OpenRouter](https://openrouter.ai/)
