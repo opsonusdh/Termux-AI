@@ -1,0 +1,57 @@
+"""Slash-command discovery shared by the terminal and browser.
+
+Execution remains in each interface's existing command loop.  The base
+catalogue stays common; terminal-only commands are appended explicitly so
+browser-only audio controls are never replaced by an irrelevant command.
+"""
+from __future__ import annotations
+
+
+SLASH_COMMANDS = (
+    {"name": "agent", "usage": "/agent [auto|task]", "description": "Enter agent mode, optionally with a task.", "aliases": []},
+    {"name": "normal", "usage": "/normal", "description": "Return to ordinary conversation.", "aliases": ["chat"]},
+    {"name": "session", "usage": "/session [list|new|resume|save|delete|draft]", "description": "Manage the shared session library.", "aliases": []},
+    {"name": "autonomous", "usage": "/autonomous [on|off|semi|status|toggle]", "description": "Inspect or change the permission mode.", "aliases": []},
+    {"name": "speak", "usage": "/speak [true|false|toggle|status]", "description": "Control spoken replies through the shared speech engine.", "aliases": []},
+    {"name": "autolisten", "usage": "/autolisten [true|false|toggle|status]", "description": "Control the continuous listen-and-send loop.", "aliases": []},
+    {"name": "listen", "usage": "/listen", "description": "Listen once and place the transcript in the composer.", "aliases": []},
+    {"name": "setvoice", "usage": "/setvoice [status]", "description": "Inspect or change the configured speech model and voices.", "aliases": []},
+    {"name": "uploadcap", "usage": "/uploadcap [size|status]", "description": "Set the maximum size of each remote browser upload.", "aliases": ["cap"]},
+    {"name": "notify", "usage": "/notify [true|false|toggle|status]", "description": "Control notifications when attention is needed.", "aliases": []},
+    {"name": "expand", "usage": "/expand", "description": "Expand reasoning and working details.", "aliases": ["e", "details on", "view expanded"]},
+    {"name": "collapse", "usage": "/collapse", "description": "Collapse reasoning and working details.", "aliases": ["c", "details off", "view collapsed"]},
+    {"name": "plugin", "usage": "/plugin [list|status|setup|finish|enable|disable|disconnect]", "description": "Inspect or manage optional integrations.", "aliases": []},
+    {"name": "mcp", "usage": "/mcp [list|status|tools|add|remove|enable|disable|connect|disconnect|refresh]", "description": "Inspect or manage Model Context Protocol servers.", "aliases": []},
+    {"name": "help", "usage": "/help", "description": "Show the available slash commands.", "aliases": ["commands"]},
+)
+
+
+TERMINAL_SLASH_COMMANDS = SLASH_COMMANDS + (
+    {
+        "name": "speaklatest",
+        "usage": "/speaklatest",
+        "description": "Replay the latest completely spoken reply from RAM.",
+        "aliases": [],
+    },
+)
+
+
+def completion_commands() -> list[str]:
+    """Return completions, including commands implemented only by terminal."""
+    words = set()
+    for item in TERMINAL_SLASH_COMMANDS:
+        words.add(item["name"])
+        words.update(alias for alias in item["aliases"] if " " not in alias)
+    return sorted(f"/{word}" for word in words)
+
+
+def public_commands() -> list[dict]:
+    """Return JSON-safe copies for API clients."""
+    return [dict(item, aliases=list(item["aliases"])) for item in SLASH_COMMANDS]
+
+
+def command_help() -> str:
+    """Render the shared catalogue for browser and API clients."""
+    return "\n".join(
+        f"{item['usage']} — {item['description']}" for item in SLASH_COMMANDS
+    )

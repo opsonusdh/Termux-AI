@@ -18,6 +18,12 @@ Avoid: **Read everything → Consume context → Search again → Read everythin
 
 ---
 
+## General instructions 
+
+- When using the `shell` command, use a reasonable timeout for a command. 
+
+---
+
 ## 1. Operation Patterns
 
 | Pattern | Characteristics | Efficient approach |

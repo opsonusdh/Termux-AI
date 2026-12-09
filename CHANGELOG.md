@@ -4,6 +4,60 @@ All notable changes to Termux-AI will be documented in this file.
 
 ---
 
+## [Unreleased]
+
+## [3.7.0] - 2026-12-09
+
+### Added
+
+- **A shared browser interface** (`web/`, `core/WEB_PROMPT.md`, `setup.sh`): `python -m web` serves a responsive Flask interface with native Web Components, streamed chat and direct-agent turns, shared terminal/browser JSON sessions, Python-sanitized Markdown, reasoning and working traces, speech, notifications, session management, and the existing plugin/MCP controls. There is no frontend build step or separate transcript database.
+- **Change-driven browser updates** (`web/live.py`, `web/server.py`, `web/static/app.js`): one authenticated WebSocket per healthy page carries settings, activity, and session revisions, with server heartbeats and capped reconnect backoff. Recurring settings/activity HTTP polling and idle disconnects are gone; inference still streams over SSE.
+- **Sandboxed live HTML previews** (`web/rendering.py`, `core/WEB_PROMPT.md`, `web/static/`): `html-live` fences render in an opaque, CSP-contained iframe with adaptive height and fullscreen. Ordinary HTML remains a code block, and the terminal keeps its existing boxed source rendering.
+- **Unified host references and remote uploads** (`web/attachments.py`, `core/app_config.py`, `paths.py`): same-device users select root-confined absolute file references without copying bytes. Remote browsers stream files into private temporary storage under `/uploadcap` (alias `/cap`), with a 10 MiB per-file default, an upload-disabling zero setting, and lazy cleanup of unreferenced uploads after 24 hours. Images use the existing vision pipeline or Mirage, with an explicit oversized-image fallback instead of silent omission.
+- **Isolated, concurrent todo lists** (`core/todo_store.py`, `core/tools.py`, `core/llm_client.py`, `paths.py`): `manage_todos` now returns a generated `list_id` required by every later action. Independent JSON files, cross-process locks, atomic completion, configurable `auto_delete`, and one-time legacy-list migration prevent concurrent sessions from overwriting a shared checklist.
+- **Replay of the latest spoken reply** (`core/speech.py`, `core/interface.py`): `/speaklatest` replays the latest completely spoken response from an in-process RAM cache, including mixed cloud/Edge chunks, without synthesis or network access. A failed or incomplete utterance never replaces the previous complete cache.
+- **A shared slash-command catalogue and persistent browser command exchanges** (`core/slash_commands.py`, `web/commands.py`, `core/input_handler.py`): completion, help, terminal, and browser discovery use the same command definitions. Successful session-scoped browser commands are saved as ordinary `display_only` user/assistant messages, rendered by Python Markdown but excluded from model history and reply-ready notifications.
+- **The Ponytail skill family** (`instructions/skills/imported/`, `core/skill_registry.py`): `ponytail`, `ponytail-audit`, `ponytail-debt`, `ponytail-gain`, `ponytail-help`, and `ponytail-review` are registered for minimality-focused implementation and review workflows.
+
+### Changed
+
+- **The browser interaction layer was refined across desktop and mobile** (`web/static/`, `web/templates/`): a compact expanding composer, viewport-aware slash menu, native dialogs/popover, responsive drawers, timed dismissible toasts, accessible stopped states, and symmetric CSS motion now share explicit reduced-motion fallbacks.
+- **Terminal and browser agent execution share the legacy runner** (`core/agent_auto.py`, `core/interface.py`, `web/commands.py`): `/agent auto` uses the existing production Supervisor → Worker → Critic path in both interfaces without a parallel agent implementation.
+- **Chat, agent, sub-agent, and vision registries were refreshed** (`core/models.py`, `tests/fixtures/subagent_tool_calling.json`): model rotations and tier ordering match the current registry, while additional Google, NVIDIA, and OpenRouter vision routes are recognized by the multimodal request path.
+- **The operating instructions were consolidated** (`core/PROMPT.md`, `instructions/`): conversation and direct-agent behavior, mandatory skill loading, evidence discipline, verification, and tool-efficiency rules are shorter and clearer. Imported skills remain available on demand rather than crowding every prompt.
+- **Browser setup installs its real dependencies** (`setup.sh`, `README.md`): Flask, Flask-Sock, simple-websocket, Mistune, and Bleach join the Python packages installed by setup.
+
+### Fixed
+
+- **Saved sessions resume as readable chat** (`core/interface.py`, `tests/test_session_commands.py`): `/session resume <id>` no longer dumps the session JSON. It replays `YOU`/`AI` messages, mode-appropriate thinking labels, saved reasoning, working traces, tool calls, and outputs using the current expand/collapse preference. Legacy records without full messages fall back to readable summary/activity.
+- **`find_replace` is supported throughout the real tool path** (`core/tools.py`, `core/llm_client.py`, `instructions/skills/INDEX.md`): its schema, main dispatcher, delegated-worker registry, documentation, positive dispatch test, and fresh-import regression test now agree.
+- **Stopped browser turns leave an honest persistent status** (`web/server.py`, `web/sessions.py`): cancellation records “Stopped by user,” suppresses late assistant replies, excludes the status from provider history, and avoids duplicate or false stopped markers.
+- **Speech and prompt cleanup is safer** (`core/speech.py`, `core/permissions.py`): Edge audio streams through the shared player without temporary media files, browser speech uses the same registry and fallback policy, and spoken permission alerts strip terminal styling and quote their dialog arguments.
+- **Syntax-highlighted snippets preserve blank lines** (`core/renderer.py`): Pygments no longer adds or removes line boundaries that change line numbers and displayed source.
+- **Multimodal turns keep memory lookup textual** (`core/llm_client.py`): image pixels stay out of memory queries, while saved working events retain ordered tool output without copying raw call arguments into display metadata.
+- **The device file-reference wrapper is bounded and quieter** (`tools/wrapper_termux_filepicker.py`): picker calls have configurable timeouts, split multiline results correctly, support quiet browser use, and no longer rely on the unsupported `termux-open --pick` path.
+
+### Security
+
+- **Remote browser access is explicitly gated** (`web/server.py`, `web/live.py`, `web/attachments.py`): non-loopback binding requires `--allow-remote` and a random access token; WebSocket upgrades enforce authentication and same-origin checks; host-file references are loopback-only and root-confined; forwarded IPs are ignored unless `--trust-proxy` is explicitly enabled.
+- **Live previews cannot become application sessions** (`web/rendering.py`): opaque origins, sandbox flags, per-page script nonces, restrictive CSP, disabled network/forms/top navigation, and a 64 KB execution limit keep preview code separate from Orion's DOM, storage, and API.
+- **Inline-code permission analysis was tightened** (`core/permissions.py`): interpreter inspection handles confidential references inside inline code while avoiding false script classification for non-code files, preserving the confidential-file gate without broadening script execution assumptions.
+
+### Documentation
+
+- **The release documents match the shipped tree** (`README.md`, `PROJECT_STRUCTURE.md`, `CHANGELOG.md`, `web/REDESIGN_REPORT.md`): browser setup, attachment limits, new commands, session replay, task storage, new core/web modules, and the 3.7.0 version are documented. Historical browser verification entries now identify the version/changelog failures resolved by this release.
+
+### Upgrade notes
+
+- Run `bash setup.sh`, or install the new browser packages with `pip install flask flask-sock simple-websocket mistune bleach`, then start the interface with `python -m web`.
+- Existing configuration files need no manual migration. `browser_upload_max_bytes` receives its 10 MiB default automatically; use `/uploadcap status` to inspect it or `/uploadcap 0` to disable remote uploads.
+- Remote access remains opt-in: `python -m web --host 0.0.0.0 --allow-remote`. Use the printed token URL on a trusted network, preferably through an SSH tunnel.
+
+### Tests
+
+- Regression coverage now includes browser interfaces and live features, isolated todo storage and concurrency, readable session replay, latest-speech replay, output purity, voice commands, tool-registry integrity, permission handling, syntax highlighting, and version/changelog consistency.
+- **Final release verification (2026-12-09):** the full suite reports **1,240 passed, 1 skipped**; the focused release/web/session/todo set reports **116 passed**, and all **5** browser utility tests pass. Compilation, imports, documentation consistency, and release-file whitespace checks also pass.
+
 ## [3.6.0] - 2026-12-04
 
 ### Added

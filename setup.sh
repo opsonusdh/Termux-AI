@@ -14,9 +14,9 @@ fi
 
 echo "[setup] Installing/upgrading Python packages..."
 python -m pip install -U pip setuptools wheel
-# pygments powers the syntax highlighting of code blocks, tool calls and the
-# permission prompt.  The renderer falls back to plain text without it.
-pip install openai httpx requests beautifulsoup4 jsonschema pygments
+# Pygments powers terminal syntax highlighting. Mistune and Bleach parse and
+# sanitize model Markdown on the browser server; no CDN parser is required.
+pip install openai httpx requests beautifulsoup4 jsonschema pygments flask flask-sock simple-websocket mistune bleach
 # Optional: a richer prompt (multi-line editing, persistent history).  The
 # runtime falls back to plain input() when it is not installed.
 pip install prompt_toolkit || true

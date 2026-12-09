@@ -45,6 +45,11 @@ GOOGLE_PENDING_FILE   = os.path.join(DATA_DIR,   "google_pending_auth.json")
 # and the rest stays on disk where read_file or a shell grep can reach it.
 # Directory mode 0700, files 0600 — the same posture as google_tokens/.
 SPILL_DIR             = os.path.join(DATA_DIR,   "spill")
+# Short-lived browser assets and remote uploads.  These stay inside the
+# project on every platform and are never used for credentials.
+TEMP_DIR              = os.path.join(DATA_DIR,   "tmp")
+BROWSER_UPLOAD_DIR    = os.path.join(TEMP_DIR,   "uploads")
+SPEECH_ASSET_DIR      = os.path.join(TEMP_DIR,   "speech")
 CAPABILITY_REGISTRY   = os.path.join(CONFIG_DIR, "capability_registry.json")
 MEMORY_FILE           = os.path.join(ROOT,       "memories.txt")
 INDEXED_MEMORY_FILE   = os.path.join(ROOT,       "indexed_memory.txt")
@@ -61,6 +66,11 @@ HISTORY_FILE          = os.path.join(LOGS_DIR,   "history.jsonl")
 # progress even if the process is killed mid-turn.  Capped at 1,000,000
 # lines; the oldest lines are dropped when it grows past that.
 LOG_FILE              = os.path.join(LOGS_DIR,   "log.txt")
+# Todo-list storage.  TODO_FILE is the legacy single-list file kept only so an
+# existing installation can be migrated once.  New lists live independently in
+# TODO_DIR, one JSON file per generated list ID.
+TODO_FILE             = os.path.join(LOGS_DIR,   "todos.json")
+TODO_DIR              = os.path.join(LOGS_DIR,   "todo_lists")
 CHUNKS_FILE           = os.path.join(LOGS_DIR,   "chunks.jsonl")
 CHUNK_SUMMARIES_FILE  = os.path.join(LOGS_DIR,   "chunk_summaries.json")
 # Where the active conversation context starts.  "/session new" moves this

@@ -18,7 +18,7 @@ Termux-AI/
 │
 ├── core/                       ← Main runtime engine
 │   ├── __main__.py             ← Entry point (python core or python -m core)
-│   ├── interface.py            ← Chat loop, /agent trigger, STT/TTS wiring
+│   ├── interface.py            ← Terminal chat, direct-agent mode, sessions, STT/TTS
 │   ├── llm_client.py           ← ask_ai(), multi-provider routing, key rotation,
 │   │                             tool dispatch, run_agent_step()
 │   ├── context_manager.py      ← Two-layer chunk memory (raw store + active window)
@@ -26,12 +26,18 @@ Termux-AI/
 │   ├── tools.py                ← All LLM-callable tools, build_memory_block(),
 │   │                             ask_ai_simple(), run_diagnosis(), sleep_mode()
 │   ├── models.py               ← Provider/model registries, free-only + vision gates
-│   ├── app_config.py           ← Canonical default configuration for config.json
+│   ├── app_config.py           ← Canonical defaults and shared upload-limit configuration
+│   ├── agent_auto.py           ← Shared legacy /agent auto runner
+│   ├── slash_commands.py       ← Terminal/browser command discovery and help
+│   ├── todo_store.py           ← Isolated, locked, persistent task checklists
+│   ├── speech.py               ← Cloud/Edge speech, browser streams, RAM replay
 │   ├── html_markdown.py        ← DOM → Markdown converter used by the browser tools
 │   ├── notifier.py             ← System notifications when the runtime waits for input
 │   ├── runtime_log.py          ← Append-as-it-happens session log (capped rotation)
 │   ├── ui.py                   ← Terminal chrome (banner, status row, key/value grids)
-│   ├── PROMPT.md               ← SYSTEM_PROMPT source of truth
+│   ├── PROMPT.md               ← Shared system prompt source of truth
+│   ├── AGENT_PROMPT.md         ← Direct-agent engineering addendum
+│   ├── WEB_PROMPT.md           ← Browser-only rendering and live-preview addendum
 │   ├── display_state.py        ← Visual status display, banners, and task formatting
 │   ├── input_handler.py        ← Terminal input reading and slash-command parsing
 │   ├── renderer.py             ← Markdown → terminal, TTS render helpers, ANSI colors
@@ -60,6 +66,18 @@ Termux-AI/
 │   │                            consent flow, token storage/refresh, setup flow
 │   ├── google_api.py           ← Gmail / Calendar / Drive REST clients
 │   └── whatsapp_manager.py     ← WhatsApp bridge integration manager
+│
+├── web/                        ← Browser interface (python -m web)
+│   ├── __main__.py             ← Browser package entry point
+│   ├── server.py               ← Flask routes, streaming chat, auth and CLI
+│   ├── sessions.py             ← Shared logs/session_*.json transcripts
+│   ├── commands.py             ← Browser execution of shared slash commands
+│   ├── attachments.py          ← Host references, remote uploads and cleanup
+│   ├── speech.py               ← Browser audio streaming and speech assets
+│   ├── live.py                 ← Authenticated WebSocket update broker
+│   ├── rendering.py            ← Sanitized Markdown and sandboxed html-live
+│   ├── templates/              ← Native HTML application and authentication
+│   └── static/                 ← ES modules, Web Components, CSS and theme
 │
 ├── agent/                      ← Planning, execution, validation, state
 │   ├── __init__.py
@@ -117,6 +135,7 @@ Termux-AI/
 │   ├── google_tokens/          ← Per-service OAuth access+refresh tokens (gitignored)
 │   ├── sessions/               ← Saved session artifacts
 │   ├── spill/                  ← Oversized tool results written to disk (gitignored)
+│   ├── tmp/                    ← Private temporary uploads and browser speech assets
 │   ├── validator_schema.json   ← JSON schema for execution result validation
 │   └── cli_history             ← Terminal prompt command history       (gitignored)
 │
@@ -125,7 +144,9 @@ Termux-AI/
 │   ├── chunks.jsonl            ← Raw conversation chunk store (append-only)
 │   ├── chunk_summaries.json    ← Progressive summaries keyed by chunk ID
 │   ├── context_archive.jsonl   ← Raw text of compressed context segments
-│   ├── todos.json              ← Persistent task checklist
+│   ├── todos.json              ← Legacy single task list (one-time migration)
+│   ├── todo_lists/             ← Independent task lists keyed by generated ID
+│   ├── session_*.json          ← Shared terminal/browser saved conversations
 │   ├── reflection.jsonl        ← Reflection loop records
 │   ├── whatsapp_log.jsonl      ← WhatsApp interaction history
 │   └── history.jsonl           ← Legacy turn history log
@@ -164,6 +185,7 @@ Termux-AI/
 ├── tests/                      ← Shipped test suite (pytest)
 │   ├── conftest.py             ← Shared fixtures (plugin-runtime stubs)
 │   ├── fixtures/               ← Evidence fixtures (e.g. sub-agent tool calling)
+│   ├── js/                     ← Native browser utility tests (Node)
 │   └── test_*.py               ← One module per behaviour area
 │
 ├── workspace/                  ← Scratch space for agent execution & generated artifacts
@@ -200,12 +222,12 @@ interface.py
   → cm.build_history()  → [summaries of old chunks] + [raw recent chunks]
   → ask_ai(prompt, history=...)
       → tools.build_memory_block()  → RAG on memories.txt / indexed_memory.txt
-      → LLM call (Google / Nvidia / Groq)  →  tool loop  →  final reply
+      → LLM call (Google / OpenRouter / NVIDIA / Groq) → tool loop → final reply
   → cm.close_chunk(reply)
   → cm.maybe_summarize_async()   ← background thread, post-reply only
 ```
 
-### Agent step (/agent trigger)
+### Legacy project-agent step (/agent auto)
 ```
 interface.py → llm_client.run_agent_step()
   Supervisor: state_manager  →  resolve next task (active_task_id → cursor → first pending)
@@ -234,17 +256,20 @@ reflection.attempt_correction()
 
 | Command | Behaviour |
 |---------|-----------|
-| `/autonomous on` | Enable autonomous mode (bypasses permission prompts for shell commands) |
+| `/autonomous on` | Enable full autonomous shell operation; confidential files stay gated |
+| `/autonomous semi` | Allow routine shell/file work but ask before confidential-file access |
 | `/autonomous off` | Disable autonomous mode (restores interactive permission prompts) |
 | `/autonomous status` / `/autonomous toggle` | Report or flip the autonomous flag |
 | `/expand` / `/collapse` | Toggle detailed tool/reasoning outputs in the terminal |
 | `/notify true\|false\|status\|toggle` | Configure notifications; test ping when switched on |
-| `/agent` | Run one agent step (Supervisor → Worker → Critic, one task) |
-| `/agent auto` | Run agent steps in a loop until no pending tasks or failure |
-| `/agent [prompt]` | Direct agent prompt with custom instructions |
+| `/agent` | Enter persistent direct-agent conversation mode |
+| `/agent auto` | Run the legacy Supervisor → Worker → Critic project loop |
+| `/agent [prompt]` | Enter direct-agent mode and handle the prompt immediately |
 | `/normal` / `/chat` | Leave agent mode for ordinary chat |
 | `/session new` | Close the current conversation context; keep mode/plugins |
-| `/session list\|resume\|save\|delete\|draft` | Manage persisted sessions |
+| `/session list\|new\|resume\|save\|delete\|draft` | Manage persisted sessions; resume prints readable chat |
+| `/uploadcap size\|status` | Set or inspect the remote browser per-file upload cap |
+| `/speaklatest` | Replay the latest complete spoken reply from RAM |
 | `/plugin list\|status\|setup\|enable\|disable\|disconnect` | Plugin state and activation |
 | `/help` / `/commands` | The command list |
 

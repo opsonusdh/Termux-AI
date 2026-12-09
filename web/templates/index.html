@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#0f1114">
+  <meta name="description" content="Orion, your local Termux-AI assistant, in the browser.">
+  <title>Orion | Termux-AI</title>
+  <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='favicon.svg') }}">
+  <script src="{{ url_for('static', filename='theme.js') }}"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=Sofia+Sans+Condensed:wght@500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+  <script type="module" nonce="{{ csp_nonce }}" data-orion-csp src="{{ url_for('static', filename='app.js') }}"></script>
+</head>
+<body>
+  <a class="skip-link" href="#composer-input">Skip to message</a>
+
+  <svg class="icon-definitions" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h2M10 17h10M14 4v6M6 14v6"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="1"/></symbol>
+    <symbol id="i-stopped" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="m9 9 6 6M15 9l-6 6"/></symbol>
+    <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M8 21h8"/></symbol>
+    <symbol id="i-speaker" viewBox="0 0 24 24"><path d="M5 10v4h4l5 4V6l-5 4H5Z"/><path d="M17 9a4 4 0 0 1 0 6M19 6a8 8 0 0 1 0 12"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="11" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h2"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M7 7l1 14h8l1-14M10 11v6M14 11v6"/></symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24"><path d="m4 20 4-1 11-11-3-3L5 16l-1 4ZM14 7l3 3"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5 19 19M19 5l-1.5 1.5M6.5 17.5 5 19"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 15.5A8.5 8.5 0 0 1 8.5 4 8.5 8.5 0 1 0 20 15.5Z"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m8 10 4 4 4-4"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="i-agent" viewBox="0 0 24 24"><path d="M8 9V6a4 4 0 0 1 8 0v3M6 9h12v11H6z"/><path d="M10 14h4M12 12v4"/></symbol>
+    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M20 15a3 3 0 0 1-3 3H9l-5 3v-6a3 3 0 0 1-1-2V7a3 3 0 0 1 3-3h11a3 3 0 0 1 3 3v8Z"/></symbol>
+    <symbol id="i-arrow-down" viewBox="0 0 24 24"><path d="M12 4v15M6 13l6 6 6-6"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
+    <symbol id="i-paperclip" viewBox="0 0 24 24"><path d="m20 11-8.5 8.5a5 5 0 0 1-7-7L14 3a3.5 3.5 0 0 1 5 5l-9.5 9.5a2 2 0 0 1-3-3L15 6"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M6 2h8l4 4v16H6zM14 2v5h5M9 12h6M9 16h6"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 6h7l2 2h9v11H3zM3 6v13"/></symbol>
+    <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-5-5L5 21"/></symbol>
+    <symbol id="i-expand" viewBox="0 0 24 24"><path d="M8 3H3v5M3 3l6 6M16 21h5v-5m0 5-6-6"/></symbol>
+    <symbol id="i-collapse" viewBox="0 0 24 24"><path d="M3 8h5V3M3 3l6 6M21 16h-5v5m5 0-6-6"/></symbol>
+  </svg>
+
+  <orion-app class="app-shell" id="app">
+    <button type="button" class="sidebar-backdrop" id="sidebar-backdrop" aria-label="Close chats" tabindex="-1" hidden></button>
+    <aside class="sidebar" id="sidebar" aria-label="Chat sessions">
+      <div class="brand-row">
+        <div class="brand-kit">
+          <div class="atom-logo" id="sidebar-atom" aria-hidden="true">
+            <span class="atom">
+              <span class="atom-core"></span>
+              <span class="atom-orbit atom-orbit-a"></span>
+              <span class="atom-orbit atom-orbit-b"></span>
+              <span class="atom-orbit atom-orbit-c"></span>
+            </span>
+          </div>
+          <a class="brand" href="/" aria-label="Orion home">
+            <strong>ORION</strong><small>Termux-AI</small>
+          </a>
+        </div>
+        <button class="icon-button sidebar-close" id="sidebar-close" aria-label="Close chats">
+          <svg aria-hidden="true"><use href="#i-close"/></svg>
+        </button>
+      </div>
+
+      <button class="new-chat-button" id="new-chat-button">
+        <svg aria-hidden="true"><use href="#i-plus"/></svg>
+        <span>New conversation</span>
+        <kbd>⌘ ⇧ N</kbd>
+      </button>
+
+      <label class="session-search" for="session-search">
+        <svg aria-hidden="true"><use href="#i-search"/></svg>
+        <input id="session-search" name="session-search" type="search" placeholder="Find a conversation" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
+        <kbd>/</kbd>
+      </label>
+
+      <div class="sidebar-section-label"><span>Session library</span><span id="session-count">0</span></div>
+      <session-list id="session-list" class="session-list" aria-label="Saved conversations">
+        <div class="session-loading" aria-label="Loading chats"><span></span><span></span><span></span></div>
+      </session-list>
+
+      <div class="sidebar-footer">
+        <span class="local-status"><span id="connection-label" role="status" aria-live="polite" aria-atomic="true">Connecting locally</span></span>
+        <span class="version-label">v{{ version }}</span>
+      </div>
+      <div class="sidebar-resizer" id="sidebar-resizer" role="separator" aria-label="Resize chat sidebar" aria-orientation="vertical" aria-valuemin="220" aria-valuemax="480" aria-valuenow="296" tabindex="0"></div>
+    </aside>
+
+    <main class="main-stage">
+      <header class="topbar">
+        <div class="title-cluster">
+          <button class="icon-button sidebar-open" id="sidebar-open" aria-label="Open chats" aria-controls="sidebar" aria-expanded="false">
+            <svg aria-hidden="true"><use href="#i-menu"/></svg>
+          </button>
+          <div class="conversation-heading">
+            <div class="channel-line"><span id="mode-label">Conversation</span><span class="channel-divider">/</span><span id="session-state">Ready</span></div>
+            <h1 id="conversation-title">New conversation</h1>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <button class="mode-button" id="mode-button" aria-label="Switch to agent mode" title="Switch chat / agent mode">
+            <svg aria-hidden="true"><use href="#i-chat"/></svg><span id="mode-button-label">Chat</span>
+          </button>
+          <button class="icon-button" id="rename-button" aria-label="Rename conversation" title="Rename conversation" hidden>
+            <svg aria-hidden="true"><use href="#i-edit"/></svg>
+          </button>
+          <button class="icon-button" id="delete-button" aria-label="Delete conversation" title="Delete conversation" hidden>
+            <svg aria-hidden="true"><use href="#i-trash"/></svg>
+          </button>
+          <button class="icon-button" id="theme-button" aria-label="Switch color theme" title="Switch color theme">
+            <svg aria-hidden="true"><use href="#i-sun"/></svg>
+          </button>
+          <button class="icon-button" id="settings-button" popovertarget="settings-panel" aria-label="Open controls" title="Controls">
+            <svg aria-hidden="true"><use href="#i-settings"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <section class="conversation-scroll" id="conversation-scroll" aria-label="Conversation">
+        <chat-transcript id="transcript" class="transcript" role="log" aria-live="polite" aria-relevant="additions text">
+          <section class="empty-state" id="empty-state">
+            <div class="atom-logo empty-atom" id="empty-atom" aria-hidden="true">
+              <span class="atom">
+                <span class="atom-core"></span>
+                <span class="atom-orbit atom-orbit-a"></span>
+                <span class="atom-orbit atom-orbit-b"></span>
+                <span class="atom-orbit atom-orbit-c"></span>
+              </span>
+            </div>
+            <h2>How can I help?</h2>
+            <p>Write a message, or choose a saved conversation from the session library.</p>
+          </section>
+        </chat-transcript>
+        <button class="jump-latest" id="jump-latest" aria-label="Jump to latest message" hidden>
+          <svg aria-hidden="true"><use href="#i-arrow-down"/></svg>
+        </button>
+      </section>
+
+      <footer class="composer-zone">
+        <div class="inline-notice" id="inline-notice" role="status" aria-live="polite" tabindex="-1" hidden></div>
+        <form class="composer" id="composer">
+          <label class="visually-hidden" for="composer-input">Message Orion</label>
+          <textarea id="composer-input" name="message" rows="1" maxlength="64000" placeholder="Write a message or task" enterkeyhint="send" role="combobox" aria-autocomplete="list" aria-controls="slash-menu" aria-expanded="false"></textarea>
+          <button type="button" class="icon-button composer-expand" id="composer-expand" aria-label="Maximize message box" aria-controls="composer-input" aria-expanded="false" title="Maximize message box" hidden>
+            <svg aria-hidden="true"><use href="#i-expand"/></svg>
+          </button>
+          <div class="attachment-list" id="attachment-list" aria-label="Selected file references" hidden></div>
+          <div class="composer-bottom">
+            <div class="composer-hints">
+              <span id="input-mode-hint">Enter to send / Shift + Enter for a new line</span>
+              <span class="listening-label" id="listening-label" hidden>Listening</span>
+            </div>
+            <div class="composer-actions">
+              <button type="button" class="icon-button" id="attachment-button" aria-label="Add files or photos" title="Add files or photos — references only">
+                <svg aria-hidden="true"><use href="#i-plus"/></svg>
+              </button>
+              <button type="button" class="icon-button slash-button" id="slash-button" aria-label="Open slash commands" title="Slash commands" aria-controls="slash-menu" aria-expanded="false"><span aria-hidden="true">/</span></button>
+              <button type="button" class="icon-button mic-button" id="listen-button" aria-label="Listen once" title="Listen once">
+                <svg aria-hidden="true"><use href="#i-mic"/></svg>
+              </button>
+              <button type="submit" class="send-button" id="send-button" aria-label="Send message">
+                <svg aria-hidden="true"><use href="#i-send"/></svg><span>Send</span>
+              </button>
+            </div>
+          </div>
+        </form>
+        <div class="slash-menu" id="slash-menu" role="listbox" aria-label="Slash commands" hidden></div>
+        <p class="composer-footnote">Orion can make mistakes. Check important work.</p>
+      </footer>
+    </main>
+
+    <section class="settings-panel" id="settings-panel" popover aria-labelledby="settings-title">
+      <div class="settings-heading">
+        <div><p class="panel-label">Interface</p><h2 id="settings-title">Controls</h2></div>
+        <button class="icon-button" popovertarget="settings-panel" popovertargetaction="hide" aria-label="Close controls"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
+      </div>
+      <p class="settings-intro">Voice, notifications, reasoning detail, and agent permissions.</p>
+      <div class="setting-list">
+        <button class="setting-row" role="switch" aria-checked="false" data-setting="speak">
+          <span><strong>Speak replies</strong><small>Read new answers aloud automatically</small></span><span class="switch-track"><span></span></span>
+        </button>
+        <button class="setting-row" role="switch" aria-checked="false" data-setting="autolisten">
+          <span><strong>Auto listen</strong><small>Listen and send continuously</small></span><span class="switch-track"><span></span></span>
+        </button>
+        <button class="setting-row" role="switch" aria-checked="true" data-setting="notify">
+          <span><strong>Notifications</strong><small>Alert you when a reply arrives</small></span><span class="switch-track"><span></span></span>
+        </button>
+        <button class="setting-row" role="switch" aria-checked="false" data-setting="show_details">
+          <span><strong>Expand thinking</strong><small>Open reasoning and working traces by default</small></span><span class="switch-track"><span></span></span>
+        </button>
+      </div>
+      <label class="select-setting" for="theme-setting"><span><strong>Color theme</strong><small>Follow the device or pin a scheme</small></span>
+        <select id="theme-setting" name="theme"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select>
+      </label>
+      <label class="select-setting" for="autonomy-setting"><span><strong>Permission mode</strong><small>Same gate as the terminal</small></span>
+        <select id="autonomy-setting" name="autonomous"><option value="off">Ask for actions</option><option value="semi">Semi-autonomous</option><option value="full">Fully autonomous</option></select>
+      </label>
+      <label class="select-setting" for="speech-model-setting"><span><strong>Speech model</strong><small>Shared cloud fallback or Edge-only output</small></span>
+        <select id="speech-model-setting"><option>Loading…</option></select>
+      </label>
+      <label class="select-setting" for="speech-voice-setting"><span><strong>Model voice</strong><small>Registered voices for the selected cloud model</small></span>
+        <select id="speech-voice-setting"><option>Loading…</option></select>
+      </label>
+      <label class="select-setting" for="edge-voice-setting"><span><strong>Edge voice</strong><small>Used for Edge-only mode and final fallback</small></span>
+        <input id="edge-voice-setting" maxlength="120" autocomplete="off" spellcheck="false">
+      </label>
+      <button type="button" class="secondary-button speech-save" id="speech-save-button">Apply speech settings</button>
+      <div class="select-setting"><span><strong>Remote upload limit</strong><small>Change it anywhere with /uploadcap</small></span>
+        <span class="setting-value" id="upload-cap-label">Loading…</span>
+      </div>
+      <details class="shortcut-details">
+        <summary>Keyboard and voice notes<svg aria-hidden="true"><use href="#i-chevron"/></svg></summary>
+        <p>Enter sends. Shift + Enter adds a line. Press / outside a field to find chats. Listen uses your browser’s speech recognition. Speaker buttons and Speak use the configured Termux-AI speech provider or Edge TTS, then cache the complete reply audio for replay.</p>
+      </details>
+    </section>
+
+    <dialog closedby="any" class="file-picker-dialog" id="attachment-dialog" aria-labelledby="attachment-title">
+      <div class="file-picker-heading">
+        <div><p class="panel-label" id="attachment-source-label">Files</p><h2 id="attachment-title">Choose files</h2></div>
+        <button type="button" class="icon-button" id="attachment-cancel" aria-label="Close file picker"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
+      </div>
+      <p class="file-picker-intro" id="attachment-intro">Select existing files. Orion receives their locations, not another copy.</p>
+      <div class="file-picker-toolbar">
+        <label for="attachment-root">Storage
+          <select id="attachment-root" aria-label="Storage location"></select>
+        </label>
+        <button type="button" class="secondary-button" id="attachment-up">Up one folder</button>
+      </div>
+      <section class="remote-upload-panel" id="remote-upload-panel" aria-labelledby="remote-upload-title" hidden>
+        <label for="remote-file-input" id="remote-upload-title">Files from this device</label>
+        <input id="remote-file-input" type="file" multiple>
+        <p id="remote-upload-help">Selected files upload to temporary storage on the Termux-AI host only when you choose Upload.</p>
+      </section>
+      <p class="file-picker-path" id="attachment-current-path" aria-live="polite"></p>
+      <div class="device-file-list" id="device-file-list" aria-label="Device folders and files"></div>
+      <p class="file-picker-status" id="attachment-picker-status" role="status"></p>
+      <div class="dialog-actions file-picker-actions">
+        <span id="attachment-selection-count">No files selected</span>
+        <button type="button" class="primary-button" id="attachment-confirm" disabled>Add references</button>
+        <button type="button" class="primary-button" id="attachment-upload" disabled hidden>Upload to Termux</button>
+      </div>
+    </dialog>
+
+    <dialog closedby="any" class="confirm-dialog" id="delete-dialog" aria-labelledby="delete-title">
+      <form method="dialog">
+        <p class="panel-label">Permanent action</p>
+        <h2 id="delete-title">Delete this conversation?</h2>
+        <p>This removes the conversation from the shared session folder on this device. It cannot be undone.</p>
+        <div class="dialog-actions"><button value="cancel" class="secondary-button">Keep chat</button><button value="delete" class="danger-button">Delete chat</button></div>
+      </form>
+    </dialog>
+
+    <dialog closedby="any" class="rename-dialog" id="rename-dialog" aria-labelledby="rename-title">
+      <form id="rename-form">
+        <p class="panel-label">Conversation</p><h2 id="rename-title">Rename chat</h2>
+        <label for="rename-input">Name</label><input id="rename-input" name="title" maxlength="120" required autocomplete="off">
+        <div class="dialog-actions"><button type="button" class="secondary-button" id="rename-cancel">Cancel</button><button type="submit" class="primary-button">Save name</button></div>
+      </form>
+    </dialog>
+
+    <div class="toast-region" id="toast-region" aria-live="polite" aria-atomic="true"></div>
+    <noscript><div class="noscript-message">Orion’s browser interface needs JavaScript enabled.</div></noscript>
+  </orion-app>
+</body>
+</html>

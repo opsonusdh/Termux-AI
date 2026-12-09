@@ -764,12 +764,12 @@ def _get_lexer(lang: str):
     
     lang = (lang or "").strip().lower()
     if not lang:
-        return pyg['TextLexer']()
-    
+        return pyg['TextLexer'](stripnl=False, ensurenl=False)
+
     # Check cache
     if lang in _pygments_lexers:
         return _pygments_lexers[lang]
-    
+
     # Common language aliases
     aliases = {
         'py': 'python',
@@ -789,24 +789,24 @@ def _get_lexer(lang: str):
         'pl': 'perl',
         'pm': 'perl',
     }
-    
+
     lexer_name = aliases.get(lang, lang)
-    
+
     try:
-        lexer = pyg['get_lexer_by_name'](lexer_name)
+        lexer = pyg['get_lexer_by_name'](lexer_name, stripnl=False, ensurenl=False)
         _pygments_lexers[lang] = lexer
         return lexer
     except pyg['ClassNotFound']:
         try:
             # Try guessing
-            lexer = pyg['guess_lexer'](f"# {lexer_name}\n")
+            lexer = pyg['guess_lexer'](f"# {lexer_name}\n", stripnl=False, ensurenl=False)
             _pygments_lexers[lang] = lexer
             return lexer
         except Exception:
             pass
-    
+
     # Fallback to text lexer
-    return pyg['TextLexer']()
+    return pyg['TextLexer'](stripnl=False, ensurenl=False)
 
 
 def _get_formatter(style: str = 'monokai'):
@@ -831,16 +831,19 @@ def highlight_code(code: str, lang: str = '', style: str = 'monokai') -> str:
     pyg = _get_pygments()
     if not pyg:
         return code
-    
+
     try:
         lexer = _get_lexer(lang)
         formatter = _get_formatter(style)
         if not formatter:
             return code
-        
+
         highlighted = pyg['highlight'](code, lexer, formatter)
-        # Strip trailing newline added by formatter
-        return highlighted.rstrip('\n')
+        # Preserve leading and trailing blank lines 1:1 with the input; only
+        # drop a single trailing newline if Pygments added one that wasn't there.
+        if not code.endswith('\n') and highlighted.endswith('\n'):
+            highlighted = highlighted[:-1]
+        return highlighted
     except Exception:
         return code
 

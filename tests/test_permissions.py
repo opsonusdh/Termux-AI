@@ -263,3 +263,30 @@ def test_inline_code_that_merely_names_a_file_is_not_running_it(gate_fixtures):
     _, mentions = gate_fixtures
     probe = "python3 -c \"import sys; print('" + mentions + "')\""
     assert not needs(probe)
+
+
+def test_clean_text_for_speech_strips_ansi_boxes_and_truncates():
+    from core import permissions
+    raw_reason = (
+        "\x1b[31m\x1b[1m! WARNING: This script could potentially reveal your credentials\x1b[0m\n"
+        "'memories.txt' reads a credential file — running it would print or transmit your keys\n\n"
+        "╭── text ──────────────────────────────────────────────────────────────────\n"
+        "│ [preference][name,greeting][9] Always address the user as 'sir' across all conversations.\n"
+    )
+    cleaned = permissions._clean_text_for_speech(raw_reason, max_len=120)
+    assert "\x1b" not in cleaned
+    assert "╭──" not in cleaned
+    assert "│" not in cleaned
+    assert "WARNING" in cleaned
+    assert len(cleaned) <= 120
+
+
+def test_inline_opening_non_code_confidential_file_is_confidential_ref_not_script_finding():
+    from core import permissions
+    cmd = 'python3 -c "with open(\'memories.txt\') as f: print(f.read())"'
+    assert permissions._command_script_paths(cmd) == []
+    script_finds = permissions._script_credential_findings(cmd)
+    assert script_finds == []
+    conf_refs = permissions._confidential_references(cmd)
+    assert len(conf_refs) >= 1
+    assert any("memories.txt" in token for token, _ in conf_refs)

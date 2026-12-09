@@ -85,7 +85,7 @@ class TestVisionRegistry:
         assert not model_supports_vision("nvidia", None)
 
     def test_registry_only_names_known_providers(self):
-        assert set(VISION_CAPABLE_MODELS) <= {"nvidia", "google", "ollama"}
+        assert set(VISION_CAPABLE_MODELS) <= {"nvidia", "google", "openrouter", "ollama"}
 
 
 # ── 2. the image pipeline ────────────────────────────────────────────────────

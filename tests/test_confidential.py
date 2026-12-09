@@ -50,6 +50,7 @@ _PEM_HEADER = "-----BEGIN " + "OPENSSH PRIVATE KEY-----"
 def _not_autonomous(monkeypatch):
     """The gate has to be exercised with the gate on."""
     monkeypatch.setattr(permissions, "is_autonomous", lambda: False)
+    monkeypatch.setattr(permissions, "is_autonomous_semi", lambda: False)
 
 
 @pytest.fixture(autouse=True)
@@ -281,6 +282,7 @@ def test_reading_an_ordinary_file_is_not_gated(tmp_path):
 
 def test_a_confidential_file_stays_gated_in_autonomous_mode(tmp_path, monkeypatch):
     monkeypatch.setattr(permissions, "is_autonomous", lambda: True)
+    monkeypatch.setattr(permissions, "is_autonomous_semi", lambda: False)
     path = tmp_path / "id_rsa"
     path.write_text(f"{_PEM_HEADER}\n")
     assert permissions.command_needs_permission(f"cat {path}")
@@ -289,6 +291,7 @@ def test_a_confidential_file_stays_gated_in_autonomous_mode(tmp_path, monkeypatc
 def test_autonomous_mode_refuses_instead_of_asking(tmp_path, monkeypatch):
     """There is nobody at the keyboard: the gate must not wait for one."""
     monkeypatch.setattr(permissions, "is_autonomous", lambda: True)
+    monkeypatch.setattr(permissions, "is_autonomous_semi", lambda: False)
     path = tmp_path / "id_rsa"
     path.write_text(f"{_PEM_HEADER}\n")
     approved, reason = permissions.validate_command(f"cat {path}")

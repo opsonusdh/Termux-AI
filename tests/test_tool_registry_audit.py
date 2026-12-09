@@ -17,7 +17,9 @@ worse than no audit at all: a check that always cries wolf is a check
 nobody reads.  The invariants now live in the shipped suite.
 """
 import ast
+import json
 import os
+import subprocess
 import sys
 
 import pytest
@@ -33,7 +35,6 @@ from core import llm_client, tools as tools_mod  # noqa: E402
 LLM_PATH = os.path.join(REPO_ROOT, "core", "llm_client.py")
 
 REMOVED_TOOLS = (
-    "find_replace",
     "search_in_files",
     "search_files",
     "list_directory",
@@ -275,3 +276,37 @@ def test_the_archive_tools_are_available_to_a_worker():
     for name in ("retrieve_archive", "list_archives"):
         assert name in tools_mod._SUB_TOOL_FUNCS
         assert name not in tools_mod._SUB_AI_EXCLUDED_TOOLS
+
+
+def test_find_replace_is_a_fully_supported_tool(monkeypatch, tmp_path, capsys):
+    """The deliberately restored tool needs schema, main route and worker route."""
+    target = tmp_path / "replace.txt"
+    target.write_text("before twice: before", encoding="utf-8")
+    monkeypatch.setattr(llm_client.plugin_manager, "is_tool_allowed", lambda _name: True)
+    monkeypatch.setattr("core.permissions.request_file_permission", lambda *_args: (True, ""))
+    monkeypatch.setattr("core.permissions.request_content_permission", lambda *_args: (True, ""))
+
+    result = llm_client._dispatch_tool({"function": {"name": "find_replace", "arguments": json.dumps({
+        "path": str(target), "find": "before", "replace": "after",
+    })}})
+    capsys.readouterr()
+    assert "Successfully replaced 2 occurrences" in result
+    assert target.read_text(encoding="utf-8") == "after twice: after"
+    assert "find_replace" in tools_mod._SUB_TOOL_FUNCS
+
+
+def test_find_replace_resolves_after_a_fresh_core_first_import():
+    code = (
+        "import sys; "
+        f"sys.path.insert(0, {os.path.join(REPO_ROOT, 'core')!r}); "
+        "import llm_client; "
+        "assert callable(llm_client.find_replace); "
+        "assert llm_client.find_replace.__module__ in {'core.tools', 'tools'}; "
+        "print(llm_client.find_replace.__module__)"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], cwd=REPO_ROOT,
+        capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip().endswith("tools")

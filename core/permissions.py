@@ -443,7 +443,16 @@ def _confidential_references(command: str) -> List[Tuple[str, str]]:
         written = set(
             _extract_write_targets(tokens) + _extract_output_flag_targets(tokens)
         )
-        for token in tokens:
+        candidates = list(tokens)
+        effective = _wrapped_command(tokens) or tokens
+        if effective and _is_interpreter_word(_command_word(effective)):
+            for idx, tok in enumerate(effective):
+                if tok in {"-c", "-Command", "/C"} and idx + 1 < len(effective):
+                    inline = effective[idx + 1]
+                    if "open(" in inline or _inline_runs_code(inline):
+                        candidates.extend(_inline_paths(inline))
+                    break
+        for token in candidates:
             if not _looks_like_path(token):
                 continue
             if token in seen:
@@ -650,8 +659,9 @@ def _interpreter_stage_paths(tokens: List[str]) -> List[str]:
                 # it, and scanning every named file made the gate refuse
                 # probes of its own source.
                 if "open(" in inline or _inline_runs_code(inline):
-                    paths.extend(_inline_paths(inline))
-            return paths
+                    for path in _inline_paths(inline):
+                        if _is_code_file(path) or _inline_runs_code(inline):
+                            paths.append(path)
         if tok == "-m":
             return paths
         if tok == "<":
@@ -733,6 +743,8 @@ def _script_credential_findings(cmd: str) -> List[Tuple[str, str, str]]:
         return []
     findings: List[Tuple[str, str, str]] = []
     for path in script_paths:
+        if not _is_code_file(path):
+            continue
         if _script_references_credential(path):
             # Read the full script content for display in the permission prompt.
             expanded = os.path.expanduser(os.path.expandvars(str(path or "")))
@@ -1349,6 +1361,25 @@ def command_needs_permission(cmd: str) -> bool:
     )
 
 
+def _clean_text_for_speech(text: str, max_len: int = 200) -> str:
+    """Strip ANSI codes, box-drawing characters, syntax highlighted blocks,
+    unescaped quotes, and truncate for edge-tts prompt alerts."""
+    clean = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", text or "")
+    lines = []
+    for line in clean.splitlines():
+        line_str = line.strip()
+        if not line_str:
+            continue
+        if line_str.startswith(("╭", "│", "╰", "┌", "└", "├")):
+            continue
+        lines.append(line_str)
+    combined = " ".join(lines)
+    combined = combined.replace("`", "").replace('"', "'")
+    if len(combined) > max_len:
+        combined = combined[: max_len - 3].rstrip() + "..."
+    return combined
+
+
 def _ask_permission(requests: List[Tuple[str, str]]) -> Tuple[bool, str]:
     """Show what the AI wants to do and wait for the user's answer.
 
@@ -1372,13 +1403,14 @@ def _ask_permission(requests: List[Tuple[str, str]]) -> Tuple[bool, str]:
 
     try:
         if is_voice_available():
-            reasons = "; ".join(reason for _, reason in requests)
+            reasons = "; ".join(_clean_text_for_speech(reason) for _, reason in requests)
             text_alert = f"Permission required. {reasons}"
+            quoted_text = shlex.quote(text_alert)
             subprocess.Popen(
                 (
                     'edge-tts '
                     '--voice "en-US-AndrewNeural" '
-                    f'--text "{text_alert}" '
+                    f'--text {quoted_text} '
                     '--write-media - | mpv -'
                 ),
                 shell=True,
@@ -1386,6 +1418,8 @@ def _ask_permission(requests: List[Tuple[str, str]]) -> Tuple[bool, str]:
                 stderr=subprocess.DEVNULL,
                 start_new_session=(sys.platform != "win32"),
             )
+    except Exception:
+        pass
     except Exception:
         pass
 

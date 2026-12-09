@@ -39,6 +39,8 @@ data/cli_history
 # active conversation starts.  It is per-machine state — "/session new" moves
 # it forward — so it belongs with state.json, not in the repository.
 data/context_session.json
+# Browser chat transcripts (Flask UI): private, per-machine conversation state.
+data/web_sessions.sqlite3*
 # Google OAuth refresh tokens for the Gmail/Calendar/Drive plugins.  A refresh
 # token is a long-lived credential for the user's whole mailbox — it must never
 # end up in a commit.

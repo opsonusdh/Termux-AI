@@ -243,3 +243,45 @@ def test_narration_only_turn_is_still_answered():
     answer, trace = lc._split_assistant_turns(messages, "")
     assert answer == ""
     assert trace == NARRATION[0]
+
+
+
+def test_working_events_describe_real_calls_without_raw_arguments():
+    messages = [
+        {"role": "assistant", "content": "Inspecting", "tool_calls": [
+            {"id": "read-1", "type": "function", "function": {
+                "name": "read_file",
+                "arguments": json.dumps({
+                    "path": "web/templates/index.html", "segment_start": 42,
+                    "segment_end": 68, "token": "must-not-be-copied",
+                }),
+            }},
+            {"id": "shell-1", "type": "function", "function": {
+                "name": "shell", "arguments": "{\"bash\": \"echo secret\"}",
+            }},
+        ]},
+        {"role": "tool", "tool_call_id": "read-1", "content": "42| <orion-app>"},
+        {"role": "tool", "tool_call_id": "shell-1", "content": "secret"},
+    ]
+
+    events = lc._working_tool_events(messages)
+
+    assert events[0] == {
+        "name": "read_file", "summary": "web/templates/index.html, lines 42–68",
+        "output": "42| <orion-app>", "complete": True,
+    }
+    assert events[1]["name"] == "shell"
+    assert events[1]["summary"] == ""
+    assert all("arguments" not in event for event in events)
+    assert "must-not-be-copied" not in json.dumps(events)
+
+
+def test_turn_metadata_contains_completed_tool_events(monkeypatch):
+    _run_turn(monkeypatch, [_tool_call_turn(NARRATION[0], "c0"), _final_turn(ANSWER)])
+
+    metadata = lc.get_last_response_metadata()
+
+    assert metadata["working_events"] == [{
+        "name": "read_file", "summary": "", "output": "tool output", "complete": True,
+    }]
+    assert metadata["working_trace"] == NARRATION[0]

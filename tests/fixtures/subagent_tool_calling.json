@@ -1,6 +1,14 @@
 {
   "method": "live probe: one chat completion with a `tools` payload and tool_choice=auto, sent through the same request builder the delegate uses (core.tools._delegate_request_kwargs); a model stays in the gate only when the provider answered with a tool call",
   "models": {
+    "google/gemini-4-hydrogen": {
+      "emitted_tool_call": true,
+      "finish_reason": "tool_calls",
+      "latency_s": 5.5,
+      "status": "ok",
+      "tools_accepted": true,
+      "verified_on": "2026-12-09"
+    },
     "google/gemini-2.5-flash": {
       "emitted_tool_call": true,
       "finish_reason": "tool_calls",
@@ -379,6 +387,14 @@
       "status": "ok",
       "tools_accepted": true,
       "retired": "retired 2026-11-06: the model left the catalogue (HTTP 404, no provider serves it anymore) and was removed from TOOL_CALLING_MODELS"
+    },
+    "openrouter/~recursive/flint-latest:free": {
+      "emitted_tool_call": true,
+      "finish_reason": "tool_calls",
+      "latency_s": 13.4,
+      "status": "ok",
+      "tools_accepted": true,
+      "verified_on": "2026-12-09"
     },
     "openrouter/recursive/flint-v1.0:free": {
       "emitted_tool_call": true,

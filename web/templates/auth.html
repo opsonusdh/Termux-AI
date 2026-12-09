@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#0f1114">
+  <meta name="description" content="Enter the access token for this Orion server.">
+  <title>Remote access | Orion</title>
+  <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='favicon.svg') }}">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=Sofia+Sans+Condensed:wght@500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+</head>
+<body class="auth-body">
+  <header class="auth-header">
+    <span class="auth-wordmark">ORION</span>
+    <span>Termux-AI / v{{ version }}</span>
+  </header>
+  <main class="auth-main">
+    <section class="auth-instrument" aria-labelledby="auth-title">
+      <div class="auth-atom atom" aria-hidden="true">
+        <span class="atom-core"></span>
+        <span class="atom-orbit atom-orbit-a"></span>
+        <span class="atom-orbit atom-orbit-b"></span>
+        <span class="atom-orbit atom-orbit-c"></span>
+      </div>
+      <p class="auth-code">Remote access</p>
+      <h1 id="auth-title">Connect to this device</h1>
+      <p class="auth-intro">Enter the access token printed by <code>python -m web</code>. The launch URL also works, but you do not need it.</p>
+      <form method="post" action="/auth" class="auth-form" aria-describedby="token-help">
+        <label for="access-token">Access token</label>
+        <input id="access-token" name="token" type="password" required autofocus autocomplete="current-password" autocapitalize="none" autocorrect="off" spellcheck="false" aria-describedby="token-help{% if error %} token-error{% endif %}">
+        <p id="token-help" class="auth-help">Paste the token exactly as shown in the terminal.</p>
+        {% if error %}<p id="token-error" class="auth-error" role="alert">{{ error }}</p>{% endif %}
+        <button type="submit" class="auth-submit">Unlock Orion</button>
+      </form>
+      <p class="auth-privacy">The token is checked on this server and retained only in this browser session.</p>
+    </section>
+  </main>
+  <footer class="auth-footer">Use a trusted network. An SSH tunnel is recommended for remote HTTP access.</footer>
+</body>
+</html>

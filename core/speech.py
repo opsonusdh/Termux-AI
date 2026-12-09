@@ -9,11 +9,14 @@ addition rather than a new speech subsystem.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 import json
 import re
 import subprocess
 import sys
+import threading
 import time
 
 import requests
@@ -48,6 +51,66 @@ _KEY_UNLOCK: dict[tuple[str, str, str], float] = {}
 _DEAD_KEYS: set[tuple[str, str]] = set()
 # 404/410 model removals are remembered for this process, like the chat chain.
 _BAD_SPEECH_MODELS: set[str] = set()
+
+
+@dataclass(frozen=True)
+class _CachedSpeechSegment:
+    """One successfully played chunk, retained only in this process's RAM."""
+
+    audio: bytes
+    slot: dict
+
+
+class _UtteranceCapture:
+    """Collect chunks privately until their complete reply can be published."""
+
+    def __init__(self) -> None:
+        self._segments: list[_CachedSpeechSegment] = []
+
+    def append(self, audio: bytes, slot: dict) -> None:
+        if audio:
+            self._segments.append(_CachedSpeechSegment(audio, dict(slot)))
+
+    def commit(self) -> None:
+        """Atomically replace the last reply, never with an empty capture."""
+        global _LATEST_SPEECH
+        if not self._segments:
+            return
+        with _LATEST_SPEECH_LOCK:
+            _LATEST_SPEECH = tuple(self._segments)
+        self._segments.clear()
+
+
+# No audio is written to disk or persistent state.  A thread-local capture
+# keeps a background speak() call isolated; the published tuple is swapped
+# under a lock so replay always sees one complete, immutable generation.
+_LATEST_SPEECH: tuple[_CachedSpeechSegment, ...] = ()
+_LATEST_SPEECH_LOCK = threading.Lock()
+_CAPTURE_STATE = threading.local()
+
+
+@contextmanager
+def capture_latest_utterance():
+    """Capture one reply; call ``commit()`` only after every chunk plays."""
+    capture = _UtteranceCapture()
+    previous = getattr(_CAPTURE_STATE, "current", None)
+    _CAPTURE_STATE.current = capture
+    try:
+        yield capture
+    finally:
+        _CAPTURE_STATE.current = previous
+
+
+def _capture_audio(audio: bytes, slot: dict) -> None:
+    capture = getattr(_CAPTURE_STATE, "current", None)
+    if capture is not None:
+        capture.append(audio, slot)
+
+
+def has_latest_speech() -> bool:
+    """Return whether a complete spoken reply is available for replay."""
+    with _LATEST_SPEECH_LOCK:
+        return bool(_LATEST_SPEECH)
 
 
 @dataclass(frozen=True)
@@ -382,11 +445,14 @@ def _playback_timeout(slot: dict, audio_bytes: int) -> float:
     return max(30.0, duration + 30.0)
 
 
-def _play_audio_response(response: requests.Response, slot: dict) -> SpeechResult:
-    """Stream one successful model response into mpv using its audio layout."""
+def _play_audio_response(
+        response: requests.Response, slot: dict, cache: bool = True) -> SpeechResult:
+    """Stream audio to MPV and optionally tee it into the active RAM capture."""
     process = None
     audio_bytes = 0
     label = speech_model_id(slot)
+    capture = getattr(_CAPTURE_STATE, "current", None) if cache else None
+    captured = bytearray() if capture is not None else None
     try:
         process = subprocess.Popen(
             _mpv_command(slot),
@@ -399,6 +465,8 @@ def _play_audio_response(response: requests.Response, slot: dict) -> SpeechResul
             if not chunk:
                 continue
             process.stdin.write(chunk)
+            if captured is not None:
+                captured.extend(chunk)
             audio_bytes += len(chunk)
 
         process.stdin.close()
@@ -417,6 +485,8 @@ def _play_audio_response(response: requests.Response, slot: dict) -> SpeechResul
                 False, False,
                 f"mpv exited with status {returncode}: {stderr[:300]}",
             )
+        if captured:
+            capture.append(bytes(captured), slot)
         return SpeechResult(True, False)
 
     except KeyboardInterrupt:
@@ -452,6 +522,108 @@ def _play_pcm_response(response: requests.Response) -> SpeechResult:
         "audio": {"encoding": "s16le", "sample_rate": 44100, "channels": 1},
     }
     return _play_audio_response(response, legacy_slot)
+
+
+class _EdgeAudioResponse:
+    """Adapt an edge-tts stdout pipe to the shared streaming player."""
+
+    def __init__(self, process: subprocess.Popen) -> None:
+        self.process = process
+        self.audio = bytearray()
+
+    def iter_content(self, chunk_size: int = 16384) -> Iterator[bytes]:
+        if self.process.stdout is None:
+            return
+        while True:
+            chunk = self.process.stdout.read(chunk_size)
+            if not chunk:
+                break
+            self.audio.extend(chunk)
+            yield chunk
+
+
+def play_edge_speech(text: str, voice: str) -> SpeechResult:
+    """Stream Edge audio to MPV and the active capture without a shell or file."""
+    slot = {
+        "provider_id": "local",
+        "name": "edge-tts",
+        "response_format": "mp3",
+    }
+    process = None
+    try:
+        process = subprocess.Popen(
+            [
+                "edge-tts", "--voice", str(voice), "--text", str(text),
+                "--write-media", "-",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=(sys.platform != "win32"),
+        )
+        response = _EdgeAudioResponse(process)
+        result = _play_audio_response(response, slot, cache=False)
+        if not result.played:
+            # finally closes Edge's stdout before terminating it, so a player
+            # failure cannot leave a writer blocked on a full pipe.
+            return result
+
+        # stdout reached EOF, so a healthy edge-tts process is already exiting.
+        returncode = process.wait(timeout=30)
+        stderr = ""
+        if process.stderr is not None:
+            stderr = process.stderr.read().decode(
+                "utf-8", errors="replace").strip()
+        if returncode != 0:
+            return SpeechResult(
+                False, False,
+                f"edge-tts exited with status {returncode}: {stderr[:300]}",
+            )
+        # A zero-exit diagnostic does not undo audio that MPV already played.
+        # Cache it as a successful chunk and retain the diagnostic as metadata.
+        _capture_audio(bytes(response.audio), slot)
+        return SpeechResult(True, False, stderr)
+
+    except KeyboardInterrupt:
+        raise
+    except (OSError, subprocess.SubprocessError) as exc:
+        return SpeechResult(False, False, f"Edge audio playback failed: {exc}")
+    finally:
+        if process is not None:
+            for stream in (process.stdout, process.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError as exc:
+                        print(f"Could not close Edge audio pipe: {exc}", file=sys.stderr)
+            if process.poll() is None:
+                _stop_process(process)
+
+
+class _BufferedAudioResponse:
+    """Replay immutable RAM bytes through the existing MPV streaming path."""
+
+    def __init__(self, audio: bytes) -> None:
+        self.audio = audio
+
+    def iter_content(self, chunk_size: int = 16384) -> Iterator[bytes]:
+        for offset in range(0, len(self.audio), chunk_size):
+            yield self.audio[offset:offset + chunk_size]
+
+
+def replay_latest_speech() -> SpeechResult:
+    """Replay the latest complete reply from RAM without synthesis or network."""
+    with _LATEST_SPEECH_LOCK:
+        segments = _LATEST_SPEECH
+    if not segments:
+        return SpeechResult(False, False, "No completed spoken reply is cached")
+
+    for segment in segments:
+        result = _play_audio_response(
+            _BufferedAudioResponse(segment.audio), segment.slot, cache=False)
+        if not result.played:
+            return SpeechResult(
+                False, False, f"Cached audio replay failed: {result.detail}")
+    return SpeechResult(True, False)
 
 
 def _with_route(result: SpeechResult, slot: dict, voice: str) -> SpeechResult:
@@ -582,6 +754,152 @@ def _play_speech(text: str, config: dict) -> SpeechResult:
                         break
             except requests.RequestException as exc:
                 model_detail = f"{route} request failed: {type(exc).__name__}"
+        details.append(model_detail)
+
+    return SpeechResult(
+        False,
+        True,
+        "; ".join(details[-4:]) or "No usable speech model/key combination",
+    )
+
+
+@dataclass(frozen=True)
+class OpenedSpeech:
+    """An open provider audio response with its first non-empty chunk."""
+
+    response: requests.Response
+    slot: dict
+    voice: str
+    prefix: bytes
+    _iterator: Iterator[bytes] | None = field(default=None, repr=False, compare=False)
+
+    def iter_bytes(self) -> Iterator[bytes]:
+        """Consume the prefix and the original response iterator exactly once."""
+        if self.prefix:
+            yield self.prefix
+        iterator = self._iterator
+        if iterator is None:
+            iterator = self.response.iter_content(chunk_size=16384)
+        yield from iterator
+
+    def close(self) -> None:
+        """Close the underlying HTTP response and release its iterator."""
+        object.__setattr__(self, "_iterator", None)
+        self.response.close()
+
+
+def open_speech(text: str, config: dict | None = None) -> OpenedSpeech | SpeechResult:
+    """Open the configured cloud speech route without sending audio to MPV.
+
+    The browser uses the same model registry, key rotation, request payloads,
+    rate-limit bookkeeping and timeout policy as terminal playback.  The first
+    audio bytes are read before returning so empty HTTP 200 responses can fall
+    through safely.  The caller owns and must close the returned response.
+    """
+    current = config if config is not None else app_config.load_config()
+    settings = get_speech_settings(current)
+    if settings["mode"] == "edge-tts":
+        return SpeechResult(False, True, "edge-tts selected as default")
+    if not text.strip():
+        return SpeechResult(False, True, "No text to synthesize")
+    if not settings["routes"]:
+        return SpeechResult(False, True, "No cloud speech models registered")
+
+    try:
+        api_keys, next_key = _key_runtime()
+    except Exception as exc:
+        return SpeechResult(False, True, f"Speech keys unavailable: {exc}")
+
+    details: list[str] = []
+    for slot, voice in settings["routes"]:
+        provider_id = slot["provider_id"]
+        model_name = slot["name"]
+        route = speech_model_id(slot)
+        if route in _BAD_SPEECH_MODELS:
+            details.append(f"{route} is unavailable")
+            continue
+        maximum = slot.get("max_characters")
+        if maximum and len(text) > int(maximum):
+            details.append(f"{route} input exceeds {maximum} characters")
+            continue
+        url = _speech_url(slot)
+        if not url:
+            details.append(f"{route} has no supported speech endpoint")
+            continue
+        keys = [
+            key for key in api_keys.get(provider_id, [])
+            if isinstance(key, str) and key.strip()
+        ]
+        if not keys:
+            details.append(f"No {provider_id} keys configured for {model_name}")
+            continue
+
+        tried: set[str] = set()
+        model_detail = f"{route} unavailable"
+        for _ in range(len(keys)):
+            now = time.time()
+            key = next_key(
+                provider_id,
+                model_name,
+                tried | _excluded_keys(provider_id, model_name, now),
+            )
+            if key is None or key in tried:
+                break
+            tried.add(key)
+            response = None
+            try:
+                response = requests.post(
+                    url,
+                    headers={
+                        "Authorization": f"Bearer {key}",
+                        "Content-Type": "application/json",
+                    },
+                    json=_request_payload(slot, text, voice),
+                    stream=True,
+                    timeout=slot.get("timeout", (10, 60)),
+                )
+                if response.status_code == 200:
+                    prefix = b""
+                    # Keep this generator alive in OpenedSpeech.  Abandoning
+                    # requests.iter_content() here closes urllib3's chunked
+                    # response, so a second iterator would return no audio.
+                    iterator = response.iter_content(chunk_size=16384)
+                    while not prefix:
+                        try:
+                            prefix = next(iterator)
+                        except StopIteration:
+                            break
+                    if prefix:
+                        opened = OpenedSpeech(
+                            response, slot, voice, prefix, _iterator=iterator,
+                        )
+                        response = None
+                        return opened
+                    response.close()
+                    response = None
+                    model_detail = f"{route} returned no audio"
+                    break
+
+                try:
+                    body = response.text[:1000]
+                except (AttributeError, requests.RequestException):
+                    body = ""
+                _park_key(
+                    provider_id, model_name, key,
+                    response.status_code, response, body, now,
+                )
+                model_detail = f"{route} HTTP {response.status_code}"
+                if response.status_code in {400, 404, 410, 422}:
+                    if response.status_code in {404, 410}:
+                        _BAD_SPEECH_MODELS.add(route)
+                    response.close()
+                    response = None
+                    break
+            except requests.RequestException as exc:
+                model_detail = f"{route} request failed: {type(exc).__name__}"
+            finally:
+                if response is not None:
+                    response.close()
         details.append(model_detail)
 
     return SpeechResult(

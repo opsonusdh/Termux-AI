@@ -888,8 +888,28 @@ def _prepare_messages_for_wire(messages: list[dict], pid: str,
                 new_msg["content"] = content
                 result[mi] = new_msg
                 continue
-            note = (f"[image could not be read: "
-                    f"{part.get('label', 'image')}]")
+            path = str(part.get("path") or "")
+            label = str(part.get("label") or "image")
+            try:
+                size = os.path.getsize(path)
+                problem = (
+                    f"{size} bytes exceeds the 900000-byte inline limit"
+                    if size > 900_000 else "the image bytes could not be read"
+                )
+            except OSError:
+                problem = "the host image file is missing or inaccessible"
+            described = _mirage_describe(part)
+            if described:
+                note = (
+                    f"[Image could not be inlined: {problem}. The local eye "
+                    f"was used instead.]\n"
+                    f"{described}"
+                )
+            else:
+                note = (
+                    f"[image not sent: {label} — {problem}; the local eye "
+                    "is unavailable]"
+                )
         else:
             note = (f"[image omitted: {part.get('label', 'image')} — this "
                     f"model cannot view images]")
@@ -1056,6 +1076,78 @@ def _split_assistant_turns(messages: list[dict], last_chunk: str) -> tuple[str, 
     answer = "".join(answer_parts).strip()
     trace = "\n\n".join(trace_parts).strip()
     return answer, trace
+
+
+def _trace_text(value: object) -> str:
+    """Return tool output as text suitable for a local display record."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    try:
+        return json.dumps(value, ensure_ascii=False, indent=2, default=str)
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _tool_event_summary(name: str, arguments: dict) -> str:
+    """Summarize a call without copying raw arguments or credential values."""
+    path = arguments.get("path") or arguments.get("file_path")
+    summary = str(path or "").strip()
+    if name == "read_file" and arguments.get("segment_start") is not None:
+        start = arguments.get("segment_start")
+        end = arguments.get("segment_end", start)
+        unit = "bytes" if arguments.get("unit") == "bytes" else "lines"
+        span = str(start) if end == start else f"{start}–{end}"
+        summary = f"{summary}, {unit} {span}" if summary else f"{unit} {span}"
+    return summary
+
+
+def _working_tool_events(messages: list[dict]) -> list[dict]:
+    """Build ordered browser display events from this turn's real tool calls.
+
+    Raw argument blobs are deliberately omitted: they can contain credentials.
+    The shared session retains only a safe path/line summary and the tool output
+    that the terminal already displays.  This metadata is additive and is never
+    inserted into provider history.
+    """
+    results = {
+        message.get("tool_call_id"): _trace_text(message.get("content"))
+        for message in messages
+        if message.get("role") == "tool" and message.get("tool_call_id") is not None
+    }
+    events: list[dict] = []
+    for message in messages:
+        if message.get("role") != "assistant":
+            continue
+        calls = message.get("tool_calls")
+        if not isinstance(calls, list):
+            continue
+        for call in calls:
+            if not isinstance(call, dict):
+                continue
+            function = call.get("function")
+            if not isinstance(function, dict):
+                continue
+            name = str(function.get("name") or "tool")
+            raw_arguments = function.get("arguments") or {}
+            if isinstance(raw_arguments, str):
+                try:
+                    arguments = json.loads(raw_arguments)
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    arguments = {}
+            else:
+                arguments = raw_arguments
+            if not isinstance(arguments, dict):
+                arguments = {}
+            call_id = call.get("id")
+            events.append({
+                "name": name,
+                "summary": _tool_event_summary(name, arguments),
+                "output": results.get(call_id, ""),
+                "complete": call_id in results,
+            })
+    return events
 
 
 _TOOL_TAGS = {
@@ -1546,6 +1638,14 @@ def _dispatch_tool(tool_call: dict, voice: bool = False) -> str:
                                 segment_end   = g("segment_end"),
                                 unit          = g("unit", "lines"),
                            ),
+        "find_replace":    lambda: find_replace(
+                                path          = g("path", ""),
+                                find          = g("find", ""),
+                                replace       = g("replace", ""),
+                                case_sensitive = _safe_bool(g("case_sensitive", True)),
+                                segment_start = g("segment_start"),
+                                segment_end   = g("segment_end"),
+                           ),
         "index_files":     lambda: index_files(
                                 path             = g("path", ""),
                                 extension_filter = g("extension_filter", ""),
@@ -1831,11 +1931,13 @@ def _dispatch_tool(tool_call: dict, voice: bool = False) -> str:
                                 subject = g("subject", None),
                              ),
         "manage_todos":      lambda: manage_todos(
-                                action  = g("action", ""),
-                                title   = g("title", None),
-                                tasks   = g("tasks", None),
-                                task_id = g("task_id"),
-                                text    = g("text", None),
+                                action      = g("action", ""),
+                                title       = g("title", None),
+                                tasks       = g("tasks", None),
+                                task_id     = g("task_id"),
+                                text        = g("text", None),
+                                list_id     = g("list_id"),
+                                auto_delete = g("auto_delete"),
                              ),
         "ask_user":          lambda: ask_user(
                                 question     = g("question", ""),
@@ -2050,7 +2152,7 @@ def _display_working_trace(text: str) -> None:
 
 
 def _ask_with_slots(
-    prompt: str,
+    prompt: str | list[dict],
     history: list[dict] | None,
     voice: bool,
     system_content: str,
@@ -2600,6 +2702,9 @@ def _ask_with_slots(
                     messages[base_len:], partial
                 )
                 _last_response_metadata["working_trace"] = trace
+                _last_response_metadata["working_events"] = _working_tool_events(
+                    messages[base_len:]
+                )
                 if trace:
                     if answer:
                         # Narration goes to the trace channel, never into
@@ -2841,12 +2946,25 @@ def _ask_with_slots(
 
 
 
+def _prompt_memory_text(prompt: str | list[dict]) -> str:
+    """Extract only text parts for memory lookup; image pixels stay out of it."""
+    if isinstance(prompt, str):
+        return prompt
+    if isinstance(prompt, list):
+        return "\n".join(
+            str(part.get("text") or "")
+            for part in prompt
+            if isinstance(part, dict) and part.get("type") == "text"
+        )
+    return str(prompt or "")
+
+
 def ask_ai(
-    prompt: str,
+    prompt: str | list[dict],
     history: list[dict] | None = None,
     voice: bool = False,
 ) -> str:
-    memory_block = build_memory_block(prompt)
+    memory_block = build_memory_block(_prompt_memory_text(prompt))
     system_content = (
         (memory_block + "\n\n" + SYSTEM_PROMPT)
         if memory_block else SYSTEM_PROMPT
@@ -2861,12 +2979,12 @@ def ask_ai(
 
 
 def ask_agent(
-    prompt: str,
+    prompt: str | list[dict],
     history: list[dict] | None = None,
     voice: bool = False,
 ) -> str:
     """Execute one turn of the persistent direct coding/reasoning agent."""
-    memory_block = build_memory_block(prompt)
+    memory_block = build_memory_block(_prompt_memory_text(prompt))
     system_content = SYSTEM_PROMPT+"\n---\n"+_AGENT_SYSTEM_PROMPT
     if memory_block:
         system_content = memory_block + "\n\n" + system_content

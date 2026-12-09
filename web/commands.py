@@ -1,0 +1,221 @@
+"""Browser execution of the shared Termux-AI slash-command catalogue."""
+from __future__ import annotations
+
+import shlex
+
+from core import app_config
+from core import display_state
+from core import speech as speech_engine
+from core.slash_commands import command_help
+
+
+_TRUE = {"", "1", "true", "on", "yes", "enable", "enabled"}
+_FALSE = {"0", "false", "off", "no", "disable", "disabled"}
+_PLUGIN_ACTIONS = {
+    "list", "status", "enable", "disable", "setup", "finish", "connect", "auth",
+    "disconnect", "revoke", "logout",
+}
+
+
+def _boolean(argument: str, current: bool) -> bool | None:
+    word = argument.strip().casefold()
+    if word in {"status"}:
+        return None
+    if word in _TRUE:
+        return True
+    if word in _FALSE:
+        return False
+    if word == "toggle":
+        return not current
+    raise ValueError("Use true, false, toggle, or status")
+
+
+def _setting(config: dict, key: str, argument: str, label: str) -> dict:
+    current = bool(config.get(key, False))
+    value = _boolean(argument, current)
+    if value is None:
+        return {"message": f"{label} is {'on' if current else 'off'}."}
+    stored = app_config.save_config(**{key: value})
+    return {
+        "message": f"{label} is now {'on' if value else 'off'}.",
+        "config": stored,
+    }
+
+
+def _plugin_command(argument: str) -> dict:
+    from core import tools as core_tools
+
+    parts = shlex.split(argument)
+    if not parts:
+        return {"message": core_tools.manage_plugin(action="list")}
+    if len(parts) >= 2 and parts[0].casefold() not in _PLUGIN_ACTIONS and parts[1].casefold() in _PLUGIN_ACTIONS:
+        parts[0], parts[1] = parts[1], parts[0]
+    action = parts[0].casefold()
+    action = {"auth": "setup", "connect": "setup", "revoke": "disconnect", "logout": "disconnect"}.get(action, action)
+    plugin = parts[1] if len(parts) > 1 else ""
+    code = " ".join(parts[2:]) if action == "finish" else ""
+    return {"message": core_tools.manage_plugin(action=action, plugin=plugin, code=code)}
+
+
+def _mcp_command(argument: str) -> dict:
+    from core import tools as core_tools
+
+    parts = shlex.split(argument)
+    action = parts[0].casefold() if parts else "list"
+    rest = parts[1:]
+    if action in {"list", "status", "tools", "enable", "disable", "connect", "disconnect", "refresh"}:
+        return {"message": core_tools.manage_mcp(
+            action=action, server=rest[0] if rest else "",
+        )}
+    if action in {"remove", "rm"}:
+        return {"message": core_tools.manage_mcp(
+            action="remove", server=rest[0] if rest else "",
+        )}
+    if action != "add" or len(rest) < 2:
+        raise ValueError("Usage: /mcp <list|status|tools|add|remove|enable|disable|connect|disconnect|refresh>")
+    server, transport = rest[0], rest[1].casefold()
+    values = rest[2:]
+    description = ""
+    if "--desc" in values:
+        index = values.index("--desc")
+        description = " ".join(values[index + 1:])
+        values = values[:index]
+    if transport == "http":
+        if not values:
+            raise ValueError("Usage: /mcp add <name> http <url> [--desc <text>]")
+        return {"message": core_tools.manage_mcp(
+            action="add", server=server, transport="http", url=values[0], description=description,
+        )}
+    if transport == "stdio":
+        if not values:
+            raise ValueError("Usage: /mcp add <name> stdio <command> [args...] [--desc <text>]")
+        return {"message": core_tools.manage_mcp(
+            action="add", server=server, transport="stdio", command=values[0],
+            args=values[1:], description=description,
+        )}
+    raise ValueError("MCP transport must be stdio or http")
+
+
+def execute_command(store, session_id: str | None, raw_command: str) -> dict:
+    """Execute a command against the same managers/configuration as terminal."""
+    command = str(raw_command or "").strip()
+    if not command.startswith("/"):
+        raise ValueError("A slash command must start with /")
+    head, _separator, tail = command.partition(" ")
+    words = head.casefold().lstrip("/").split(maxsplit=1)
+    name = words[0]
+    argument = tail.strip()
+    if name in {"e", "details", "view"}:
+        detail = f"{name} {argument}".casefold()
+        name = "expand" if detail in {"e", "e on", "details on", "view extended", "view expanded"} else "collapse"
+        argument = ""
+    elif name == "c":
+        name, argument = "collapse", ""
+    elif name == "chat":
+        name = "normal"
+    elif name == "commands":
+        name = "help"
+    elif name == "cap":
+        name = "uploadcap"
+
+    config = app_config.load_config()
+    current = store.get_session(session_id) if session_id else None
+
+    if name == "help":
+        return {"message": command_help()}
+    if name in {"speak", "autolisten", "notify"}:
+        key = "tts_enabled" if name == "speak" else name
+        label = {"speak": "Spoken replies", "autolisten": "Auto listen", "notify": "Notifications"}[name]
+        return _setting(config, key, argument, label)
+    if name == "uploadcap":
+        stored, message = app_config.configure_browser_upload_limit(argument)
+        return {"message": message, "config": stored}
+    if name == "autonomous":
+        raw = config.get("autonomous", False)
+        level = "full" if raw is True else "semi" if str(raw).casefold() == "semi" else "off"
+        word = argument.casefold() or "toggle"
+        if word == "status":
+            return {"message": f"Permission mode is {level}."}
+        aliases = {"on": "full", "enable": "full", "1": "full", "true": "full", "half": "semi", "ask": "semi", "disable": "off", "0": "off", "false": "off"}
+        word = aliases.get(word, word)
+        if word == "toggle":
+            word = {"off": "semi", "semi": "full", "full": "off"}[level]
+        if word not in {"off", "semi", "full"}:
+            raise ValueError("Use on, off, semi, status, or toggle")
+        stored = app_config.save_config(autonomous={"off": False, "semi": "semi", "full": True}[word])
+        return {"message": f"Permission mode is now {word}.", "config": stored}
+    if name in {"expand", "collapse"}:
+        expanded = name == "expand"
+        display_state.set_expanded(expanded)
+        return {
+            "message": f"Reasoning and working details {'expanded' if expanded else 'collapsed'}.",
+            "config": app_config.load_config(),
+            "action": {"type": "details", "open": expanded},
+        }
+    if name == "listen":
+        if argument:
+            raise ValueError("/listen does not take an argument")
+        return {"message": "Listening once. Edit the transcript before sending.", "action": {"type": "listen"}}
+    if name == "setvoice":
+        if argument not in {"", "status"}:
+            raise ValueError("Use /setvoice or /setvoice status, then choose voices in Controls")
+        resolved = speech_engine.get_speech_settings(config)
+        preferred = resolved.get("preferred") or {}
+        label = "Edge TTS" if resolved["mode"] == "edge-tts" else preferred.get("label") or "Automatic"
+        voice = resolved["edge_voice"] if resolved["mode"] == "edge-tts" else resolved["preferred_voice"]
+        return {"message": f"Speech output: {label}, voice {voice}. Choose voices in Controls.", "action": {"type": "settings"}}
+    if name in {"normal", "agent"}:
+        if name == "agent" and argument.casefold() == "auto":
+            from core.agent_auto import run_agent_steps
+            from core import notifier
+            results = run_agent_steps(voice=False)
+            if config.get("notify", True):
+                notifier.push("Termux-AI Agent", "Agent auto task completed")
+            return {"message": "\n\n".join(f"Agent status: {result}" for result in results)}
+        mode = "agent" if name == "agent" else "chat"
+        message = f"{'Agent' if mode == 'agent' else 'Conversation'} mode enabled."
+        if current is None:
+            result = {"message": message, "action": {"type": "mode", "mode": mode}}
+        else:
+            updated = store.update_session(session_id, mode=mode)
+            result = {"message": message, "session": updated}
+        if mode == "agent" and argument:
+            action = {"type": "send", "prompt": argument}
+            if current is None:
+                action["mode"] = mode
+            result["action"] = action
+        return result
+    if name == "session":
+        subcommand, _space, target = argument.partition(" ")
+        subcommand, target = subcommand.casefold(), target.strip()
+        if subcommand in {"", "list"}:
+            return {"message": "The shared session library is open.", "action": {"type": "sessions"}}
+        if subcommand == "new":
+            if current is None:
+                return {"message": "New conversation ready. Nothing is saved until you send a message.", "action": {"type": "draft"}}
+            fresh = current if not current.get("messages") else store.create_session(mode=current.get("mode", "chat"))
+            return {"message": "New conversation ready.", "session": fresh, "action": {"type": "select", "session_id": fresh["id"]}}
+        if subcommand == "save":
+            if current is None:
+                return {"message": "This draft will be saved when you send your first message."}
+            return {"message": "This conversation is already saved in the shared logs/session_*.json library."}
+        if subcommand == "draft":
+            if current is None:
+                return {"message": "Unsaved new conversation. No session file has been created."}
+            return {"message": f"{current['title']}: {current.get('message_count', 0)} messages, stored in the shared session library."}
+        if subcommand == "resume":
+            if not target:
+                raise ValueError("Usage: /session resume <session_id>")
+            resumed = store.get_session(target)
+            return {"message": f"Resumed {resumed['title']}.", "session": resumed, "action": {"type": "select", "session_id": resumed["id"]}}
+        if subcommand == "delete":
+            if not target:
+                raise ValueError("Usage: /session delete <session_id>")
+            store.delete_session(target)
+            return {"message": "Conversation deleted from the shared session library.", "action": {"type": "deleted", "session_id": target}}
+        raise ValueError("Usage: /session <list|new|resume|save|delete|draft> [session_id]")
+    if name == "plugin":
+        return _plugin_command(argument)
+    if name == "mcp":
+        return _mcp_command(argument)
+    raise ValueError(f"Unknown command: {head}. Choose a command from the slash menu or use /help.")

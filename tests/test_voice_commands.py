@@ -515,3 +515,132 @@ def test_autolisten_with_speak_gets_the_startup_greeting(
     assert "Start the conversation naturally" in prompt
     assert voice is True
     assert spoken == [("Hello, Sir.", True)]
+
+
+# -------------------------------------------------------------- /speaklatest
+
+def test_speaklatest_warns_when_speak_is_off_even_with_cached_audio(
+        store, monkeypatch, capsys):
+    monkeypatch.setattr(interface.speech, "has_latest_speech", lambda: True)
+    monkeypatch.setattr(
+        interface.speech, "replay_latest_speech",
+        lambda: pytest.fail("disabled speech must not start MPV"))
+
+    assert interface._handle_speaklatest_command("/speaklatest") is True
+    assert "Speak is OFF" in capsys.readouterr().out
+
+
+def test_speaklatest_warns_when_no_complete_reply_is_cached(
+        store, monkeypatch, capsys):
+    store["tts_enabled"] = True
+    monkeypatch.setattr(interface, "HAS_MPV", True)
+    monkeypatch.setattr(interface.speech, "has_latest_speech", lambda: False)
+    monkeypatch.setattr(
+        interface.speech, "replay_latest_speech",
+        lambda: pytest.fail("an empty buffer must not start MPV"))
+
+    assert interface._handle_speaklatest_command("/speaklatest") is True
+    assert "Nothing has been completely spoken yet" in capsys.readouterr().out
+
+
+def test_speaklatest_replays_with_speak_on_and_autolisten_off(
+        store, monkeypatch):
+    store.update(tts_enabled=True, autolisten=False)
+    monkeypatch.setattr(interface, "HAS_MPV", True)
+    monkeypatch.setattr(interface.speech, "has_latest_speech", lambda: True)
+    calls = []
+    monkeypatch.setattr(
+        interface.speech, "replay_latest_speech",
+        lambda: calls.append(1) or speech.SpeechResult(True, False))
+
+    assert interface._handle_speaklatest_command("/speaklatest") is True
+    assert calls == [1]
+
+
+def test_speaklatest_reports_replay_failure(store, monkeypatch, capsys):
+    store["tts_enabled"] = True
+    monkeypatch.setattr(interface, "HAS_MPV", True)
+    monkeypatch.setattr(interface.speech, "has_latest_speech", lambda: True)
+    monkeypatch.setattr(
+        interface.speech, "replay_latest_speech",
+        lambda: speech.SpeechResult(False, False, "MPV replay failed"))
+
+    assert interface._handle_speaklatest_command("/speaklatest") is True
+    assert "MPV replay failed" in capsys.readouterr().out
+
+
+def test_speaklatest_ctrl_c_warns_without_leaving_the_chat_loop(
+        store, monkeypatch, capsys):
+    store["tts_enabled"] = True
+    monkeypatch.setattr(interface, "HAS_MPV", True)
+    monkeypatch.setattr(interface.speech, "has_latest_speech", lambda: True)
+
+    def interrupt_replay():
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(interface.speech, "replay_latest_speech", interrupt_replay)
+    assert interface._handle_speaklatest_command("/speaklatest") is True
+    assert "Replay interrupted" in capsys.readouterr().out
+
+
+def test_speaklatest_rejects_arguments_and_leaves_other_commands_alone(
+        store, capsys):
+    assert interface._handle_speaklatest_command("/speaklatest now") is True
+    assert "Usage: /speaklatest" in capsys.readouterr().out
+    assert interface._handle_speaklatest_command("/speak") is False
+    assert interface._handle_speaklatest_command("speaklatest") is False
+
+
+def test_speaklatest_is_terminal_only_in_help_and_completion(capsys):
+    from core import slash_commands
+
+    assert "/speaklatest" in slash_commands.completion_commands()
+    assert "speaklatest" in {
+        item["name"] for item in slash_commands.TERMINAL_SLASH_COMMANDS}
+    assert "speaklatest" not in {
+        item["name"] for item in slash_commands.public_commands()}
+    assert "/speaklatest" not in slash_commands.command_help()
+
+    interface._show_help()
+    assert "/speaklatest" in capsys.readouterr().out
+
+
+def test_speaklatest_runs_in_real_chat_loop_without_inference(
+        store, monkeypatch, tmp_path):
+    store["tts_enabled"] = True
+    config_file = tmp_path / "config.json"
+    config_file.write_text(json.dumps({
+        "tts_enabled": True,
+        "autolisten": False,
+        "autonomous": False,
+        "notify": False,
+        "show_details": False,
+        "stt_path": "",
+    }), encoding="utf-8")
+    monkeypatch.setattr(interface, "CONFIG_PATH", str(config_file))
+    monkeypatch.setattr(interface, "HAS_STT", False)
+    monkeypatch.setattr(interface, "HAS_MPV", True)
+    monkeypatch.setattr(interface, "_start_background_diagnosis", lambda: None)
+    monkeypatch.setattr(interface, "_other_sessions", lambda: [])
+    monkeypatch.setattr(interface, "_start_whatsapp_runtime", lambda: False)
+    monkeypatch.setattr(interface, "_notify_plugin_setups", lambda: None)
+    monkeypatch.setattr(interface.speech, "has_latest_speech", lambda: True)
+    replayed = []
+    monkeypatch.setattr(
+        interface.speech, "replay_latest_speech",
+        lambda: replayed.append(1) or speech.SpeechResult(True, False))
+    monkeypatch.setattr(
+        interface, "ask_ai",
+        lambda *args, **kwargs: pytest.fail("/speaklatest reached inference"))
+
+    answers = iter(["/speaklatest"])
+
+    def fake_input(*args, **kwargs):
+        try:
+            return next(answers)
+        except StopIteration:
+            raise EOFError
+
+    monkeypatch.setattr(interface, "get_interactive_input", fake_input)
+    interface.chat_loop()
+    assert replayed == [1]

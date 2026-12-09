@@ -71,6 +71,7 @@ def _slot(provider_id: str, name: str, max_tokens: int | None = None) -> dict:
 MODEL_SLOTS: list[dict] = [
     _slot("google", "gemini-4-hydrogen"),
     _slot("google", "gemini-flash-latest"),
+    _slot("openrouter", "~recursive/flint-latest:free"),
     _slot("google", "gemini-3.8-flash"),
     _slot("google", "gemini-3.7-flash"),
     _slot("google", "gemini-3.6-flash"),
@@ -87,8 +88,7 @@ MODEL_SLOTS: list[dict] = [
     _slot("nvidia", "minimaxai/minimax-m3.1-flash", 16384),
     _slot("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b", 16384),
     _slot("nvidia", "nvidia/nemotron-3.5-lightning-30b-a3b", 16384),
-    _slot("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"),
-    _slot("openrouter", "cohere/north-mini-code:free"),
+    _slot("openrouter", "particle-ai/particle-1:free")
 ]
 
 AGENT_MODEL_SLOTS: list[dict] = [
@@ -96,7 +96,6 @@ AGENT_MODEL_SLOTS: list[dict] = [
     _slot("nvidia", "minimaxai/minimax-m3.1-flash", 65536),
     _slot("nvidia", "z-ai/glm-5.3-flash", 131072),
     _slot("google", "gemini-4-hydrogen"),
-    _slot("openrouter", "baidu/ernie-5.5-flash-preview:free", 32768),
     _slot("nvidia", "mistralai/mistral-large-4-1t-a52b", 262144),
     _slot("nvidia", "nvidia/nemotron-3-ultra-550b-a55b", 32768),
     _slot("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b", 131072),
@@ -111,7 +110,6 @@ AGENT_MODEL_SLOTS: list[dict] = [
     _slot("groq", "openai/gpt-oss-120b", 4096),
     _slot("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"),
     _slot("openrouter", "nvidia/nemotron-3.5-super-vl:free"),
-    _slot("openrouter", "cohere/north-mini-code:free"),
     _slot("openrouter", "dots-studio/dots-3-note-preview:free"),
 ]
 
@@ -157,7 +155,7 @@ SUBAGENT_FALLBACK_LADDER: dict[str, tuple[str, ...]] = {
 # Live-probed tool-calling evidence. Unknown models fail closed.
 TOOL_CALLING_MODELS: dict[str, set[str]] = {
     "openrouter": {
-        "baidu/ernie-5.5-flash-preview:free",
+        "~recursive/flint-latest:free",
         "nvidia/nemotron-3-ultra-550b-a55b:free",
         "nvidia/nemotron-3.5-super-vl:free",
         "nvidia/nemotron-3.5-lightning:free",
@@ -200,7 +198,6 @@ SUBAGENT_MODELS: list[list[str]] = [
     ["google", "gemini-4-hydrogen", "high"],
     ["google", "gemini-3.8-flash", "high"],
     ["nvidia", "minimaxai/minimax-m3.1-flash", "high"],
-    ["openrouter", "baidu/ernie-5.5-flash-preview:free", "high"],
     ["groq", "qwen/qwen3.8-27b", "high"],
     ["nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b", "high"],
     ["openrouter", "nvidia/nemotron-3.5-super-vl:free", "high"],
@@ -346,15 +343,21 @@ def subagent_model_ids(level: str | None = None) -> list[str]:
 
 VISION_CAPABLE_MODELS: dict[str, set[str]] = {
     "nvidia": {
+        "moonshotai/kimi-k3.1-pro",
         "nvidia/nemotron-3.5-super-vl-120b-a12b",
         "minimaxai/minimax-m3.1-flash",
     },
     "google": {
+        "gemini-4-hydrogen", "gemini-flash-latest", "gemini-3.8-flash",
         "gemini-3.5-flash", "gemini-3.6-flash", "gemini-3-flash-preview",
         "gemini-3.1-flash-lite", "gemini-3.1-flash-lite-preview",
         "gemini-flash-lite-latest", "gemma-4-31b-it", "gemma-4-26b-a4b-it",
         "gemini-flash-latest", "gemini-3.7-flash",
     },
+    "openrouter":{
+        "nvidia/nemotron-3.5-super-vl:free",
+        "particle-ai/particle-1:free"
+    }
 }
 
 

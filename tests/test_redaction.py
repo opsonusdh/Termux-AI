@@ -153,6 +153,7 @@ def test_command_needs_permission_blocks_inline_credential_constants(monkeypatch
 
     # Autonomous: the whole-command check must catch it too.
     monkeypatch.setattr(permissions, "is_autonomous", lambda: True)
+    monkeypatch.setattr(permissions, "is_autonomous_semi", lambda: False)
     assert permissions.command_needs_permission(
         'python -c "open(paths.API_KEYS_FILE).read()"'
     )
@@ -179,6 +180,7 @@ def test_validate_command_blocks_inline_credential_constants(monkeypatch, capsys
 
     # Autonomous mode: refused outright, not asked.
     monkeypatch.setattr(permissions, "is_autonomous", lambda: True)
+    monkeypatch.setattr(permissions, "is_autonomous_semi", lambda: False)
     approved, reason = permissions.validate_command(
         'python -c "open(paths.API_KEYS_FILE).read()"'
     )

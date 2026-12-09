@@ -443,6 +443,35 @@ def _handle_setvoice_command(command_low: str) -> bool:
     return True
 
 
+def _handle_speaklatest_command(command_low: str) -> bool:
+    """Replay the latest completely spoken reply from this process's RAM."""
+    if command_low.startswith("/speaklatest "):
+        print(ui.notice("warn", "Usage: /speaklatest"))
+        return True
+    if command_low != "/speaklatest":
+        return False
+
+    if not _read_config().get("tts_enabled", False):
+        print(ui.notice(
+            "warn", "Speak is OFF — use /speak on before /speaklatest."))
+    elif not speech.has_latest_speech():
+        print(ui.notice(
+            "warn", "Nothing has been completely spoken yet in this session."))
+    elif not HAS_MPV:
+        print(ui.notice(
+            "warn", "MPV is unavailable, so the cached audio cannot be replayed."))
+    else:
+        try:
+            result = speech.replay_latest_speech()
+        except KeyboardInterrupt:
+            print(ui.notice("muted", "Replay interrupted; the cached reply is kept."))
+            return True
+        if not result.played:
+            print(ui.notice(
+                "warn", result.detail or "Cached audio could not be replayed."))
+    return True
+
+
 def _handle_speak_command(command_low: str) -> bool:
     """Handle a ``/speak`` command.  Returns True when it was consumed.
 
@@ -526,16 +555,19 @@ except Exception:
 # Spoken output needs edge-tts and mpv, not the microphone.  Kept as its
 # own flag so /speak is judged on its own dependencies.
 HAS_TTS = False
+HAS_MPV = False
 try:
     check_tts = "where edge-tts" if sys.platform == "win32" else "which edge-tts"
     check_mpv = "where mpv" if sys.platform == "win32" else "which mpv"
-    if (
+    HAS_MPV = (
+        subprocess.run(check_mpv, shell=True, capture_output=True).returncode == 0
+    )
+    HAS_TTS = HAS_MPV and (
         subprocess.run(check_tts, shell=True, capture_output=True).returncode == 0
-        and subprocess.run(check_mpv, shell=True, capture_output=True).returncode == 0
-    ):
-        HAS_TTS = True
+    )
 except Exception:
     HAS_TTS = False
+    HAS_MPV = False
 
 # Start sys diagnosis in background immediately (after HAS_STT so the
 # diagnosis helpers are defined).
@@ -642,6 +674,114 @@ def _render_session_list(sessions: list) -> None:
         print()
 
 
+def _render_session_detail(label: str, text: str, route: str = "") -> None:
+    """Replay one saved reasoning/trace block without logging it as new work."""
+    text = str(text or "").strip()
+    if not text:
+        return
+    suffix = f" | {route}" if route else ""
+    print(f"\n{GRAY}[{label}{suffix}]{RESET}")
+    if display_state.is_expanded():
+        print(text)
+    else:
+        print(f"{GRAY}[{label.lower()} collapsed: {len(text.split())} words] "
+              f"Press Ctrl+O to expand.{RESET}")
+    print(f"{GRAY}[End {label.lower()}]{RESET}\n")
+
+
+def _render_session_activity(session: dict) -> None:
+    """Show the useful parts of records that predate full message storage."""
+    print(ui.heading("Saved session activity", "info"))
+    print(ui.hint("No full message transcript was saved."))
+    summary = str(session.get("summary") or "").strip()
+    if summary:
+        print(render_markdown_terminal(f"**Summary:** {summary}"))
+    shown = False
+    for step in session.get("steps") or []:
+        if not isinstance(step, dict):
+            continue
+        content = str(step.get("content") or "").strip()
+        if content:
+            kind = str(step.get("type") or "note").replace("_", " ")
+            print(render_markdown_terminal(f"- **{kind}:** {content}"))
+            shown = True
+        metadata = step.get("metadata")
+        if isinstance(metadata, dict):
+            preview = str(metadata.get("assistant_preview") or "").strip()
+            if preview:
+                print(render_markdown_terminal(f"  - Reply preview: {preview}"))
+                shown = True
+    if not summary and not shown:
+        print(ui.hint("This session has no readable transcript or activity."))
+
+
+def _render_session_transcript(session: dict) -> None:
+    """Print a saved session in the same back-and-forth shape as live chat."""
+    messages = session.get("messages")
+    if not isinstance(messages, list) and isinstance(session.get("web"), dict):
+        messages = session["web"].get("messages")
+    if not isinstance(messages, list) or not messages:
+        _render_session_activity(session)
+        return
+
+    agent_mode = session.get("mode") == "agent"
+    thinking = "Agent Thinking" if agent_mode else "Thinking"
+    ai_label = "Agent AI" if agent_mode else "AI"
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        content = str(message.get("content") or "").strip()
+        if not content and message.get("attachments"):
+            content = "[Attachment]"
+        if role == "status":
+            if content:
+                print(ui.notice("muted", content))
+            continue
+        if role not in {"user", "assistant"}:
+            continue
+        if role == "user":
+            if content:
+                print(f"\n{ui.prompt('YOU')}{render_markdown_terminal(content)}")
+            continue
+
+        display_only = message.get("display_only") is True
+        if not display_only:
+            print(ui.notice("info", thinking))
+            reasoning = str(message.get("reasoning") or "").strip()
+            details = message.get("reasoning_details")
+            if not reasoning and isinstance(details, list):
+                reasoning = "\n".join(
+                    str(item.get("text") if isinstance(item, dict) else item)
+                    for item in details if item
+                ).strip()
+            elif not reasoning and details:
+                reasoning = str(details).strip()
+            route = "/".join(str(message.get(key) or "").strip()
+                             for key in ("provider", "model")
+                             if str(message.get(key) or "").strip())
+            _render_session_detail("Reasoning", reasoning, route)
+            _render_session_detail("Working trace", message.get("working_trace"))
+            for event in message.get("working_events") or []:
+                if not isinstance(event, dict):
+                    continue
+                name = str(event.get("name") or "").strip()
+                if not name:
+                    continue
+                summary = str(event.get("summary") or "").strip()
+                print(f"\n{CYAN}[TOOL: {name}]{RESET}"
+                      + (f" {summary}" if summary else ""))
+                output = str(event.get("output") or "")
+                if output:
+                    print(f"{GRAY}[OUTPUT]{RESET}")
+                    print(output)
+                done = event.get("complete") is not False
+                color = GREEN if done else YELLOW
+                print(f"{color}[TOOL {'DONE' if done else 'INCOMPLETE'}]{RESET}")
+        if content:
+            print(f"\n{ui.prompt(ai_label)}{render_markdown_terminal(content)}")
+
+
 def _reset_conversation_context(history: list, agent_history: list) -> dict:
     """Wipe the conversation context — and nothing else.
 
@@ -706,9 +846,7 @@ def _handle_session_command(command: str, on_new=None) -> None:
                 print(ui.notice("error", str(result["error"])))
                 return
             print(ui.notice("ok", f"Session {session_id} loaded."))
-            # The resumed context would need to be injected into the current history
-            # For now, just show the session content
-            print(json.dumps(result, ensure_ascii=False, indent=2))
+            _render_session_transcript(result)
 
         elif sub == "save":
             print(ui.notice("info", "Finalizing current session..."))
@@ -1408,38 +1546,14 @@ def _show_all_plugins() -> None:
     print()
 
 def _show_help() -> None:
-    """Display a short help listing of available slash commands."""
-    cmds = [
-        "/autonomous [on|off|semi|status|toggle]",
-        "/agent [auto|...]",
-        "/plugin list | /plugin setup <name> | /plugin status <name>",
-        "/plugin enable <name> | /plugin disable <name>",
-        "/plugin disconnect <name>",
-        "/mcp [list|status|tools|add|remove|enable|disable|",
-        "     connect|disconnect|refresh]   (Model Context Protocol",
-        "                                      servers; their tools join",
-        "                                      mine as mcp__<server>__<tool>)",
-        "/session [list|new|resume|save|delete|draft]",
-        "/session new   (fresh conversation — the mode and your settings stay)",
-        "/expand /e   (show every tool argument, the full write payload,",
-        "              the delegation command and the sub-AI's tool output)",
-        "/collapse /c",
-        "/notify [true|false|toggle|status]   (ping me when the AI waits",
-        "                             for a permission, a confirmation or an",
-        "                             answer)",
-        "/listen   (one-shot: listen, drop the transcript in the input",
-        "           field, edit it, press Enter to send)",
-        "/autolisten [true|false|toggle|status]   (mic loop: listen and",
-        "           send automatically — independent of /speak)",
-        "/speak [true|false|toggle|status]   (read replies aloud)",
-        "/setvoice [status]   (choose a registered model and both voices)",
-        "/normal /chat",
-        "/help /commands",
-    ]
+    """Display shared commands plus those implemented only by terminal."""
+    from core.slash_commands import TERMINAL_SLASH_COMMANDS
+
     print(ui.heading("Available commands", "info"))
-    for c in cmds:
-        print(f"  {CYAN}{c}{RESET}")
+    for item in TERMINAL_SLASH_COMMANDS:
+        print(f"  {CYAN}{item['usage']} — {item['description']}{RESET}")
     print()
+
 
 def _pending_plugin_setups() -> list[dict]:
     """Account plugins that are switched on but have not been granted access."""
@@ -1794,12 +1908,13 @@ def chat_loop():
 
         # Legacy project runner: /agent auto
         if command_low in ("/agent auto", "agent auto"):
-            import llm_client
-            while True:
-                result = llm_client.run_agent_step(voice=config.get("tts_enabled", False) and HAS_TTS)
-                print(render_markdown_terminal(f"**Agent Status:** {result}"))
-                if "No pending" in result or "failed" in result.lower():
-                    break
+            from core.agent_auto import run_agent_steps
+            run_agent_steps(
+                voice=config.get("tts_enabled", False) and HAS_TTS,
+                on_result=lambda result: print(
+                    render_markdown_terminal(f"**Agent Status:** {result}")
+                ),
+            )
             # Send notification when agent auto work is done
             if config.get("notify", True):
                 _send_notification("Termux-AI Agent", "Agent auto task completed")
@@ -1868,7 +1983,18 @@ def chat_loop():
             continue
         if _handle_autolisten_command(command_low):
             continue
+        if command_low == "/uploadcap" or command_low.startswith("/uploadcap ") or command_low == "/cap" or command_low.startswith("/cap "):
+            try:
+                config, message = app_config.configure_browser_upload_limit(
+                    command.partition(" ")[2]
+                )
+                print(ui.notice("ok", message))
+            except ValueError as exc:
+                print(ui.notice("warn", str(exc)))
+            continue
         if _handle_setvoice_command(command_low):
+            continue
+        if _handle_speaklatest_command(command_low):
             continue
         if _handle_speak_command(command_low):
             continue

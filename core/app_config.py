@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 
 # Path bootstrap — same convention as every other cross-package module.
@@ -60,6 +61,9 @@ DEFAULT_CONFIG: dict = {
     # about 16 KB, so an ordinary command still arrives whole.
     "spill_trigger_tokens": 4000,
     "spill_enabled":        True,
+    # Maximum size of each file accepted from a remote browser.  The
+    # /uploadcap command changes this shared setting for both interfaces.
+    "browser_upload_max_bytes": 10 * 1024 * 1024,
 }
 
 
@@ -132,3 +136,62 @@ def save_config(**updates) -> dict:
     except Exception:
         pass
     return data
+
+
+_UPLOAD_SIZE_PATTERN = re.compile(
+    r"^(?P<number>(?:\d+(?:\.\d+)?|\.\d+))\s*(?P<unit>b|kb|k|mb|m|gb|g)?$",
+    re.IGNORECASE,
+)
+_MAX_BROWSER_UPLOAD_BYTES = 1024 * 1024 * 1024
+
+
+def browser_upload_limit_bytes(config: dict | None = None) -> int:
+    """Return the enforced per-file remote-upload cap in bytes."""
+    current = load_config() if config is None else config
+    try:
+        value = int(current.get(
+            "browser_upload_max_bytes",
+            DEFAULT_CONFIG["browser_upload_max_bytes"],
+        ))
+    except (TypeError, ValueError):
+        value = DEFAULT_CONFIG["browser_upload_max_bytes"]
+    return min(_MAX_BROWSER_UPLOAD_BYTES, max(0, value))
+
+
+def parse_browser_upload_limit(value) -> int:
+    """Parse /uploadcap input; a bare number means MiB, and zero disables."""
+    match = _UPLOAD_SIZE_PATTERN.fullmatch(str(value or "").strip())
+    if not match:
+        raise ValueError("Use a size such as 10MB, 512KB, 1GB, or 0 to disable uploads")
+    number = float(match.group("number"))
+    unit = (match.group("unit") or "mb").casefold()
+    factor = {
+        "b": 1, "kb": 1024, "k": 1024,
+        "mb": 1024 ** 2, "m": 1024 ** 2,
+        "gb": 1024 ** 3, "g": 1024 ** 3,
+    }[unit]
+    size = int(number * factor)
+    if size < 0 or size > _MAX_BROWSER_UPLOAD_BYTES:
+        raise ValueError("Upload cap must be between 0 and 1024MB")
+    return size
+
+
+def format_byte_size(size: int) -> str:
+    """Format a cap without hiding the binary units used by the parser."""
+    if size == 0:
+        return "0 MB (uploads disabled)"
+    for unit, factor in (("GB", 1024 ** 3), ("MB", 1024 ** 2), ("KB", 1024)):
+        if size >= factor:
+            return f"{size / factor:g} {unit}"
+    return f"{size} bytes"
+
+
+def configure_browser_upload_limit(argument: str) -> tuple[dict, str]:
+    """Shared /uploadcap executor for terminal and browser."""
+    word = str(argument or "").strip()
+    if word.casefold() in {"", "status"}:
+        size = browser_upload_limit_bytes()
+        return load_config(), f"Remote browser upload limit: {format_byte_size(size)} per file."
+    size = parse_browser_upload_limit(word)
+    stored = save_config(browser_upload_max_bytes=size)
+    return stored, f"Remote browser upload limit is now {format_byte_size(size)} per file."

@@ -1,9 +1,11 @@
 """Tests for the ``/session`` command family.
 
-Two properties are pinned here:
+Three properties are pinned here:
 
 * ``/session list`` is *readable* — a heading and one aligned block per
   session, not a dump of Python dicts.
+* ``/session resume`` replays saved messages, reasoning and tool activity as
+  chat rather than dumping the JSON record.
 * ``/session new`` wipes the **conversation** and nothing else.  The mode
   (agent or chat) survives it, the preferences survive it, the startup
   chrome is not reprinted, and the chunks that were closed stay retrievable
@@ -158,6 +160,97 @@ def test_session_list_survives_a_broken_entry(capsys, monkeypatch):
 
     out = capsys.readouterr().out
     assert "2026-11-03_14-32-07" in out
+
+
+# ── /session resume ──────────────────────────────────────────────────────────
+
+def test_session_resume_replays_messages_reasoning_and_tools(capsys, monkeypatch):
+    from core import interface
+
+    saved = {
+        "session_id": "tic-tac-toe",
+        "mode": "chat",
+        "messages": [
+            {"role": "user", "content": "Make a tic tac toe game."},
+            {
+                "role": "assistant",
+                "content": "Here is **Tic-Tac-Toe**.",
+                "reasoning": "I should build the game.",
+                "working_trace": "I am creating the game file.",
+                "working_events": [{
+                    "name": "write_file",
+                    "summary": "game.py",
+                    "output": "Created game.py",
+                    "complete": True,
+                }],
+                "provider": "google",
+                "model": "test-model",
+            },
+        ],
+    }
+    monkeypatch.setattr(interface, "resume_session", lambda _session_id: saved)
+    monkeypatch.setattr(interface.display_state, "is_expanded", lambda: True)
+
+    interface._handle_session_command("/session resume tic-tac-toe")
+
+    out = interface.ui.plain(capsys.readouterr().out)
+    assert "Session tic-tac-toe loaded." in out
+    assert "YOU › Make a tic tac toe game." in out
+    assert "Thinking" in out
+    assert "[Reasoning | google/test-model]" in out
+    assert "I should build the game." in out
+    assert "[Working trace]" in out
+    assert "I am creating the game file." in out
+    assert "[TOOL: write_file] game.py" in out
+    assert "[OUTPUT]" in out
+    assert "Created game.py" in out
+    assert "[TOOL DONE]" in out
+    assert "AI › Here is Tic-Tac-Toe." in out
+    assert '"session_id"' not in out
+    assert '"messages"' not in out
+    assert out.index("YOU ›") < out.index("[Reasoning") < out.index(
+        "[TOOL: write_file]") < out.index("AI ›")
+
+
+def test_session_resume_uses_agent_labels_for_agent_sessions(capsys, monkeypatch):
+    from core import interface
+
+    saved = {
+        "session_id": "agent-work",
+        "mode": "agent",
+        "messages": [
+            {"role": "user", "content": "Fix the bug."},
+            {"role": "assistant", "content": "Fixed it."},
+        ],
+    }
+    monkeypatch.setattr(interface, "resume_session", lambda _session_id: saved)
+
+    interface._handle_session_command("/session resume agent-work")
+
+    out = interface.ui.plain(capsys.readouterr().out)
+    assert "Agent Thinking" in out
+    assert "Agent AI › Fixed it." in out
+    assert "\n  · Thinking\n" not in out
+
+
+def test_session_resume_renders_legacy_activity_without_json(capsys, monkeypatch):
+    from core import interface
+
+    saved = {
+        "session_id": "old-session",
+        "summary": "The old session summary.",
+        "steps": [{"type": "action", "content": "Created game.py"}],
+    }
+    monkeypatch.setattr(interface, "resume_session", lambda _session_id: saved)
+
+    interface._handle_session_command("/session resume old-session")
+
+    out = interface.ui.plain(capsys.readouterr().out)
+    assert "Saved session activity" in out
+    assert "The old session summary." in out
+    assert "action: Created game.py" in out
+    assert '"steps"' not in out
+    assert '"session_id"' not in out
 
 
 # ── /session new ─────────────────────────────────────────────────────────────

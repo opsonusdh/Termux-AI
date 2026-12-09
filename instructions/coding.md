@@ -12,7 +12,8 @@ Read the target file in full before making any modification. This is not optiona
 
 **Pre-edit Analysis:**
 Before proposing any code change:
-1. **Full File Read:** Always read the *entire* target file to understand its current state, context, and existing patterns.
+1. **Check file size and hashes:** Before reading a file, you should check if the file is small enough to read completely. If you have a large project in your hand, then you should prepare the hashes of the previous files to quickly look up what has been changed. 
+1. **Full File Read:** If the file size is small enough always read the *entire* target file to understand its current state, context, and existing patterns. Else, grep broadly to find meaningful structures and resources to know the state, context, and patterns. 
 2. **Dependency Check:** Identify all direct and indirect dependencies of the code you intend to modify. Consider how changes might impact other modules or components.
 3. **Exact Line Number Identification:** For targeted edits, pinpoint the precise line numbers where changes need to occur.
 4. **Related Files:** If the task involves a new feature or significant change, proactively identify other files (e.g., `paths.py`, `core/tools.py`, `core/llm_client.py`) that might require corresponding updates.

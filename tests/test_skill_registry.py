@@ -3,8 +3,9 @@
 Three properties matter:
 
 * the prompt carries **only** the core skills — the imported ones are one
-  ``skill("")`` call away, and forty-seven descriptions in every request is
-  a price nobody should pay for a catalogue that is mostly irrelevant;
+  ``skill("")`` call away; putting every imported description in every
+  request is a price nobody should pay for a catalogue that is mostly
+  irrelevant;
 * a body is read from disk on **every** call, so an edited ``SKILL.md`` is
   visible on the next call and not after the next restart;
 * the pruned imported skills are gone from the catalogue but their files are
@@ -40,6 +41,23 @@ def test_the_curated_imported_skills_are_registered():
     assert imported == set(skill_registry.REGISTERED_IMPORTED_SKILLS)
     assert "docx" in imported
     assert "skill-creator" in imported
+
+
+def test_the_ponytail_family_is_registered_and_loadable():
+    names = {
+        "ponytail", "ponytail-audit", "ponytail-debt",
+        "ponytail-gain", "ponytail-help", "ponytail-review",
+    }
+    imported = {skill.name for skill in skill_registry.imported_catalog()}
+    assert names <= imported
+    for name in sorted(names):
+        body = skill_registry.body(name)
+        assert body and "Orion / Termux-AI integration" in body
+        assert os.path.isfile(
+            os.path.join(
+                REPO_ROOT, "instructions", "skills", "imported", name, "LICENSE.txt"
+            )
+        )
 
 
 def test_the_pruned_imported_skills_are_not_advertised():

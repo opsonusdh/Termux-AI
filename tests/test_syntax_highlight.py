@@ -377,3 +377,23 @@ def test_a_real_read_call_is_highlighted(expanded_mode):
     assert "def hi():" in _plain(printed)
     assert "\x1b[" in printed
     assert "╭──" not in printed
+
+
+def test_leading_and_trailing_blank_lines_keep_line_numbers():
+    """Leading or trailing blank lines must not make Pygments drop line counts
+    and strip every line number from read_file output."""
+    js_leading_blank = "1| \n2| (function () {\n3|   const x = 1;\n4| }());"
+    lines = llm_client._highlight_numbered_code(js_leading_blank, "javascript")
+    assert len(lines) == 4
+    assert lines[0] == "1| "
+    assert lines[1].startswith("2| ")
+    assert lines[2].startswith("3| ")
+    assert lines[3].startswith("4| ")
+    assert "\x1b[" in lines[1]
+
+    py_trailing_blank = "1| def hi():\n2|     return 1\n3| "
+    py_lines = llm_client._highlight_numbered_code(py_trailing_blank, "python")
+    assert len(py_lines) == 3
+    assert py_lines[0].startswith("1| ")
+    assert py_lines[1].startswith("2| ")
+    assert py_lines[2] == "3| "

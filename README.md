@@ -2,7 +2,7 @@
 
 A modular, self-correcting autonomous AI agent for Termux. Orion runs entirely on-device, uses free cloud LLM APIs for inference, and exposes a terminal chat loop with tool use, persistent memory, voice I/O and a full agentic execution layer.
 
-**Version: 3.6.0.** The [changelog](CHANGELOG.md#unreleased) covers independent voice controls, long-speech continuation, direct agent mode, Unicode math rendering, refreshed model routing and reliability fixes.
+**Version: 3.7.0.** The [changelog](CHANGELOG.md) covers the shared browser interface, live previews, attachments, isolated task lists, readable session replay, speech replay, refreshed model routing and reliability fixes.
 
 ---
 
@@ -12,6 +12,7 @@ A modular, self-correcting autonomous AI agent for Termux. Orion runs entirely o
 2. [Setup](#setup)
 3. [Usage](#usage)
    - [Chat & agent mode](#chat--agent-mode)
+   - [Browser interface](#browser-interface)
    - [Commands](#commands)
    - [Voice mode](#voice-mode)
    - [WhatsApp](#whatsapp)
@@ -37,6 +38,7 @@ A modular, self-correcting autonomous AI agent for Termux. Orion runs entirely o
 | `requests` | `pip install requests` |
 | `jsonschema` | `pip install jsonschema` |
 | `pygments` | `pip install pygments` |
+| Flask, Flask-Sock, simple-websocket, Mistune, Bleach (browser interface) | `pip install flask flask-sock simple-websocket mistune bleach` |
 | Node.js (WhatsApp) | `pkg install nodejs` |
 | Chromium (browser tools) | `pkg install chromium` |
 | `prompt_toolkit` (optional) | `pip install prompt_toolkit` |
@@ -76,13 +78,37 @@ YOU > /normal                # return to ordinary chat (/chat also works)
 
 Direct agent mode keeps its own conversation history and adds engineering-specific instructions for inspection, implementation and verification. `/agent auto` is the project-task runner: tasks are initialized in normal chat with `initialize_project` and `add_subtask`, and persist across restarts.
 
+### Browser interface
+
+Run the Flask interface alongside or instead of the terminal UI:
+
+```bash
+cd ~/Termux-AI
+python -m web
+# Optional: choose another port
+python -m web --port 5050
+```
+
+Open the printed loopback URL (normally `http://127.0.0.1:5000/`). The browser UI uses native Web Components, ES modules, dialogs, Popover, and streaming fetch. Python parses and sanitizes Markdown with Mistune and Bleach; there is no React, npm install, frontend build step, or browser Markdown library. Responses stream over SSE, while one authenticated WebSocket carries settings, activity, and session revisions without recurring HTTP polling.
+
+- **Conversations:** The sidebar lists every `logs/session_*.json` record used by terminal session memory. Terminal and browser chats share the same IDs and JSON transcripts, with no Web/Terminal source labels or separate SQLite transcript. Sessions support resume, automatic titles, rename, delete, and chat/agent mode.
+- **Navigation and reading:** Desktop conversation and composer gutters are 10%, mobile gutters are 5%, and short user messages shrink to fit. The sidebar collapses on desktop and mobile, and its desktop width is resizable with a pointer or keyboard.
+- **Answers and thinking:** Python-rendered Markdown, code blocks, tables, copy buttons, native reasoning, and working traces render in distinct channels. Expand thinking controls the default trace state.
+- **Voice and notifications:** Listen once and Auto listen use browser speech recognition. Speak and speaker buttons use Termux-AI's configured cloud speech rotation with Edge TTS fallback, streamed to browser audio rather than MPV. Raw PCM uses Web Audio; compressed audio uses media playback. Notifications use the Notification API when the page is in the background.
+- **Shared controls:** Speak, Auto listen, Notify, Expand thinking, speech provider, and Permission mode use the same configuration as the terminal.
+- **Attachments:** On the host device, select existing files by absolute path without copying them. Remote browsers upload to private temporary storage under the shared `/uploadcap` limit. Images use a vision-capable model or the local Mirage describer; oversized-image fallback is reported explicitly.
+- **Live previews and motion:** `html-live` fences become sandboxed, network-isolated previews with adaptive height and fullscreen. The responsive composer, drawers, dialogs, toasts, and slash menu have reduced-motion fallbacks.
+
+The server binds to loopback by default. To reach it from another device on a trusted network, use `python -m web --host 0.0.0.0 --allow-remote`; the terminal prints a random token-protected launch URL. Add `--trust-proxy` only behind a controlled reverse proxy that strips and rewrites forwarding headers. This is a lightweight local interface, not a public deployment server—an SSH tunnel is recommended for remote access.
+
 ### Commands
 
 | Command | Action |
 |---|---|
-| `/session list · save · resume <id> · new · delete <id>` | Manage saved conversations; `new` starts a clean context |
+| `/session list · save · resume <id> · new · delete <id> · draft` | Manage saved conversations; `new` starts a clean context |
 | `/notify true · false · toggle · status` | Push a notification when the AI waits for you |
 | `/autonomous on · off · semi · status` | Control the permission gate |
+| `/uploadcap <size> · status` (or `/cap`) | Set or inspect the per-file remote-upload limit; `0` disables uploads |
 | `/agent`, `/agent <request>` | Enter persistent direct agent mode, optionally with an immediate request |
 | `/agent auto` | Run the project Supervisor → Worker → Critic loop |
 | `/normal` / `/chat` | Return to ordinary conversation |
@@ -90,6 +116,7 @@ Direct agent mode keeps its own conversation history and adds engineering-specif
 | `/autolisten true · false · toggle · status` | Control the automatic listen-and-send microphone loop |
 | `/speak true · false · toggle · status` | Control spoken replies, permission requests and questions |
 | `/setvoice`, `/setvoice status` | Choose the speech model and voices, or inspect the current selection |
+| `/speaklatest` | Replay the latest completely spoken reply from RAM without another synthesis request |
 | `start voice` / `stop voice` | Legacy switch: auto-listen + speak together |
 | `/expand` / `/collapse` (or `Ctrl+O`) | Toggle full tool/reasoning detail |
 | `/plugin list · status · enable · disable · setup · disconnect` | Manage plugins |
@@ -97,6 +124,8 @@ Direct agent mode keeps its own conversation history and adds engineering-specif
 | `/help` / `/commands` | Show the in-app command list |
 
 Keys: `Enter` sends · `Ctrl+N` inserts a newline · `Ctrl+O` toggles expanded tool detail.
+
+`/session resume <id>` prints the saved conversation as ordinary `YOU`/`AI` chat, including saved reasoning, working traces, and tool results with the current expand/collapse preference. Older records without full messages use a readable activity summary instead of dumping raw JSON.
 
 ### Voice mode
 
@@ -130,7 +159,7 @@ YOU > /setvoice         # choose a cloud model/voice and the edge-tts voice
 
 `/setvoice status` shows the active route and voices. In `auto` mode, speech starts with your preferred registered cloud model, tries the remaining registered routes after a failure, and finally uses `edge-tts`. Choose **edge-tts only** in `/setvoice` to disable cloud speech requests. Voice selections are remembered per model.
 
-Long replies are split at the latest suitable paragraph or sentence boundary within the model's character limit, with whitespace and hard-split fallbacks when necessary. Each chunk gets a fresh cloud-model attempt; if a later chunk falls back to Edge, already-played audio is not repeated. Playback waits for the actual audio duration instead of a flat 30-second cutoff.
+Long replies are split at the latest suitable paragraph or sentence boundary within the model's character limit, with whitespace and hard-split fallbacks when necessary. Each chunk gets a fresh cloud-model attempt; if a later chunk falls back to Edge, already-played audio is not repeated. Playback waits for the actual audio duration instead of a flat 30-second cutoff. `/speaklatest` replays the latest complete reply from an in-process RAM cache without synthesis or network access; an incomplete or failed reply does not replace the previous complete cache.
 
 The startup greeting belongs to hands-free voice mode: it plays only when **both** `/autolisten` and `/speak` are enabled. `/speak` by itself never greets you when the app opens.
 
@@ -180,6 +209,7 @@ With `"notify": true` (the default), a system notification is pushed whenever th
 | `notify` | boolean | `true` | Notify when the AI waits for you |
 | `spill_trigger_tokens` | integer | `4000` | Tool results above this go to `data/spill/` |
 | `spill_enabled` | boolean | `true` | Set `false` to keep every result inline |
+| `browser_upload_max_bytes` | integer | `10485760` | Maximum bytes per remote browser upload (`10 MiB`); `0` disables uploads |
 | `mcp_servers` | list | `[]` | MCP servers to connect (stdio or HTTP) |
 
 Prefer `/setvoice` for speech settings: it validates model and voice selections and preserves existing choices.
@@ -207,8 +237,10 @@ Prefer `/setvoice` for speech settings: it validates model and voice selections 
 - **Direct agent mode** — persistent engineering conversations with a dedicated prompt, plus the legacy Supervisor → Worker → Critic project runner under `/agent auto`.
 - **Tool use** — shell with per-stage and chain-wide timeouts, file editing, web browsing, image generation, device sensors, camera, WhatsApp, Google plugins and MCP servers.
 - **Permission gate** — shell commands are checked, and confidential files, credentials and credential-reading scripts remain gated in every mode.
+- **Browser interface** — Flask + native Web Components, shared JSON sessions, Python-sanitized Markdown, streamed responses and audio, authenticated WebSocket updates, attachments, sandboxed live previews, notifications, and separate reasoning/working traces; no frontend build step.
 - **Terminal rendering** — Markdown, syntax highlighting, tables, links and common LaTeX math rendered as Unicode; code and currency stay literal, and untrusted terminal control characters are neutralized.
 - **Context memory** — chunked, progressively compressed history with bounded work notes; raw archived text remains retrievable by id.
+- **Isolated task checklists** — generated list IDs, independent JSON storage, cross-process locking, one-time legacy migration, and configurable cleanup after completion.
 - **Persistent memory** — two-tier RAG (`memories.txt` + indexed code/docs).
 - **Voice I/O** — independent speech input/output controls, registry-driven cloud speech, Edge fallback and natural continuation for long replies.
 - **Skills** — fifteen core operational manuals loaded on demand via `skill(name)`.

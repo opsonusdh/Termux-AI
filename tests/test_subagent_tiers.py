@@ -90,7 +90,7 @@ def test_tier_ordering_follows_capability():
         ("nvidia", "nvidia/nemotron-3-ultra-550b-a55b"),
         ("groq", "qwen/qwen3.8-27b"),
         ("google", "gemini-3.8-flash"),
-        ("openrouter", "baidu/ernie-5.5-flash-preview:free"),
+        ("google", "gemini-4-hydrogen"),
         ("nvidia", "moonshotai/kimi-k3.1-pro"),
     ]:
         assert expected in high, f"{expected} must be in the high tier"
@@ -99,15 +99,12 @@ def test_tier_ordering_follows_capability():
     assert ("groq", "openai/gpt-oss-120b") in medium
     assert ("google", "gemini-2.5-flash") in low
 
-    # And the strongest models must come first inside their tier.
-    # The tier membership follows the measured Artificial Analysis indices
-    # (Gemini 3.8 Flash intelligence 30.5 / coding 76.3 > MiniMax M3.1 Flash
-    # 28.9 > Qwen3.8-27B coding 68.1 > Nemotron 3.5 Super VL 13.6); the order
-    # inside the tier puts the fastest of them first, because a route that
-    # needs minutes for its first token would otherwise stall every delegation.
-    assert high[0] == ("google", "gemini-3.8-flash")
-    assert high[1] == ("nvidia", "minimaxai/minimax-m3.1-flash")
-    assert high[2] == ("openrouter", "baidu/ernie-5.5-flash-preview:free")
+    # Gemini 4 Hydrogen is the newest headline route. The remaining order
+    # follows the measured capability indices, with fast routes first so a
+    # slow route does not stall every delegation.
+    assert high[0] == ("google", "gemini-4-hydrogen")
+    assert high[1] == ("google", "gemini-3.8-flash")
+    assert high[2] == ("nvidia", "minimaxai/minimax-m3.1-flash")
     assert high[3] == ("groq", "qwen/qwen3.8-27b")
     # The slow routes (measured > 140 s for the first token) come last.
     assert high[-1] == ("nvidia", "z-ai/glm-5.3-flash")

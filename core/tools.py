@@ -57,6 +57,7 @@ from core import display_state
 from core import app_config
 from core import speech as _speech
 from core import notifier
+from core import todo_store
 # Module-level import (not a `from ... import name`) so this file shares the
 # single global PluginManager instance rather than building a second one.
 from core import plugin_manager as plugin_manager_module
@@ -448,6 +449,51 @@ TOOLS_DESCRIPTION = [
                 "required": ["path", "content"],
             },
         },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "find_replace",
+            "description": (
+                "Find and replace all occurrences of a string in a file. "
+                "Supports both single-line and multi-line find/replace patterns. "
+                "Optionally restrict replacements to a specific line range (1-indexed). "
+                "Returns the number of replacements made."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Absolute or ~ path to the file."
+                    },
+                    "find": {
+                        "type": "string",
+                        "description": "Text to find (can be multi-line)."
+                    },
+                    "replace": {
+                        "type": "string",
+                        "description": "Text to replace with (can be multi-line)."
+                    },
+                    "case_sensitive": {
+                        "type": "boolean",
+                        "description": "Whether the search is case-sensitive. Default: true.",
+                        "default": True
+                    },
+                    "segment_start": {
+                        "type": "integer",
+                        "description": "Start line number (1-indexed) for the segment to search within. Omit to search from the beginning.",
+                        "minimum": 1
+                    },
+                    "segment_end": {
+                        "type": "integer",
+                        "description": "End line number (1-indexed, inclusive) for the segment to search within. Omit to search to the end of file.",
+                        "minimum": 1
+                    }
+                },
+                "required": ["path", "find", "replace"]
+            }
+        }
     },
     {
         "type": "function",
@@ -1892,7 +1938,7 @@ TOOLS_DESCRIPTION = [
                         "description": (
                             "List of tool names the sub-AI is allowed to use. "
                             "If omitted, the sub-AI gets the core delegation toolkit "
-                            "(shell, read_file, write_file, index_files, browse_web, "
+                            "(shell, read_file, write_file, find_replace, index_files, browse_web, "
                             "http_request, get_datetime, skill). Pass an explicit list to "
                             "widen or narrow it. A name that no delegated worker can run is "
                             "reported back in the report instead of being dropped "
@@ -2170,9 +2216,12 @@ TOOLS_DESCRIPTION = [
         "function": {
             "name": "manage_todos",
             "description": (
-                "Manage a persistent todo/task checklist saved in logs/todos.json. "
-                "Break large tasks into smaller subtasks, track progress by checking/unchecking, "
-                "list all tasks at once, delete or clear tasks. Data persists across sessions."
+                "Manage an isolated todo/task checklist. Every list has its own "
+                "generated ID (returned by 'create') and its own storage, so "
+                "concurrent sessions never overwrite each other. Pass that "
+                "list_id for every later action. A list is automatically deleted "
+                "when its final task is completed, unless auto_delete=false "
+                "(retention can also be changed later)."
             ),
             "parameters": {
                 "type": "object",
@@ -2182,13 +2231,13 @@ TOOLS_DESCRIPTION = [
                         "enum": ["create", "add", "list", "check", "uncheck", "delete", "clear"],
                         "description": (
                             "Action to perform: "
-                            "'create' = start a new list (replaces existing), optionally with tasks; "
-                            "'add' = append task(s) to existing list; "
-                            "'list' = show all tasks with status; "
+                            "'create' = start a new list with a generated ID, optionally with tasks; "
+                            "'add' = append task(s) to the list with the given list_id; "
+                            "'list' = show all tasks of that list with status; "
                             "'check' = mark a task done by ID; "
                             "'uncheck' = mark a task not-done by ID; "
                             "'delete' = remove a task by ID; "
-                            "'clear' = wipe all tasks."
+                            "'clear' = wipe all tasks of that list (the list itself survives)."
                         ),
                     },
                     "title": {
@@ -2207,6 +2256,21 @@ TOOLS_DESCRIPTION = [
                     "text": {
                         "type": "string",
                         "description": "Single task text (alternative to 'tasks' for 'add' action).",
+                    },
+                    "list_id": {
+                        "type": "string",
+                        "description": (
+                            "ID of the todo list, as returned by 'create'. Required for "
+                            "every action except 'create'; there is no implicit shared list."
+                        ),
+                    },
+                    "auto_delete": {
+                        "type": "boolean",
+                        "description": (
+                            "Retention for that list: new lists default to true, which deletes "
+                            "the list automatically once every task is completed; false keeps "
+                            "it for review. Omit on updates to keep the current setting."
+                        ),
                     },
                 },
                 "required": ["action"],
@@ -5514,7 +5578,7 @@ _SUBAGENT_MAX_TOOL_RESULT = 10000     # characters of a tool result kept in cont
 # ~12 KB.  A caller that wants a wider set passes it explicitly through
 # available_tools.
 _SUBAGENT_DEFAULT_TOOLS: list[str] = [
-    "shell", "read_file", "write_file", "index_files",
+    "shell", "read_file", "write_file", "find_replace", "index_files",
     "browse_web", "http_request", "get_datetime", "skill",
 ]
 
@@ -7417,37 +7481,14 @@ def shell(bash: str, timeout: int = 30, total_timeout: int | None = None) -> str
 
 
 def _speak_edge(text: str, voice: str) -> str:
-    """Synthesize with the existing edge-tts pipeline and play through mpv."""
-    safe_text = shlex.quote(text)
-    safe_voice = shlex.quote(voice)
-    cmd = (
-        f'edge-tts --voice {safe_voice} '
-        f'--text {safe_text} '
-        f'--write-media - | mpv -'
-    )
-    process = None
+    """Synthesize through Edge while teeing the exact bytes into RAM."""
     try:
-        process = subprocess.Popen(
-            cmd,
-            shell=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=(sys.platform != "win32"),
-        )
-        stdout, stderr = process.communicate()
-        if stderr and stderr.strip():
-            return stderr.strip()
-        return "OK"
-
+        result = _speech.play_edge_speech(text, voice)
+        if result.played:
+            return "OK"
+        return result.detail or "[ERROR] Edge audio playback failed"
     except KeyboardInterrupt:
-        if process is not None:
-            try:
-                process.kill()
-            except Exception:
-                pass
         return "Interrupted"
-
     except Exception as e:
         return f"[EXCEPTION] {e}"
 
@@ -7465,18 +7506,23 @@ def _speak_blocking(text: str, debug: bool = False) -> str:
         )
         chunks = _speech.chunk_speech_text(
             clean_text, _speech.speech_chunk_limit(current))
-        for chunk in chunks:
-            # Every chunk gets a fresh run through the registered cloud-model
-            # rotation.  If a later chunk needs Edge, only that unplayed chunk
-            # is handed over — replaying the full reply would duplicate audio.
-            result = _speech.play_speech(chunk)
-            if result.played:
-                continue
-            if not result.use_edge:
-                return f"[ERROR] {result.detail}"
-            edge_result = _speak_edge(chunk, edge_voice)
-            if edge_result != "OK":
-                return edge_result
+        with _speech.capture_latest_utterance() as utterance:
+            for chunk in chunks:
+                # Every chunk gets a fresh run through the registered cloud-model
+                # rotation.  If a later chunk needs Edge, only that unplayed chunk
+                # is handed over — replaying the full reply would duplicate audio.
+                result = _speech.play_speech(chunk)
+                if result.played:
+                    continue
+                if not result.use_edge:
+                    return f"[ERROR] {result.detail}"
+                edge_result = _speak_edge(chunk, edge_voice)
+                if edge_result != "OK":
+                    return edge_result
+            # Publishing happens only after the final chunk has played.  Early
+            # returns and interruptions discard this capture, preserving the
+            # previous complete reply instead of caching a partial one.
+            utterance.commit()
         return "OK"
     except KeyboardInterrupt:
         return "Interrupted"
@@ -9820,73 +9866,13 @@ def confirm(question: str, default: bool = True) -> bool:
 
 # ── TODO MANAGER ───────────────────────────────────────────────────────────────
 
-_TODO_FILE = os.path.join(paths.LOGS_DIR, "todos.json")
-
-
-def _load_todos() -> dict:
-    """Load the todo data from logs/todos.json."""
-    if not os.path.exists(_TODO_FILE):
-        return {"title": "My Tasks", "tasks": [], "next_id": 1}
-    try:
-        with open(_TODO_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if not isinstance(data, dict):
-            return {"title": "My Tasks", "tasks": [], "next_id": 1}
-        data.setdefault("title", "My Tasks")
-        data.setdefault("tasks", [])
-        data.setdefault("next_id", max((t.get("id", 0) for t in data["tasks"]), default=0) + 1)
-        return data
-    except (json.JSONDecodeError, Exception):
-        return {"title": "My Tasks", "tasks": [], "next_id": 1}
-
-
-def _save_todos(data: dict) -> None:
-    """Save todo data to logs/todos.json."""
-    os.makedirs(os.path.dirname(_TODO_FILE), exist_ok=True)
-    with open(_TODO_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-
-
-def _format_todos(data: dict) -> str:
-    """Pretty-print the todo list."""
-    title = data.get("title", "My Tasks")
-    tasks = data.get("tasks", [])
-    if not tasks:
-        return f"[TODO] {title}\n{'─' * 40}\n  (no tasks yet)\n"
-    total = len(tasks)
-    done = sum(1 for t in tasks if t.get("done"))
-    lines = [
-        f"[TODO] {title}",
-        f"   Progress: {done}/{total} completed ({round(done / total * 100)}%)",
-        f"{'─' * 40}",
-    ]
-    for t in tasks:
-        box = "[OK]" if t.get("done") else "[ ]"
-        lines.append(f"  [{t['id']}] {box} {t['text']}")
-    return "\n".join(lines) + "\n"
-
-
-def _todo_text(entry) -> str:
-    """Normalise one entry of the ``tasks`` argument into plain text.
-
-    The tool is called by a model, and a model sometimes hands the list back
-    as objects (``{"description": "..."}``) instead of strings.  The old code
-    called ``.strip()`` on whatever arrived and died with *"'dict' object has
-    no attribute 'strip'"* — the whole call was lost, and the error said
-    nothing about which argument was wrong.
-    """
-    if entry is None:
-        return ""
-    if isinstance(entry, str):
-        return entry.strip()
-    if isinstance(entry, dict):
-        for key in ("description", "text", "task", "content", "title"):
-            value = entry.get(key)
-            if isinstance(value, str) and value.strip():
-                return value.strip()
-        return ""
-    return str(entry).strip()
-
+# Storage lives in core/todo_store.py: every list gets a generated ID and its
+# own JSON file under logs/todo_lists/, guarded by cross-process locks and
+# atomic writes there, plus a one-time migration of the old shared
+# logs/todos.json.  This wrapper keeps the tool's public name, signature, and
+# plain-string result; the generated list_id returned by 'create' selects the
+# list for every other action, so concurrent sessions can never overwrite
+# each other's tasks.
 
 def manage_todos(
     action: str,
@@ -9894,90 +9880,38 @@ def manage_todos(
     tasks: list | None = None,
     task_id: int | None = None,
     text: str | None = None,
+    list_id: str | None = None,
+    auto_delete: bool | str | None = None,
 ) -> str:
     """
-    Manage a persistent todo/task checklist stored in logs/todos.json.
+    Manage an isolated todo/task checklist (one generated list_id per list).
 
     Actions:
-      create  — start a new list, optionally with initial tasks; replaces existing list.
-      add     — append one or more tasks to the existing list.
-      list    — show all tasks with their status.
+      create  — start a new list with its own generated ID, optionally with
+                initial tasks; the ID is returned as 'list_id' in the result.
+      add     — append one or more tasks to the list with the given list_id.
+      list    — show that list's tasks with their status (read-only view).
       check   — mark a task as done by ID.
       uncheck — mark a task as not-done by ID.
       delete  — remove a task by ID.
-      clear   — wipe all tasks.
+      clear   — wipe that list's tasks (the list itself survives).
+
+    Every action except 'create' requires the list_id returned by 'create';
+    there is no implicit shared list, and an unknown or malformed ID is an
+    error rather than a silent fallback.  A list is deleted automatically
+    once its final task is completed unless auto_delete=false was set (at
+    create time or later); a completed-and-deleted ID cannot be resurrected.
     """
-    log_write(f"[manage_todos] action:{action} title:{title} task_id:{task_id}")
-
-    if action == "clear":
-        _save_todos({"title": "My Tasks", "tasks": [], "next_id": 1})
-        return "[CLEAR] All tasks cleared. The todo list is now empty."
-
-    if action == "list":
-        data = _load_todos()
-        return _format_todos(data)
-
-    if action == "create":
-        new_title = title or "My Tasks"
-        new_tasks = []
-        task_texts = tasks if tasks else ([text] if text else [])
-        next_id = 1
-        for desc in task_texts:
-            desc = _todo_text(desc)
-            if desc:
-                new_tasks.append({"id": next_id, "text": desc, "done": False})
-                next_id += 1
-        data = {"title": new_title, "tasks": new_tasks, "next_id": next_id}
-        _save_todos(data)
-        return f"[OK] Created new todo list '{new_title}' with {len(new_tasks)} task(s).\n" + _format_todos(data)
-
-    if action == "add":
-        data = _load_todos()
-        task_texts = tasks if tasks else ([text] if text else [])
-        added = 0
-        for desc in task_texts:
-            desc = _todo_text(desc)
-            if desc:
-                tid = data["next_id"]
-                data["tasks"].append({"id": tid, "text": desc, "done": False})
-                data["next_id"] = tid + 1
-                added += 1
-        if title:
-            data["title"] = title
-        _save_todos(data)
-        msg = f"Added {added} task(s) to '{data['title']}'."
-        if added == 0:
-            msg = "No task text provided. Nothing was added."
-        return msg + "\n" + _format_todos(data)
-
-    if action in ("check", "uncheck"):
-        if task_id is None:
-            return f"[ERROR] task_id is required for '{action}' action."
-        data = _load_todos()
-        target = next((t for t in data["tasks"] if t["id"] == task_id), None)
-        if target is None:
-            return f"[ERROR] No task found with ID {task_id}."
-        if action == "check":
-            target["done"] = True
-            _save_todos(data)
-            return f"[OK] Checked task {task_id}: {target['text']}\n" + _format_todos(data)
-        else:
-            target["done"] = False
-            _save_todos(data)
-            return f"[ ] Unchecked task {task_id}: {target['text']}\n" + _format_todos(data)
-
-    if action == "delete":
-        if task_id is None:
-            return "[ERROR] task_id is required for 'delete' action."
-        data = _load_todos()
-        target = next((t for t in data["tasks"] if t["id"] == task_id), None)
-        if target is None:
-            return f"[ERROR] No task found with ID {task_id}."
-        data["tasks"] = [t for t in data["tasks"] if t["id"] != task_id]
-        _save_todos(data)
-        return f"[DEL] Deleted task {task_id}: {target['text']}\n" + _format_todos(data)
-
-    return f"[ERROR] Unknown action '{action}'. Valid: create, add, list, check, uncheck, delete, clear."
+    log_write(f"[manage_todos] action:{action} list_id:{list_id} task_id:{task_id}")
+    return todo_store.manage(
+        action,
+        title=title,
+        tasks=tasks,
+        task_id=task_id,
+        text=text,
+        list_id=list_id,
+        auto_delete=auto_delete,
+    )
 
 
 # ── PLUGIN MANAGEMENT TOOL ────────────────────────────────────────────────────
@@ -10383,6 +10317,7 @@ _SUB_TOOL_FUNCS: dict = {
     "shell":                      shell,
     "read_file":                  read_file,
     "write_file":                 write_file,
+    "find_replace":               find_replace,
     "index_files":                index_files,
     "http_request":               http_request,
     "get_datetime":               get_datetime,

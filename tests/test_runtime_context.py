@@ -33,6 +33,7 @@ def test_the_line_says_the_gate_is_active(monkeypatch):
 
 def test_the_line_says_the_gate_is_bypassed(monkeypatch):
     monkeypatch.setattr(permissions, "is_autonomous", lambda: True)
+    monkeypatch.setattr(permissions, "is_autonomous_semi", lambda: False)
     line = permissions.permission_snapshot()
     assert "Autonomous mode is ON" in line
     assert "bypassed" in line

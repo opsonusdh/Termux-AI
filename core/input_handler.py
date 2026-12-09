@@ -104,14 +104,9 @@ try:
             word_start = before_cursor.rfind(' ', 0, word_start-1) + 1
         current_word = before_cursor[word_start:]
         
-        # Command completions — only commands the chat loop actually
-        # handles (see core/interface.py chat_loop). Suggesting commands that
-        # do not exist turns a typo into a message silently sent to the model.
-        commands = [
-            '/agent', '/autolisten', '/autonomous', '/chat', '/collapse',
-            '/details', '/e', '/expand', '/c', '/listen', '/normal',
-            '/notify', '/mcp', '/setvoice', '/speak',
-        ]
+        # Discovery and browser suggestions share one catalogue.
+        from core.slash_commands import completion_commands
+        commands = completion_commands()
         
         # Filter commands that start with current word
         matches = [cmd for cmd in commands if cmd.startswith(current_word)]

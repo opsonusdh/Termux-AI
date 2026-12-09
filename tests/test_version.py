@@ -3,11 +3,11 @@
 Three properties are pinned here:
 
 * there is exactly **one** place the version is written down
-  (``VERSION`` in ``core/__main__.py``), and it says 3.5.0;
+  (``VERSION`` in ``core/__main__.py``), and it says 3.7.0;
 * the startup banner shows that version, between the name and the
   status line — so the user can tell which build they are talking to;
-* the release heading in ``CHANGELOG.md`` agrees with the constant, so
-  the banner and the release notes cannot drift apart.
+* the newest release heading in ``CHANGELOG.md`` is on the same
+  major/minor line as the constant; patch-only bumps need no release notes.
 """
 import json
 import os
@@ -37,7 +37,7 @@ def test_the_version_constant_lives_in_the_entry_point():
     """``VERSION`` is defined in core/__main__.py — the entry point."""
     from core import __main__ as entry
 
-    assert entry.VERSION == "3.5.0"
+    assert entry.VERSION == "3.7.0"
 
 
 def test_the_version_is_a_plain_dotted_string():
@@ -48,7 +48,7 @@ def test_the_version_is_a_plain_dotted_string():
 
 
 def test_the_changelog_release_agrees_with_the_constant():
-    """The newest released heading in the changelog is the version."""
+    """The newest released heading shares the constant's release line."""
     from core import __main__ as entry
 
     with open(CHANGELOG, encoding="utf-8") as fh:
@@ -56,10 +56,8 @@ def test_the_changelog_release_agrees_with_the_constant():
 
     released = re.findall(r"^## \[(\d+\.\d+\.\d+)\]", text, re.MULTILINE)
     assert released, "the changelog has no released version heading"
-    assert released[0] == entry.VERSION
-
-    # The version the banner shows is this one.
-    assert f"v{entry.VERSION}" in text or entry.VERSION in text
+    # A patch-only version bump does not require its own changelog heading.
+    assert released[0].rsplit(".", 1)[0] == entry.VERSION.rsplit(".", 1)[0]
 
 
 def test_the_unreleased_section_is_still_there():
@@ -97,7 +95,7 @@ def test_the_banner_without_a_version_still_works():
 
 
 def test_the_banner_does_not_double_the_v():
-    """``v3.5.0`` and ``3.5.0`` both render as ``v3.5.0``."""
+    """``v3.7.0`` and ``3.7.0`` both render as ``v3.7.0``."""
     from core import __main__ as entry
     from core import ui
 
@@ -122,7 +120,7 @@ def test_importing_the_entry_point_starts_nothing():
     )
 
     assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == "3.5.0"
+    assert result.stdout.strip() == "3.7.0"
     # Nothing was printed by the import itself — no banner, no chat loop.
     assert "Terminal AI ready" not in result.stdout
 

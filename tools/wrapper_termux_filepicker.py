@@ -7,12 +7,14 @@ GRAY  = "\033[90m"
 RED   = "\033[31m"
 RESET = "\033[0m"
 
-def pick_file(multiple: bool = False, mime_type: str = "*/*") -> list:
-    """Open file picker to select file(s).
-    
+def pick_file(multiple: bool = False, mime_type: str = "*/*", timeout: float = 120, quiet: bool = False) -> list:
+    """Open the existing device picker and return paths, never file copies.
+
     Args:
         multiple: Allow multiple file selection
         mime_type: MIME type filter (e.g., "image/*", "application/pdf")
+        timeout: How long the person may browse before the picker is closed
+        quiet: Suppress terminal chatter when called by the web server
     """
     if sys.platform == "win32":
         # Windows file picker via PowerShell
@@ -28,31 +30,49 @@ def pick_file(multiple: bool = False, mime_type: str = "*/*") -> list:
             """
             result = subprocess.run(
                 ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_code],
-                capture_output=True, text=True
+                capture_output=True, text=True, timeout=timeout
             )
             if result.returncode == 0 and result.stdout.strip():
-                files = result.stdout.strip().split('\n')
+                files = result.stdout.strip().splitlines()
                 return [{"path": f, "name": f.split('\\')[-1]} for f in files]
             return []
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("File picker timed out")
         except Exception as e:
             raise RuntimeError(f"Failed to open file picker: {e}")
-    
+
     try:
-        cmd = ['termux-open', '--pick']
+        # termux-open only launches VIEW/SEND intents on this device; its
+        # historical --pick flag is unsupported. termux-storage-get would copy
+        # the file, which violates the path-only contract. The native text
+        # dialog returns existing locations without reading or copying bytes.
+        cmd = ['termux-dialog', 'text', '-t', 'Add file references',
+               '-i', 'Absolute paths or content URIs, one per line' if multiple else 'Absolute path or content URI']
         if multiple:
-            cmd.append('--multiple')
-        if mime_type:
-            cmd.extend(['--mime', mime_type])
-        print(f"{GRAY}[EXECUTING] {' '.join(cmd)}{RESET}")
-        result = subprocess.check_output(cmd, text=True, timeout=30)
-        if result.strip():
-            print(f"{GRAY}[OUT]\n{result.strip()}{RESET}")
-        return json.loads(result)
+            cmd.append('-m')
+        if not quiet:
+            print(f"{GRAY}[EXECUTING] {' '.join(cmd)}{RESET}")
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        if result.returncode != 0:
+            detail = result.stderr.strip() or f"exit status {result.returncode}"
+            raise RuntimeError(detail)
+        if result.stdout.strip() and not quiet:
+            print(f"{GRAY}[OUT]\n{result.stdout.strip()}{RESET}")
+        payload = json.loads(result.stdout) if result.stdout.strip() else {}
+        if not isinstance(payload, dict):
+            raise RuntimeError("File reference dialog returned an unexpected result")
+        text = str(payload.get('text') or '').strip()
+        if not text:
+            return []
+        paths = [line.strip() for line in text.splitlines() if line.strip()] if multiple else [text]
+        return [{"path": path, "name": path.rstrip('/').rsplit('/', 1)[-1] or path} for path in paths]
     except subprocess.TimeoutExpired:
-        raise RuntimeError("File picker timed out")
-    except Exception as e:
-        print(f"{RED}[ERR] Failed to pick file: {e}{RESET}")
+        raise RuntimeError("File reference dialog timed out")
+    except (json.JSONDecodeError, OSError, RuntimeError) as e:
+        if not quiet:
+            print(f"{RED}[ERR] Failed to pick file: {e}{RESET}")
         raise RuntimeError(f"Failed to pick file: {e}")
+
 
 
 def share_file(file_path: str, mime_type: str = None, subject: str = None, text: str = None) -> str:

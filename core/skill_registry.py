@@ -3,7 +3,7 @@
 The skill system used to be a ritual: the model read
 ``instructions/skills/INDEX.md`` to find out which manual applied, then read
 one to three ``SKILL.md`` files before it could touch anything.  That cost a
-file read per task and put forty-seven descriptions in front of the model
+file read per task and put every imported description in front of the model
 every single turn.
 
 The registry keeps the discipline and drops the ritual:
@@ -53,6 +53,12 @@ REGISTERED_IMPORTED_SKILLS: tuple[str, ...] = (
     "xlsx",
     "pptx",
     "frontend-design",
+    "ponytail",
+    "ponytail-audit",
+    "ponytail-debt",
+    "ponytail-gain",
+    "ponytail-help",
+    "ponytail-review",
     "doc-coauthoring",
     "internal-comms",
     "skill-creator",
@@ -271,9 +277,9 @@ class SkillRegistry:
         """The compact catalogue block that goes into the prompt.
 
         Only the core skills are listed.  The imported ones are one
-        ``skill("")`` call away, and forty-seven lines of descriptions in
-        every request is a price nobody should pay for a catalogue that is
-        mostly irrelevant.
+        ``skill("")`` call away; putting every imported description in every
+        request is a price nobody should pay for a catalogue that is mostly
+        irrelevant.
         """
         lines = [skill.catalog_line() for skill in self.core_catalog()]
         return "\n".join(lines)

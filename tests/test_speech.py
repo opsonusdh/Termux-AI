@@ -45,10 +45,14 @@ def clear_key_parks(monkeypatch):
     speech._KEY_UNLOCK.clear()
     speech._DEAD_KEYS.clear()
     speech._BAD_SPEECH_MODELS.clear()
+    speech._LATEST_SPEECH = ()
+    speech._CAPTURE_STATE.current = None
     yield
     speech._KEY_UNLOCK.clear()
     speech._DEAD_KEYS.clear()
     speech._BAD_SPEECH_MODELS.clear()
+    speech._LATEST_SPEECH = ()
+    speech._CAPTURE_STATE.current = None
 
 
 def install_keys(monkeypatch, keys):
@@ -163,18 +167,19 @@ class FakeStdin:
 
 
 class FakePlayer:
-    def __init__(self):
+    def __init__(self, wait_result=0):
         self.stdin = FakeStdin()
         self.input = self.stdin  # Keep captured bytes available after close.
         self.stderr = io.BytesIO()
         self.returncode = None
+        self.wait_result = wait_result
         self.killed = False
         self.wait_timeouts = []
 
     def wait(self, timeout=None):
         self.wait_timeouts.append(timeout)
-        self.returncode = 0
-        return 0
+        self.returncode = self.wait_result
+        return self.wait_result
 
     def poll(self):
         return self.returncode
@@ -558,3 +563,146 @@ def test_over_limit_reply_reaches_cloud_as_natural_bounded_requests(
     assert [call[1]["json"]["input"] for call in calls] == [
         "One two. Three four.", "Five six."]
     assert all(len(call[1]["json"]["input"]) <= 20 for call in calls)
+
+
+# ------------------------------------------------------- RAM /speaklatest
+
+def test_latest_reply_replays_exact_mixed_format_bytes_without_network(monkeypatch):
+    players = []
+
+    def popen(command, **kwargs):
+        player = FakePlayer()
+        players.append((player, list(command)))
+        return player
+
+    monkeypatch.setattr(speech.subprocess, "Popen", popen)
+    pcm_slot = dict(speech.models.SPEECH_MODEL_SLOTS[0])
+    mp3_slot = make_nvidia_slot()
+    pcm_audio = b"\x01\x00\x02\x00\x03\x00"
+    mp3_audio = b"ID3exact-mp3-payload\x00\xff"
+
+    with speech.capture_latest_utterance() as utterance:
+        assert speech._play_audio_response(
+            FakeResponse(200, chunks=[pcm_audio[:3], b"", pcm_audio[3:]]),
+            pcm_slot,
+        ).played
+        assert speech._play_audio_response(
+            FakeResponse(200, chunks=[mp3_audio[:5], mp3_audio[5:]]),
+            mp3_slot,
+        ).played
+        utterance.commit()
+
+    assert speech.has_latest_speech()
+    assert [bytes(player.input.data) for player, _command in players] == [
+        pcm_audio, mp3_audio]
+    original_commands = [command for _player, command in players]
+    players.clear()
+    monkeypatch.setattr(
+        speech.requests, "post",
+        lambda *args, **kwargs: pytest.fail("replay made a speech request"))
+
+    assert speech.replay_latest_speech().played
+    assert [bytes(player.input.data) for player, _command in players] == [
+        pcm_audio, mp3_audio]
+    assert [command for _player, command in players] == original_commands
+
+    # Replay is not a new utterance: repeating it uses the same generation.
+    players.clear()
+    assert speech.replay_latest_speech().played
+    assert [bytes(player.input.data) for player, _command in players] == [
+        pcm_audio, mp3_audio]
+
+
+def test_incomplete_or_failed_reply_preserves_previous_complete_audio(monkeypatch):
+    wait_results = iter([0, 0, 1, 0, 0, 0])
+    players = []
+
+    def popen(command, **kwargs):
+        player = FakePlayer(next(wait_results))
+        players.append(player)
+        return player
+
+    monkeypatch.setattr(speech.subprocess, "Popen", popen)
+    slot = make_nvidia_slot()
+    old_audio = b"old-complete-reply"
+    partial_audio = b"new-first-chunk"
+    new_audio = b"new-complete-reply"
+
+    with speech.capture_latest_utterance() as utterance:
+        assert speech._play_audio_response(
+            FakeResponse(200, chunks=[old_audio]), slot).played
+        utterance.commit()
+
+    with speech.capture_latest_utterance():
+        assert speech._play_audio_response(
+            FakeResponse(200, chunks=[partial_audio]), slot).played
+        assert not speech._play_audio_response(
+            FakeResponse(200, chunks=[b"failed-second-chunk"]), slot).played
+        # _speak_blocking takes this same no-commit path on an early return.
+
+    players.clear()
+    assert speech.replay_latest_speech().played
+    assert [bytes(player.input.data) for player in players] == [old_audio]
+
+    players.clear()
+    with speech.capture_latest_utterance() as utterance:
+        assert speech._play_audio_response(
+            FakeResponse(200, chunks=[new_audio]), slot).played
+        utterance.commit()
+
+    players.clear()
+    assert speech.replay_latest_speech().played
+    assert [bytes(player.input.data) for player in players] == [new_audio]
+
+
+def test_edge_stream_is_teed_to_mpv_and_ram_for_identical_replay(monkeypatch):
+    payload = b"ID3edge-audio-with-original-voice-and-speed"
+    players = []
+    edge_calls = []
+
+    class FakeEdgeProcess:
+        def __init__(self):
+            self.stdout = io.BytesIO(payload)
+            self.stderr = io.BytesIO(b"edge-tts harmless diagnostic")
+            self.returncode = None
+            self.killed = False
+
+        def wait(self, timeout=None):
+            self.returncode = 0
+            return 0
+
+        def poll(self):
+            return self.returncode
+
+        def kill(self):
+            self.killed = True
+            self.returncode = -9
+
+    def popen(command, **kwargs):
+        if command[0] == "edge-tts":
+            edge_calls.append(list(command))
+            return FakeEdgeProcess()
+        player = FakePlayer()
+        players.append((player, list(command)))
+        return player
+
+    monkeypatch.setattr(speech.subprocess, "Popen", popen)
+    with speech.capture_latest_utterance() as utterance:
+        result = speech.play_edge_speech("Read this exactly", "en-GB-SoniaNeural")
+        assert result.played
+        assert "harmless diagnostic" in result.detail
+        utterance.commit()
+
+    assert edge_calls == [[
+        "edge-tts", "--voice", "en-GB-SoniaNeural",
+        "--text", "Read this exactly", "--write-media", "-",
+    ]]
+    assert len(players) == 1
+    assert bytes(players[0][0].input.data) == payload
+
+    players.clear()
+    edge_calls.clear()
+    assert speech.replay_latest_speech().played
+    assert edge_calls == []  # no synthesis, even locally
+    assert len(players) == 1
+    assert bytes(players[0][0].input.data) == payload

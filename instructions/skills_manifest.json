@@ -42,6 +42,12 @@
     "pdf",
     "pdf-reading",
     "pptx",
+    "ponytail",
+    "ponytail-audit",
+    "ponytail-debt",
+    "ponytail-gain",
+    "ponytail-help",
+    "ponytail-review",
     "prescription-refill",
     "product-self-knowledge",
     "return-refund",
@@ -53,8 +59,8 @@
     "web-login",
     "xlsx"
   ],
-  "imported_skill_count": 33,
-  "total_skill_count": 48,
+  "imported_skill_count": 39,
+  "total_skill_count": 54,
   "routing_index": "instructions/skills/INDEX.md",
   "system_prompt": "core/PROMPT.md"
 }
