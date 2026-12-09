@@ -4,6 +4,16 @@ A modular, self-correcting autonomous AI agent for Termux. Orion runs entirely o
 
 **Version: 3.7.0.** The [changelog](CHANGELOG.md) covers the shared browser interface, live previews, attachments, isolated task lists, readable session replay, speech replay, refreshed model routing and reliability fixes.
 
+## Star History
+
+<a href="https://www.star-history.com/?repos=opsonusdh%2Ftermux-ai&type=date&legend=bottom-right">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=opsonusdh/termux-ai&type=date&theme=dark&legend=bottom-right" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=opsonusdh/termux-ai&type=date&legend=bottom-right" />
+   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=opsonusdh/termux-ai&type=date&legend=bottom-right" />
+ </picture>
+</a>
+
 ---
 
 ## Index
