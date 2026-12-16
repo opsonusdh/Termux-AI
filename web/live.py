@@ -71,6 +71,12 @@ class LiveBroker:
             self._dirty = True
         self._wake.set()
 
+    def publish(self, payload: dict) -> None:
+        """Broadcast one turn event without replacing the live snapshot."""
+        with self._lock:
+            self._revision += 1
+        self._broadcast(payload)
+
     def _message(self, kind: str = "snapshot") -> dict:
         payload = dict(self._snapshot())
         payload.update({"type": kind, "revision": self._revision})

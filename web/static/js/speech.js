@@ -259,20 +259,55 @@ class SpeechAssetCache {
 }
 
 export class SpeechPlayer {
+  #inflightKey = null;
+  #inflightPromise = null;
   #activeButton = null;
+  #activeGroup = null;
+  #optionsExitTimer = null;
+  #optionsExitHandler = null;
+  #optionsExitTarget = null;
   #sequence = 0;
   #abort = null;
   #audio = null;
   #objectUrl = "";
+  #paused = false;
   #cache = new SpeechAssetCache();
   #onError;
 
   constructor(onError) {
     this.#onError = onError;
+    if (typeof document !== "undefined") {
+      document.addEventListener("pointerdown", (event) => {
+        if (this.#activeGroup && !this.#activeGroup.contains(event.target)) {
+          this.#closeOptions();
+        }
+      });
+      document.addEventListener("keydown", (event) => {
+        if (event.key === "Escape") this.#closeOptions();
+      });
+    }
   }
 
   get supported() {
     return typeof fetch === "function" && Boolean(window.Audio);
+  }
+
+  speakText(text, kind = "alert") {
+    const clean = String(text || "").trim();
+    if (!clean || !this.supported) return false;
+    return this.speak({ id: `${kind}:${clean}`, content: clean });
+  }
+
+  #setIcon(button, name) {
+    button?.querySelector("svg use")?.setAttribute("href", `#i-${name}`);
+  }
+
+  #groupFor(button) {
+    return button?.closest(".speech-playback") || null;
+  }
+
+  #optionsFor(group) {
+    return group?.querySelector(".speech-resume-menu") || null;
   }
 
   speak(message, button = null) {
@@ -280,13 +315,39 @@ export class SpeechPlayer {
       this.#onError("Audio playback is not available in this browser");
       return false;
     }
-    if (this.#activeButton && this.#activeButton === button) {
-      this.stop();
+    const action = button?.dataset.action || "speak";
+    const group = this.#groupFor(button);
+
+    if (action !== "speak") {
+      // Capsule actions belong to the currently paused reply only. A stale
+      // button from a previous transcript render can never restart audio.
+      if (!this.#paused || !this.#audio || group !== this.#activeGroup) return false;
+      if (action === "speech-restart") this.#audio.currentTime = 0;
+      this.#closeOptions(true);
+      this.#paused = false;
+      this.#audio.play().catch((error) => {
+        if (error.name !== "AbortError") {
+          this.#onError(error.message || "Speech playback failed");
+          this.stop();
+        }
+      });
+      this.#markPlaying(this.#sequence);
+      return true;
+    }
+
+    if (this.#activeButton === button && this.#audio) {
+      if (!this.#paused) {
+        this.#pausePlayback();
+      } else {
+        this.#toggleOptions();
+      }
       return false;
     }
+
     this.stop();
     const sequence = this.#sequence;
     this.#activeButton = button;
+    this.#activeGroup = group;
     if (button) {
       button.setAttribute("aria-pressed", "true");
       button.setAttribute("aria-busy", "true");
@@ -302,10 +363,96 @@ export class SpeechPlayer {
     return true;
   }
 
+  #pausePlayback() {
+    if (!this.#audio) return;
+    this.#audio.pause();
+    this.#paused = true;
+    const button = this.#activeButton;
+    if (button) {
+      this.#setIcon(button, "speaker");
+      button.removeAttribute("aria-pressed");
+      button.setAttribute("aria-busy", "false");
+      button.setAttribute("aria-label", "Playback options");
+      button.title = "Playback options";
+      button.dataset.speechState = "paused";
+      const options = this.#optionsFor(this.#activeGroup);
+      if (options) {
+        button.setAttribute("aria-controls", options.id);
+        button.setAttribute("aria-expanded", "false");
+      }
+    }
+    this.#hideOptionsImmediately();
+  }
+
+  #toggleOptions() {
+    const options = this.#optionsFor(this.#activeGroup);
+    if (!options) return;
+    if (!options.hidden && !options.classList.contains("speech-capsule-exit")) {
+      this.#closeOptions();
+    } else {
+      this.#openOptions();
+    }
+  }
+
+  #cancelOptionsExit() {
+    clearTimeout(this.#optionsExitTimer);
+    this.#optionsExitTimer = null;
+    if (this.#optionsExitTarget && this.#optionsExitHandler) {
+      this.#optionsExitTarget.removeEventListener("animationend", this.#optionsExitHandler);
+    }
+    this.#optionsExitTarget = null;
+    this.#optionsExitHandler = null;
+  }
+
+  #openOptions() {
+    const options = this.#optionsFor(this.#activeGroup);
+    if (!options) return;
+    this.#cancelOptionsExit();
+    options.classList.remove("speech-capsule-exit");
+    options.hidden = false;
+    this.#activeButton?.setAttribute("aria-expanded", "true");
+    options.querySelector('[data-action="speech-resume"]')?.focus();
+  }
+
+  #closeOptions(immediate = false) {
+    const options = this.#optionsFor(this.#activeGroup);
+    if (!options) return;
+    this.#cancelOptionsExit();
+    this.#activeButton?.setAttribute("aria-expanded", "false");
+    if (immediate || options.hidden) {
+      options.classList.remove("speech-capsule-exit");
+      options.hidden = true;
+      return;
+    }
+    options.classList.add("speech-capsule-exit");
+    const finish = () => {
+      options.removeEventListener("animationend", finish);
+      // A callback left over from an earlier close must never hide a menu
+      // that has since reopened or begun a new close cycle.
+      if (this.#optionsExitHandler !== finish) return;
+      this.#cancelOptionsExit();
+      options.hidden = true;
+      options.classList.remove("speech-capsule-exit");
+    };
+    this.#optionsExitHandler = finish;
+    this.#optionsExitTarget = options;
+    options.addEventListener("animationend", finish);
+    this.#optionsExitTimer = setTimeout(finish, 260);
+  }
+
+  #hideOptionsImmediately() {
+    const options = this.#optionsFor(this.#activeGroup);
+    if (!options) return;
+    this.#cancelOptionsExit();
+    options.classList.remove("speech-capsule-exit");
+    options.hidden = true;
+  }
+
   stop() {
     this.#sequence += 1;
     this.#abort?.abort();
     this.#abort = null;
+    this.#hideOptionsImmediately();
     if (this.#audio) {
       this.#audio.pause();
       this.#audio.onended = null;
@@ -316,28 +463,52 @@ export class SpeechPlayer {
     if (this.#objectUrl) URL.revokeObjectURL(this.#objectUrl);
     this.#objectUrl = "";
     if (this.#activeButton?.isConnected) {
-      this.#activeButton.setAttribute("aria-pressed", "false");
-      this.#activeButton.setAttribute("aria-busy", "false");
-      this.#activeButton.setAttribute("aria-label", this.#activeButton.dataset.defaultLabel || "Read reply aloud");
-      this.#activeButton.title = this.#activeButton.dataset.defaultLabel || "Read reply aloud";
-      delete this.#activeButton.dataset.speechState;
+      const button = this.#activeButton;
+      this.#setIcon(button, "speaker");
+      button.setAttribute("aria-pressed", "false");
+      button.setAttribute("aria-busy", "false");
+      button.setAttribute("aria-label", button.dataset.defaultLabel || "Read reply aloud");
+      button.title = button.dataset.defaultLabel || "Read reply aloud";
+      button.removeAttribute("aria-expanded");
+      button.removeAttribute("aria-controls");
+      delete button.dataset.speechState;
     }
     this.#activeButton = null;
+    this.#activeGroup = null;
+    this.#paused = false;
   }
 
   #markPlaying(sequence) {
     if (sequence !== this.#sequence || !this.#activeButton) return;
-    this.#activeButton.setAttribute("aria-busy", "false");
-    this.#activeButton.setAttribute("aria-label", "Stop audio");
-    this.#activeButton.title = "Stop audio";
-    this.#activeButton.dataset.speechState = "playing";
+    const button = this.#activeButton;
+    this.#paused = false;
+    this.#setIcon(button, "pause");
+    button.setAttribute("aria-pressed", "true");
+    button.setAttribute("aria-busy", "false");
+    button.setAttribute("aria-label", "Pause audio");
+    button.title = "Pause audio";
+    button.removeAttribute("aria-expanded");
+    button.removeAttribute("aria-controls");
+    button.dataset.speechState = "playing";
   }
 
   async #play(message, sequence) {
     const key = await this.#cache.key(message);
     let blob = await this.#cache.get(key);
     if (sequence !== this.#sequence) return;
-    if (!blob) blob = await this.#download(message, key, sequence);
+    if (!blob) {
+      if (this.#inflightKey !== key || !this.#inflightPromise) {
+        this.#inflightKey = key;
+        this.#inflightPromise = this.#download(message, key, sequence)
+          .finally(() => {
+            if (this.#inflightKey === key) {
+              this.#inflightKey = null;
+              this.#inflightPromise = null;
+            }
+          });
+      }
+      blob = await this.#inflightPromise;
+    }
     if (!blob?.size) throw new Error("The speech server returned no audio");
     if (sequence !== this.#sequence) return;
     await this.#playBlob(blob, sequence);

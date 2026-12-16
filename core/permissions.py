@@ -1380,12 +1380,38 @@ def _clean_text_for_speech(text: str, max_len: int = 200) -> str:
     return combined
 
 
+# Web turns install a thread-local prompter so concurrent browser sessions
+# never consume one another's answers.  With no override, the terminal gate
+# below retains its original behavior.
+import threading as _threading
+
+_prompter_local = _threading.local()
+
+
+def set_prompter(fn) -> None:
+    """Install the permission prompter for this thread (None clears it)."""
+    _prompter_local.fn = fn
+
+
+def get_prompter():
+    """Return the current thread's permission prompter, if one is installed."""
+    return getattr(_prompter_local, "fn", None)
+
+
+def _strip_ansi(text: str) -> str:
+    return re.sub(r"\x1b\[[0-9;]*m", "", str(text or ""))
+
+
 def _ask_permission(requests: List[Tuple[str, str]]) -> Tuple[bool, str]:
     """Show what the AI wants to do and wait for the user's answer.
 
     *requests* is a list of ``(what, why)`` pairs.  The answer applies to all
     of them, exactly like the shell gate it was extracted from.
     """
+    prompter = get_prompter()
+    if prompter is not None:
+        plain = [(_strip_ansi(what), _strip_ansi(why)) for what, why in requests]
+        return prompter(plain)
     print("\n[PERMISSION] The AI wants to run:")
     for segment, reason in requests:
         # The command is highlighted as bash, so what is about to run reads

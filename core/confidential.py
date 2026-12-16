@@ -327,7 +327,7 @@ _GIBBERISH_RE = re.compile(r"[A-Za-z0-9+/=_-]{40,}")
 #: (length, character classes, entropy), so a dotted path or a version string
 #: does not match.
 _DOTTED_GIBBERISH_RE = re.compile(
-    r"[A-Za-z0-9+/=_-]{8,}(?:\.[A-Za-z0-9+/=_-]{8,})+"
+    r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/=_-]{8,}(?:\.[A-Za-z0-9+/=_-]{8,})+"
 )
 
 # ── addresses are not secrets ──────────────────────────────────────────────────

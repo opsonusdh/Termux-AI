@@ -117,6 +117,8 @@ def execute_command(store, session_id: str | None, raw_command: str) -> dict:
         name = "help"
     elif name == "cap":
         name = "uploadcap"
+    elif name == "hcap":
+        name = "histcap"
 
     config = app_config.load_config()
     current = store.get_session(session_id) if session_id else None
@@ -129,6 +131,10 @@ def execute_command(store, session_id: str | None, raw_command: str) -> dict:
         return _setting(config, key, argument, label)
     if name == "uploadcap":
         stored, message = app_config.configure_browser_upload_limit(argument)
+        return {"message": message, "config": stored}
+    if name == "histcap":
+        from core import input_handler
+        stored, message = input_handler.apply_history_limit_command(argument)
         return {"message": message, "config": stored}
     if name == "autonomous":
         raw = config.get("autonomous", False)

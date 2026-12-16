@@ -249,6 +249,23 @@ def test_rooted_path_listing_survives_redaction():
     assert confidential.redact_credentials(text) == text
 
 
+def test_dotted_key_material_is_redacted_without_backtracking():
+    """Dotted key material stays redacted, and a huge dotless blob is fast."""
+    import time
+
+    dotted = "k8s." + "A1b2C3d4E5f6G7h8." * 2 + "I9j0K1l2M3n4O5p6"
+    out = confidential.redact_credentials(f"token={dotted}")
+    assert "A1b2C3d4E5f6G7h8" not in out
+    assert "[REDACTED:key material]" in out
+
+    blob = "AbCd1234EfGh5678" * 12500  # 200,000 chars, no dots
+    started = time.monotonic()
+    matches = list(confidential._DOTTED_GIBBERISH_RE.finditer(blob))
+    elapsed = time.monotonic() - started
+    assert matches == []
+    assert elapsed < 1.0, f"backtracking regression: took {elapsed:.2f}s"
+
+
 def test_remote_devtools_url_is_still_redacted():
     """Only loopback endpoints are addresses of this device; a devtools
     endpoint on another host is a remote capability and stays redacted."""

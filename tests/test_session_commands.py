@@ -472,7 +472,7 @@ def test_session_new_keeps_the_agent_mode_and_clears_the_agent_history(
 
     agent_calls = []
 
-    def fake_ask_agent(prompt, history=None, voice=False):
+    def fake_ask_agent(prompt, history=None, voice=False, on_delta=None):
         agent_calls.append({"prompt": prompt, "history": list(history or [])})
         return "A fresh start."
 

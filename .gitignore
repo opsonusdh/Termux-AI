@@ -13,11 +13,17 @@ config/test_*.json
 log.txt
 logs/
 execution_history.jsonl
-data/state.json
-# Predownloaded model weights and engines (mirage.cact, cactus wasm, the
-# generated node bridge) are runtime state, not source — fetched and
-# SHA256-verified on first use; see data/models/mirage/README.md.
-data/models/
+# Everything under data/ is per-machine runtime state, never source — deny by
+# default, so a newly created file there (state.json, cli_history which may
+# hold a pasted credential, context_session.json, web_sessions.sqlite3,
+# google_tokens* refresh tokens, google_pending_auth.json, spill/, models/
+# predownloaded weights, tmp/) can never be committed accidentally. Add an
+# exception below only for a file that really is source.
+# The one exception: validator_schema.json is tracked source — the JSON
+# schema agent/validator.py validates against (paths.VALIDATOR_SCHEMA_FILE).
+# Tracked files stay tracked regardless; this keeps it committable.
+data/*
+!data/validator_schema.json
 memories.txt
 indexed_memory.txt
 Termux-STT*
@@ -29,26 +35,6 @@ __pycache__/
 .DS_Store
 Thumbs.db
 .env
-data/state.json
-data/capability_registry.json
-# The interactive prompt history (core/input_handler.py).  It records what the
-# user typed at the permission gate, so a pasted credential lands in it — it is
-# runtime state, not source, and it must never be committed.
-data/cli_history
-# The context boundary (core/context_manager.py): the chunk id where the
-# active conversation starts.  It is per-machine state — "/session new" moves
-# it forward — so it belongs with state.json, not in the repository.
-data/context_session.json
-# Browser chat transcripts (Flask UI): private, per-machine conversation state.
-data/web_sessions.sqlite3*
-# Google OAuth refresh tokens for the Gmail/Calendar/Drive plugins.  A refresh
-# token is a long-lived credential for the user's whole mailbox — it must never
-# end up in a commit.
-data/google_tokens*
-data/google_pending_auth.json
-# Oversized tool results are spilled to disk instead of being pushed into the
-# context window (core/spill.py).  They are session artefacts, not source.
-data/spill/
 docs/active_plan.md
 upgrade_roadmap.md
 reasoning_tmp*

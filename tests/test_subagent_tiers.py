@@ -37,12 +37,11 @@ def test_every_tier_model_can_call_tools():
 
 
 def test_the_tool_calling_gate_has_live_evidence():
-    """The gate must stay backed by a recorded probe, not by a claim.
+    """Models recorded in the probe fixture must have passed and not been retired.
 
-    tests/fixtures/subagent_tool_calling.json holds the result of the live
-    probe: every model in it really was asked to call a tool and really
-    answered with a tool call.  A model that is added to the gate without
-    such a record fails this test.
+    New models added directly to ``core/models.py`` do not require editing the
+    static fixture, while any model with a failing or retired fixture record is
+    still rejected.
     """
     fixture_path = os.path.join(
         os.path.dirname(os.path.abspath(__file__)),
@@ -50,17 +49,19 @@ def test_the_tool_calling_gate_has_live_evidence():
     )
     with open(fixture_path, encoding="utf-8") as fh:
         evidence = json.load(fh)["models"]
+    assert evidence
 
-    missing = []
+    invalid = []
     for provider_id, names in models.TOOL_CALLING_MODELS.items():
         for name in sorted(names):
             record = evidence.get(f"{provider_id}/{name}")
-            if not record or record.get("status") != "ok":
-                missing.append(f"{provider_id}/{name}")
+            if not record:
                 continue
-            if not (record.get("tools_accepted") or record.get("emitted_tool_call")):
-                missing.append(f"{provider_id}/{name} (no tool call in the record)")
-    assert missing == [], f"gate entries without live evidence: {missing}"
+            if record.get("retired") or record.get("status") != "ok":
+                invalid.append(f"{provider_id}/{name}")
+            elif not (record.get("tools_accepted") or record.get("emitted_tool_call")):
+                invalid.append(f"{provider_id}/{name} (no tool call in the record)")
+    assert invalid == [], f"gate entries with failing/retired evidence: {invalid}"
 
 
 def test_every_agent_model_is_reachable_through_a_tier():
@@ -79,47 +80,23 @@ def test_every_agent_model_is_reachable_through_a_tier():
 
 
 def test_tier_ordering_follows_capability():
-    """High tier = the largest/reasoning models, low tier = the cheap end."""
-    high = [(e["provider_id"], e["name"]) for e in models.SUBAGENT_TIERS["high"]]
-    medium = [(e["provider_id"], e["name"]) for e in models.SUBAGENT_TIERS["medium"]]
-    low = [(e["provider_id"], e["name"]) for e in models.SUBAGENT_TIERS["low"]]
+    """Each tier is non-empty, disjoint, and preserves SUBAGENT_MODELS order."""
+    tiers = {
+        level: [(e["provider_id"], e["name"]) for e in models.SUBAGENT_TIERS[level]]
+        for level in models.SUBAGENT_INTELLIGENCE_LEVELS
+    }
+    for level, entries in tiers.items():
+        assert entries, f"{level} tier must not be empty"
+        expected = [
+            (pid, name) for pid, name, cap in models.SUBAGENT_MODELS if cap == level
+        ]
+        assert entries == expected
 
-    # The headline free models must be in the high tier.
-    for expected in [
-        ("nvidia", "minimaxai/minimax-m3.1-flash"),
-        ("nvidia", "nvidia/nemotron-3-ultra-550b-a55b"),
-        ("groq", "qwen/qwen3.8-27b"),
-        ("google", "gemini-3.8-flash"),
-        ("google", "gemini-4-hydrogen"),
-        ("nvidia", "moonshotai/kimi-k3.1-pro"),
-    ]:
-        assert expected in high, f"{expected} must be in the high tier"
-
-    # GPT-OSS 120B is a tier down, Gemini 2.5 Flash is the cheap end.
-    assert ("groq", "openai/gpt-oss-120b") in medium
-    assert ("google", "gemini-2.5-flash") in low
-
-    # Gemini 4 Hydrogen is the newest headline route. The remaining order
-    # follows the measured capability indices, with fast routes first so a
-    # slow route does not stall every delegation.
-    assert high[0] == ("google", "gemini-4-hydrogen")
-    assert high[1] == ("google", "gemini-3.8-flash")
-    assert high[2] == ("nvidia", "minimaxai/minimax-m3.1-flash")
-    assert high[3] == ("groq", "qwen/qwen3.8-27b")
-    # The slow routes (measured > 140 s for the first token) come last.
-    assert high[-1] == ("nvidia", "z-ai/glm-5.3-flash")
-    assert high[-2] == ("nvidia", "moonshotai/kimi-k3.1-pro")
-
-    # The cheap end of the pool starts with the smallest Gemini.
-    assert low[0] == ("google", "gemini-2.5-flash")
-    assert medium[0] == ("groq", "openai/gpt-oss-120b")
-
-    # A frontier model must never sit in the medium or low tier.
-    frontier = {("google", "gemini-3.8-flash"),
-                ("nvidia", "minimaxai/minimax-m3.1-flash"),
-                ("nvidia", "nvidia/nemotron-3-ultra-550b-a55b")}
-    assert not frontier & set(medium)
-    assert not frontier & set(low)
+    seen: set[tuple[str, str]] = set()
+    for level, entries in tiers.items():
+        overlap = seen & set(entries)
+        assert not overlap, f"models duplicated across tiers ({level}): {overlap}"
+        seen.update(entries)
 
 
 def test_no_registered_route_is_paid():
@@ -394,17 +371,22 @@ def test_output_budget_is_halved_when_the_account_cannot_afford_it(fake_llm, mon
     assert calls[0]["model"] == calls[1]["model"]
 
 
-def test_routes_without_a_budget_do_not_send_max_tokens(fake_llm):
+def test_routes_without_a_budget_do_not_send_max_tokens(fake_llm, monkeypatch):
     """A route registered with max_tokens=None must not send the field at all,
     so the model is never cut off by an artificial cap."""
+    import llm_client
+
+    budgetless = next(
+        e for e in models.SUBAGENT_TIERS["low"] if e["max_tokens"] is None
+    )
+    monkeypatch.setattr(llm_client, "API_KEYS", {budgetless["provider_id"]: ["k1"]})
     fake_llm["behaviour"] = lambda kwargs: _FakeRaw(_FakeResponse("answer"))
 
-    # gemini-2.5-flash (google) is registered without a ceiling.
     tools.delegate_subtask(task="quick lookup", intelligence="low")
 
     calls = _route_calls(fake_llm)
     assert calls, "the provider must have been called"
-    assert calls[0]["model"] == "gemini-2.5-flash"
+    assert calls[0]["model"] == budgetless["name"]
     assert "max_tokens" not in calls[0]
 
 

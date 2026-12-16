@@ -110,7 +110,9 @@ Open the printed loopback URL (normally `http://127.0.0.1:5000/`). The browser U
 - **Attachments:** On the host device, select existing files by absolute path without copying them. Remote browsers upload to private temporary storage under the shared `/uploadcap` limit. Images use a vision-capable model or the local Mirage describer; oversized-image fallback is reported explicitly.
 - **Live previews and motion:** `html-live` fences become sandboxed, network-isolated previews with adaptive height and fullscreen. The responsive composer, drawers, dialogs, toasts, and slash menu have reduced-motion fallbacks.
 
-The server binds to loopback by default. To reach it from another device on a trusted network, use `python -m web --host 0.0.0.0 --allow-remote`; the terminal prints a random token-protected launch URL. Add `--trust-proxy` only behind a controlled reverse proxy that strips and rewrites forwarding headers. This is a lightweight local interface, not a public deployment server—an SSH tunnel is recommended for remote access.
+The server binds to loopback by default. To reach it from another device on a trusted network, use `python -m web --host 0.0.0.0 --allow-remote`; the terminal prints a random token-protected launch URL. Set a non-empty `ORION_WEB_TOKEN` environment variable to use your own token instead, including on loopback. Custom tokens are never printed or added to the launch URL: open the printed URL and enter the configured token on the authentication page. Add `--trust-proxy` only behind a controlled reverse proxy that strips and rewrites forwarding headers. This is a lightweight local interface, not a public deployment server—an SSH tunnel is recommended for remote access.
+
+Saved chats have canonical `/sessions/<id>/` links, `/sessions` opens the session library, and `/` starts an unsaved draft. Permission requests and questions wait in a per-chat FIFO; only the chat you are viewing displays its next prompt.
 
 ### Commands
 

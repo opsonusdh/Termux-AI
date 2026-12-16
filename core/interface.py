@@ -87,6 +87,101 @@ if STT_PATH not in sys.path:
     sys.path.insert(0, STT_PATH)
 
 
+class _TerminalStreamer:
+    """Render streamed deltas without showing the final answer twice."""
+
+    def __init__(self, header: str):
+        self.header = header
+        self.streamed = False
+        self._reasoning_open = False
+        self._route = ""
+        self._reasoning_expanded = True
+        self._reasoning_words = 0
+        self._reasoning_dirty = False
+        self._content_parts: list[str] = []
+        self._working_parts: list[str] = []
+
+    def _close_reasoning(self) -> None:
+        if self._reasoning_open:
+            if self._reasoning_expanded:
+                if self._reasoning_dirty:
+                    print()
+                    self._reasoning_dirty = False
+            else:
+                print(
+                    f"{GRAY}[reasoning details collapsed: {self._reasoning_words} words] "
+                    f"Press Ctrl+O to expand.{RESET}"
+                )
+            print(f"{GRAY}[End reasoning]{RESET}\n")
+            self._reasoning_open = False
+
+    def _flush_working_trace(self) -> None:
+        """Show narration as soon as a tool call establishes its role."""
+        text = "".join(self._content_parts).strip()
+        self._content_parts.clear()
+        if not text:
+            return
+        print(f"\n{text}")
+        self._working_parts.append(text)
+
+    def _is_only_working_trace(self, reply: str) -> bool:
+        """Whether printing *reply* would repeat narration already shown."""
+        return (
+            not self._content_parts
+            and bool(self._working_parts)
+            and (reply or "").strip() == "\n\n".join(self._working_parts)
+        )
+
+    def __call__(self, kind: str, text: str) -> None:
+        if not text:
+            return
+        if kind == "reasoning_route":
+            if self._reasoning_open and text != self._route:
+                self._close_reasoning()
+            self._route = text
+            return
+        if kind == "reasoning":
+            if not self._reasoning_open:
+                route = f" | {self._route}" if self._route else ""
+                print(f"\n{GRAY}[Reasoning{route}]{RESET}")
+                self._reasoning_open = True
+                self._reasoning_expanded = display_state.is_expanded()
+                self._reasoning_words = 0
+                self._reasoning_dirty = False
+            if self._reasoning_expanded:
+                sys.stdout.write(f"{GRAY}{text}{RESET}")
+                sys.stdout.flush()
+                self._reasoning_dirty = not text.endswith("\n")
+            else:
+                self._reasoning_words += len(text.split())
+        elif kind == "tool_call":
+            self._close_reasoning()
+            self._flush_working_trace()
+        elif kind == "content":
+            self._close_reasoning()
+            self.streamed = True
+            self._content_parts.append(text)
+
+    def finish(self, show_pending: bool = True) -> None:
+        """Close live blocks, optionally showing a partial interrupted reply."""
+        self._close_reasoning()
+        text = "".join(self._content_parts).strip()
+        self._content_parts.clear()
+        if show_pending and text:
+            print(f"\n{self.header}")
+            print(render_markdown_terminal(text))
+
+
+def _finish_streamed_reply(streamer: _TerminalStreamer, header: str, reply: str) -> None:
+    """Print the completed reply once through the terminal Markdown renderer."""
+    narration_only = streamer._is_only_working_trace(reply)
+    streamer.finish(show_pending=False)
+    if narration_only:
+        return
+    print(f"\n{header}")
+    print(render_markdown_terminal(reply))
+
+
 def _send_notification(title: str, message: str) -> None:
     """Send a system notification using termux-notification.
 
@@ -185,6 +280,19 @@ def _read_config() -> dict:
     except Exception:
         data = dict(config)
     return data
+
+
+def _handle_history_limit_command(command: str) -> bool:
+    """Handle /histcap (alias /hcap); return whether it was consumed."""
+    from core import input_handler
+    word = str(command or "").strip().casefold()
+    if not (word == "/histcap" or word.startswith("/histcap ")
+            or word == "/hcap" or word.startswith("/hcap ")):
+        return False
+    argument = command.strip().split(" ", 1)[1] if " " in command.strip() else ""
+    _stored, message = input_handler.apply_history_limit_command(argument)
+    print(ui.notice("ok", message))
+    return True
 
 
 def _handle_notify_command(command_low: str) -> bool:
@@ -1747,6 +1855,7 @@ def chat_loop():
     # greets on startup by itself.  The greeting belongs to hands-free voice
     # mode: autolisten enables the feature and /speak supplies the audio.
     if HAS_TTS and config.get("autolisten") and config.get("tts_enabled"):
+        streamer = _TerminalStreamer("AI (Voice) >")
         try:
             greeting_prompt = (
                 "SYSTEM: Start the conversation naturally like a friendly assistant. "
@@ -1760,16 +1869,15 @@ def chat_loop():
             if diag_msg:
                 _diag_injected = True
 
-            print("\nAI (Voice) > ")
             runtime_log.log_user_input(greeting_prompt, source="greeting")
-            reply = ask_ai(greeting_prompt, history=greeting_history, voice=config.get("tts_enabled", False) and HAS_TTS)
-            print(render_markdown_terminal(reply))
+            reply = ask_ai(greeting_prompt, history=greeting_history, voice=config.get("tts_enabled", False) and HAS_TTS, on_delta=streamer)
+            _finish_streamed_reply(streamer, "AI (Voice) >", reply)
             speak(reply, block=True)
             runtime_log.log_assistant_reply(reply, voice=True)
             history.append({"role": "user",      "content": greeting_prompt})
             history.append({"role": "assistant",  "content": reply})
         except:
-            pass
+            streamer.finish()
 
     while True:
         try:
@@ -1926,6 +2034,7 @@ def chat_loop():
             inline_prompt = command[6:].strip()
             print(ui.notice("info", "Agent mode enabled. Use /normal to return."))
             if inline_prompt:
+                streamer = _TerminalStreamer("Agent AI >")
                 try:
                     print(ui.notice("info", "Agent Thinking"))
                     runtime_log.log_user_input(inline_prompt, source="agent")
@@ -1933,9 +2042,9 @@ def chat_loop():
                         inline_prompt,
                         history=list(agent_history),
                         voice=config.get("tts_enabled", False) and HAS_TTS,
+                        on_delta=streamer,
                     )
-                    print("\nAgent AI >")
-                    print(render_markdown_terminal(reply))
+                    _finish_streamed_reply(streamer, "Agent AI >", reply)
                     runtime_log.log_assistant_reply(reply, agent=True)
                     if config.get("tts_enabled") and HAS_TTS:
                         speak(reply, block=True)
@@ -1952,8 +2061,10 @@ def chat_loop():
                     if config.get("notify", True):
                         _send_notification("Termux-AI Agent", "Agent task completed")
                 except KeyboardInterrupt:
+                    streamer.finish()
                     print(ui.notice("warn", "Interrupted."))
                 except Exception as e:
+                    streamer.finish()
                     print(ui.notice("error", f"Error: {e}"))
             continue
 
@@ -1979,6 +2090,9 @@ def chat_loop():
         # no output at all, so "/notify true" looked like it had been
         # ignored.  It now confirms, reports the current state, and proves
         # the plumbing works by sending one test notification.
+        if _handle_history_limit_command(command):
+            continue
+
         if _handle_notify_command(command_low):
             continue
         if _handle_autolisten_command(command_low):
@@ -2016,22 +2130,25 @@ def chat_loop():
             continue
 
         if agent_mode:
+            streamer = _TerminalStreamer("Agent AI >")
             try:
                 print(ui.notice("info", "Agent Thinking"))
                 reply = ask_agent(
                     user_input,
                     history=list(agent_history),
                     voice=config.get("tts_enabled", False) and HAS_TTS,
+                    on_delta=streamer,
                 )
             except KeyboardInterrupt:
+                streamer.finish()
                 print(ui.notice("warn", "Interrupted."))
                 continue
             except Exception as e:
+                streamer.finish()
                 print(ui.notice("error", f"Error: {e}"))
                 continue
 
-            print("\nAgent AI >")
-            print(render_markdown_terminal(reply))
+            _finish_streamed_reply(streamer, "Agent AI >", reply)
             runtime_log.log_assistant_reply(reply, agent=True)
             if config.get("tts_enabled") and HAS_TTS:
                 speak(reply, block=True)
@@ -2069,29 +2186,32 @@ def chat_loop():
         if chunk_history:
             call_history = chunk_history + call_history
 
+        header = "AI (Voice) >" if config.get("tts_enabled") and HAS_TTS else "AI >"
+        streamer = _TerminalStreamer(header)
         try:
             reply = ask_ai(
                 user_input,
                 history=call_history,
                 voice=config.get("tts_enabled", False) and HAS_TTS,
+                on_delta=streamer,
             )
 
         except KeyboardInterrupt:
+            streamer.finish()
             print(ui.notice("warn", "Interrupted."))
             continue
 
         except Exception as e:
+            streamer.finish()
             print(ui.notice("error", f"Error: {e}"))
             continue
 
         if config.get("tts_enabled") and HAS_TTS:
-            print("\nAI (Voice) >")
             runtime_log.log_assistant_reply(reply, voice=True)
         else:
-            print("\nAI >")
             runtime_log.log_assistant_reply(reply)
 
-        print(render_markdown_terminal(reply))
+        _finish_streamed_reply(streamer, header, reply)
         if config.get("tts_enabled") and HAS_TTS:
             speak(reply, block=True)
 

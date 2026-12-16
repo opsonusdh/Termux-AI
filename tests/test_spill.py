@@ -11,6 +11,7 @@ import json
 import os
 import stat
 import sys
+import time
 
 import pytest
 
@@ -34,7 +35,11 @@ def spill_home(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(paths, "CONFIG_FILE", str(config))
     monkeypatch.setattr(spill, "_trigger_cache", None)
-    monkeypatch.setattr(spill, "_session_label", "test-session")
+    monkeypatch.setattr(spill, "_retention_cache", None)
+    monkeypatch.setattr(
+        spill, "_session_label", f"20261213-000000-p{os.getpid()}")
+    monkeypatch.setattr(
+        spill, "_pid_is_alive", lambda pid: pid == os.getpid())
     return tmp_path
 
 
@@ -152,6 +157,79 @@ def test_the_threshold_follows_the_config(spill_home, monkeypatch):
     assert spill.spill_result("browse_web", text, {"url": "https://x"}) == text
 
 
+# ── the cleanup: stale directories leave, the live one stays ──────────────────
+
+def _make_session_dir(home, name, size_bytes=1000, age_days=0):
+    """One spill session directory with ``size_bytes`` of payload inside."""
+    directory = home / "spill" / name
+    directory.mkdir(parents=True, exist_ok=True)
+    payload = directory / "result.txt"
+    payload.write_text("x" * size_bytes, encoding="utf-8")
+    if age_days:
+        stamp = time.time() - (age_days * 86400) - 10
+        os.utime(payload, (stamp, stamp))
+        os.utime(directory, (stamp, stamp))
+    return directory
+
+
+def test_prune_removes_only_stale_directories(spill_home):
+    stale = _make_session_dir(spill_home, "20260101-000000-p900001", age_days=8)
+    fresh = _make_session_dir(spill_home, "20260102-000000-p900002")
+    current = _make_session_dir(spill_home, spill._session_label, age_days=30)
+
+    spill.prune_old_sessions()
+
+    assert not stale.exists()
+    assert fresh.exists()
+    # The live directory survives, but its stale files still age out.
+    assert current.exists()
+    assert not (current / "result.txt").exists()
+
+
+def test_prune_enforces_the_total_size_cap(spill_home):
+    config = spill_home / "config.json"
+    config.write_text(json.dumps({
+        "spill_trigger_tokens": 100,
+        "spill_retention_days": 0,   # age rule off: size decides alone
+        "spill_max_mb": 1,
+    }), encoding="utf-8")
+    monkey_none = None
+    spill._retention_cache = monkey_none
+
+    oldest = _make_session_dir(spill_home, "20260101-000000-p900003", size_bytes=700_000)
+    middle = _make_session_dir(spill_home, "20260102-000000-p900004", size_bytes=700_000)
+    newest = _make_session_dir(spill_home, "20260103-000000-p900005", size_bytes=700_000)
+    # s1 is the oldest by modification time.
+    order = [(oldest, 3000), (middle, 2000), (newest, 1000)]
+    for directory, stamp in order:
+        os.utime(directory, (time.time() - stamp, time.time() - stamp))
+
+    spill.prune_old_sessions()
+
+    # 2.1 MB over a 1 MB cap: the two oldest directories leave.
+    assert not oldest.exists()
+    assert not middle.exists()
+    assert newest.exists()
+
+
+def test_prune_disabled_when_both_rules_are_zero(spill_home):
+    stale = _make_session_dir(spill_home, "20250101-000000-p900006", age_days=400)
+    spill.prune_old_sessions(max_age_days=0, max_total_mb=0)
+    assert stale.exists()
+
+
+def test_a_session_start_sweeps_old_spill_directories(spill_home, monkeypatch):
+    stale = _make_session_dir(spill_home, "20251201-000000-p900007", age_days=30)
+    monkeypatch.setattr(spill, "_session_label", None)
+
+    label = spill.session_label()
+
+    assert label
+    assert not stale.exists()
+    # The fresh label is set for the process that follows.
+    assert spill.session_dir().endswith(label)
+
+
 # ── helpers ───────────────────────────────────────────────────────────────────
 
 def _path_from_notice(out: str) -> str:
@@ -161,3 +239,33 @@ def _path_from_notice(out: str) -> str:
             relative = line[len("Full output: "):].strip()
             return os.path.join(REPO_ROOT, relative)
     raise AssertionError("no spill notice in:\n" + out[:500])
+
+
+def test_prune_never_touches_unrelated_directories(spill_home):
+    unrelated = _make_session_dir(spill_home, "user-backup", age_days=400)
+    spill.prune_old_sessions()
+    assert unrelated.exists()
+    assert (unrelated / "result.txt").exists()
+
+
+def test_size_prune_preserves_another_live_session(spill_home, monkeypatch):
+    live_pid = 900010
+    monkeypatch.setattr(
+        spill, "_pid_is_alive",
+        lambda pid: pid in {os.getpid(), live_pid},
+    )
+    live = _make_session_dir(
+        spill_home, f"20260101-000000-p{live_pid}", size_bytes=2_000_000)
+    inactive = _make_session_dir(
+        spill_home, "20260102-000000-p900011", size_bytes=700_000)
+    spill.prune_old_sessions(max_age_days=0, max_total_mb=1)
+    assert live.exists() and (live / "result.txt").exists()
+    assert not inactive.exists()
+
+
+def test_spill_size_accounting_is_recursive(spill_home):
+    session = _make_session_dir(spill_home, "20260101-000000-p900012")
+    nested = session / "nested"
+    nested.mkdir()
+    (nested / "large.txt").write_text("x" * 2000, encoding="utf-8")
+    assert spill._dir_size(str(session)) == 3000

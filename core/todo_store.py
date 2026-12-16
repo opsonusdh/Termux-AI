@@ -1,18 +1,24 @@
-"""Isolated, persistent storage for the ``manage_todos`` tool.
+"""Session-local, in-memory storage for the ``manage_todos`` tool.
 
-Each list has a generated ID and its own JSON file.  Updates to one list are
-serialized across processes, written atomically, and never fall back to a
-"current" list owned by another session.
+Each list lives in RAM for the life of the process and carries a small
+sequential ID — ``1``, ``2``, ``3`` … — instead of a JSON file under
+``logs/todo_lists/``.  Nothing the tool does writes to disk: a todo list is
+a scratchpad for the session that created it, and the tool result already
+carries the full state to whoever needs it afterwards.
+
+The trade-off is accepted deliberately: lists do not survive a restart and
+are not shared between processes (the terminal CLI and the web server each
+hold their own store).  On first use, lists left behind by earlier
+disk-based versions are imported once, so work created before the switch
+keeps working under its new numeric ID; the disk copies are then never
+read or written again by the store.
 """
-import errno
 import json
 import os
 import re
 import sys
-import tempfile
+import threading
 import time
-import uuid
-from contextlib import contextmanager
 
 # Path bootstrap: core first, repository root second.
 _CORE = os.path.dirname(os.path.abspath(__file__))
@@ -25,10 +31,15 @@ if _ROOT not in sys.path:
 import paths
 
 
-_TODO_DIR = paths.TODO_DIR
+_LISTS: dict[str, dict] = {}
+_LOCK = threading.RLock()
+_LOADED = False
+_NEXT_LIST_ID = 1
+_IMPORT_NOTICE: str | None = None
+
 _LEGACY_TODO_FILE = paths.TODO_FILE
-_LOCK_TIMEOUT = 30.0
-_ID_PATTERN = re.compile(r"todo_[0-9a-f]{32}\Z")
+_TODO_DIR = paths.TODO_DIR
+_ID_PATTERN = re.compile(r"[1-9][0-9]*\Z")
 _VALID_ACTIONS = ("create", "add", "list", "check", "uncheck", "delete", "clear")
 
 
@@ -36,92 +47,10 @@ class TodoStoreError(ValueError):
     """An expected todo storage or argument error safe to return to the model."""
 
 
-def _list_path(list_id: str) -> str:
-    return os.path.join(_TODO_DIR, f"{list_id}.json")
-
-
-def _lock_path(name: str) -> str:
-    return os.path.join(_TODO_DIR, ".locks", f"{name}.lock")
-
-
-def _new_list_id() -> str:
-    return f"todo_{uuid.uuid4().hex}"
-
-
-@contextmanager
-def _exclusive_lock(name: str):
-    """Hold a cross-process lock without letting a stalled owner hang forever."""
-    path = _lock_path(name)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "a+b") as handle:
-        if os.name == "nt":
-            import msvcrt
-
-            # msvcrt locks a byte range, so lock files need their first byte.
-            handle.seek(0, os.SEEK_END)
-            if handle.tell() == 0:
-                handle.write(b"\0")
-                handle.flush()
-            handle.seek(0)
-        else:
-            import fcntl
-
-        deadline = time.monotonic() + _LOCK_TIMEOUT
-        acquired = False
-        while not acquired:
-            try:
-                if os.name == "nt":
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                acquired = True
-            except OSError as exc:
-                if os.name != "nt" and exc.errno not in (errno.EACCES, errno.EAGAIN):
-                    raise
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(
-                        f"Timed out waiting for todo lock '{name}' after "
-                        f"{_LOCK_TIMEOUT:g} seconds."
-                    ) from exc
-                time.sleep(0.05)
-        try:
-            yield
-        finally:
-            if os.name == "nt":
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-
-
-def _atomic_write(list_id: str, data: dict) -> None:
-    """Write one list beside its destination, then atomically replace it."""
-    os.makedirs(_TODO_DIR, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(
-        dir=_TODO_DIR, prefix=f".{list_id}.", suffix=".tmp"
-    )
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(data, handle, ensure_ascii=False, indent=2)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, _list_path(list_id))
-    finally:
-        # After os.replace the temporary name no longer exists.  On an earlier
-        # failure, remove only our own temporary file, never the list itself.
-        try:
-            os.remove(temporary)
-        except FileNotFoundError:
-            pass
-
-
-def _normalize_data(data: dict, list_id: str) -> dict:
+def _normalize_data(data, list_id: str) -> dict:
+    """Validate one imported list the same way the disk store once did."""
     if not isinstance(data, dict):
         raise TodoStoreError(f"Todo list '{list_id}' does not contain a JSON object.")
-    stored_id = data.get("list_id")
-    if stored_id is not None and stored_id != list_id:
-        raise TodoStoreError(f"Todo list '{list_id}' has mismatched stored ID metadata.")
 
     title = data.get("title", "My Tasks")
     if not isinstance(title, str) or not title.strip():
@@ -163,20 +92,70 @@ def _normalize_data(data: dict, list_id: str) -> dict:
     }
 
 
-def _load_list(list_id: str) -> dict:
-    try:
-        with open(_list_path(list_id), "r", encoding="utf-8") as handle:
-            data = json.load(handle)
-    except FileNotFoundError as exc:
-        raise TodoStoreError(
-            f"No todo list found with ID '{list_id}'. It may have been completed "
-            "and automatically deleted."
-        ) from exc
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise TodoStoreError(
-            f"Todo list '{list_id}' is corrupted; its stored data was not changed."
-        ) from exc
-    return _normalize_data(data, list_id)
+def _allocate_list_id() -> str:
+    """Hand out the next sequential list ID (1, 2, 3 …)."""
+    global _NEXT_LIST_ID
+    list_id = str(_NEXT_LIST_ID)
+    _NEXT_LIST_ID += 1
+    return list_id
+
+
+def _import_disk_lists() -> None:
+    """Import lists saved by the earlier disk-based store, once per process.
+
+    Files are read oldest-first so IDs follow the order the lists were
+    created in.  A file that cannot be parsed is skipped: this is a
+    courtesy import of optional continuity data, not a migration the
+    runtime may fail on.  The files stay on disk untouched.
+    """
+    global _LOADED, _IMPORT_NOTICE
+    imported: list[tuple[str, str]] = []  # (old id or path, new id)
+
+    candidates: list[tuple[float, str, str]] = []  # (mtime, path, kind)
+    if os.path.isfile(_LEGACY_TODO_FILE):
+        try:
+            candidates.append((os.path.getmtime(_LEGACY_TODO_FILE),
+                               _LEGACY_TODO_FILE, "legacy"))
+        except OSError:
+            pass
+    if os.path.isdir(_TODO_DIR):
+        for name in os.listdir(_TODO_DIR):
+            if not name.endswith(".json"):
+                continue
+            path = os.path.join(_TODO_DIR, name)
+            if not os.path.isfile(path):
+                continue
+            try:
+                candidates.append((os.path.getmtime(path), path, "list"))
+            except OSError:
+                continue
+
+    for _mtime, path, kind in sorted(candidates):
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            continue
+        old_id = os.path.basename(path)[:-5] if kind == "list" else "legacy"
+        try:
+            normalized = _normalize_data(data, "pending")
+        except TodoStoreError:
+            continue
+        # The legacy single list never expressed a deletion preference, so
+        # it keeps the safe retention default it always had.
+        if kind == "legacy":
+            normalized["auto_delete"] = False
+        list_id = _allocate_list_id()
+        normalized["list_id"] = list_id
+        _LISTS[list_id] = normalized
+        imported.append((old_id, list_id))
+
+    _LOADED = True
+    if imported:
+        lines = ["[OK] Imported saved todo list(s) into session memory "
+                 "(old disk ID -> new ID):"]
+        lines.extend(f"  {old} -> {new}" for old, new in imported)
+        _IMPORT_NOTICE = "\n".join(lines) + "\n"
 
 
 def _validate_list_id(list_id) -> str:
@@ -185,9 +164,13 @@ def _validate_list_id(list_id) -> str:
             "list_id is required for this action. Use the ID returned by 'create'; "
             "there is no implicit current todo list."
         )
+    if isinstance(list_id, bool):
+        raise TodoStoreError("Invalid list_id. Expected the numeric ID returned by 'create'.")
+    if isinstance(list_id, int):
+        list_id = str(list_id)
     if not isinstance(list_id, str) or not _ID_PATTERN.fullmatch(list_id.strip()):
         raise TodoStoreError(
-            "Invalid list_id. Expected the 'todo_' ID returned by 'create'."
+            "Invalid list_id. Expected the numeric ID returned by 'create'."
         )
     return list_id.strip()
 
@@ -259,53 +242,6 @@ def _format_todos(data: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _migrate_legacy() -> str | None:
-    """Move the old single global list once, retaining it after completion."""
-    with _exclusive_lock("legacy-migration"):
-        if not os.path.exists(_LEGACY_TODO_FILE):
-            return None
-        try:
-            with open(_LEGACY_TODO_FILE, "r", encoding="utf-8") as handle:
-                legacy = json.load(handle)
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-            raise TodoStoreError(
-                "The legacy global todo list is corrupted and was not migrated."
-            ) from exc
-
-        for _ in range(20):
-            list_id = _new_list_id()
-            destination = _list_path(list_id)
-            if os.path.exists(destination):
-                continue
-            data = _normalize_data(legacy, list_id)
-            # Legacy data never expressed a deletion preference.  Retention is
-            # therefore the only safe default, including for completed tasks.
-            data["auto_delete"] = False
-            os.makedirs(_TODO_DIR, exist_ok=True)
-            os.replace(_LEGACY_TODO_FILE, destination)
-            try:
-                _atomic_write(list_id, data)
-            except Exception:
-                # The ID has not been returned yet, so moving the original file
-                # back cannot race a caller that already knows the list.
-                os.replace(destination, _LEGACY_TODO_FILE)
-                raise
-            return list_id
-        raise TodoStoreError("Could not allocate an ID for the legacy todo list.")
-
-
-def _migration_notice(result: str, legacy_list_id: str | None) -> str:
-    if legacy_list_id is None:
-        return result
-    separator = "" if result.endswith("\n") else "\n"
-    return (
-        result + separator
-        + "[OK] Migrated the legacy global todo list; it will be retained "
-          "after completion (auto_delete=false).\n"
-        + f"legacy_list_id: {legacy_list_id}\n"
-    )
-
-
 def _create_list(title, tasks, text, auto_delete) -> str:
     if title is not None and not isinstance(title, str):
         raise TodoStoreError("title must be a string when provided.")
@@ -316,24 +252,19 @@ def _create_list(title, tasks, text, auto_delete) -> str:
         for index, description in enumerate(descriptions, start=1)
     ]
 
-    for _ in range(20):
-        list_id = _new_list_id()
-        with _exclusive_lock(list_id):
-            if os.path.exists(_list_path(list_id)):
-                continue
-            data = {
-                "list_id": list_id,
-                "title": new_title,
-                "auto_delete": True if auto_delete is None else auto_delete,
-                "tasks": new_tasks,
-                "next_id": len(new_tasks) + 1,
-            }
-            _atomic_write(list_id, data)
-            return (
-                f"[OK] Created new todo list '{new_title}' with "
-                f"{len(new_tasks)} task(s).\n" + _format_todos(data)
-            )
-    raise TodoStoreError("Could not allocate a unique todo list ID.")
+    list_id = _allocate_list_id()
+    data = {
+        "list_id": list_id,
+        "title": new_title,
+        "auto_delete": True if auto_delete is None else auto_delete,
+        "tasks": new_tasks,
+        "next_id": len(new_tasks) + 1,
+    }
+    _LISTS[list_id] = data
+    return (
+        f"[OK] Created new todo list '{new_title}' with "
+        f"{len(new_tasks)} task(s).\n" + _format_todos(data)
+    )
 
 
 def _update_list(list_id, action, title, tasks, task_id, text, auto_delete) -> str:
@@ -343,96 +274,92 @@ def _update_list(list_id, action, title, tasks, task_id, text, auto_delete) -> s
     if title is not None and not isinstance(title, str):
         raise TodoStoreError("title must be a string when provided.")
 
-    with _exclusive_lock(list_id):
-        data = _load_list(list_id)
-        if auto_delete is not None:
-            data["auto_delete"] = auto_delete
+    data = _LISTS.get(list_id)
+    if data is None:
+        raise TodoStoreError(
+            f"No todo list found with ID '{list_id}'. It may have been completed "
+            "and automatically deleted, or it belongs to another session — "
+            "lists live in this process's memory only."
+        )
+    if auto_delete is not None:
+        data["auto_delete"] = auto_delete
 
-        if action == "list":
-            if auto_delete is not None:
-                _atomic_write(list_id, data)
-            return _format_todos(data)
+    if action == "list":
+        return _format_todos(data)
 
-        if action == "add":
-            for description in descriptions:
-                new_id = data["next_id"]
-                data["tasks"].append(
-                    {"id": new_id, "text": description, "done": False}
-                )
-                data["next_id"] = new_id + 1
-            if title and title.strip():
-                data["title"] = title.strip()
-            _atomic_write(list_id, data)
-            message = f"Added {len(descriptions)} task(s) to '{data['title']}'."
-            if not descriptions:
-                message = "No task text provided. Nothing was added."
-            return message + "\n" + _format_todos(data)
-
-        if action in ("check", "uncheck"):
-            target = next(
-                (task for task in data["tasks"] if task["id"] == task_id), None
+    if action == "add":
+        if not descriptions:
+            return "No task text provided. Nothing was added.\n" + _format_todos(data)
+        for description in descriptions:
+            new_id = data["next_id"]
+            data["tasks"].append(
+                {"id": new_id, "text": description, "done": False}
             )
-            if target is None:
-                raise TodoStoreError(
-                    f"No task found with ID {task_id} in todo list '{list_id}'."
-                )
-            target["done"] = action == "check"
-            if action == "check":
-                if (data["tasks"] and data["auto_delete"]
-                        and all(task["done"] for task in data["tasks"])):
-                    total = len(data["tasks"])
-                    # The final state transition and deletion are protected by
-                    # this list's lock; a waiting process sees no list afterwards.
-                    os.remove(_list_path(list_id))
-                    return (
-                        f"[OK] Checked task {task_id}: {target['text']}\n"
-                        f"All {total} tasks completed.\n"
-                        f"Todo list {list_id} was automatically deleted.\n"
-                        f"list_id: {list_id}\n"
-                    )
-                _atomic_write(list_id, data)
+            data["next_id"] = new_id + 1
+        if title and title.strip():
+            data["title"] = title.strip()
+        message = f"Added {len(descriptions)} task(s) to '{data['title']}'."
+        return message + "\n" + _format_todos(data)
+
+    if action in ("check", "uncheck"):
+        target = next(
+            (task for task in data["tasks"] if task["id"] == task_id), None
+        )
+        if target is None:
+            raise TodoStoreError(
+                f"No task found with ID {task_id} in todo list '{list_id}'."
+            )
+        target["done"] = action == "check"
+        if action == "check":
+            if (data["tasks"] and data["auto_delete"]
+                    and all(task["done"] for task in data["tasks"])):
+                total = len(data["tasks"])
+                del _LISTS[list_id]
                 return (
                     f"[OK] Checked task {task_id}: {target['text']}\n"
-                    + _format_todos(data)
+                    f"All {total} tasks completed.\n"
+                    f"Todo list {list_id} was automatically deleted.\n"
+                    f"list_id: {list_id}\n"
                 )
-            _atomic_write(list_id, data)
             return (
-                f"[ ] Unchecked task {task_id}: {target['text']}\n"
+                f"[OK] Checked task {task_id}: {target['text']}\n"
                 + _format_todos(data)
             )
-
-        if action == "delete":
-            target = next(
-                (task for task in data["tasks"] if task["id"] == task_id), None
-            )
-            if target is None:
-                raise TodoStoreError(
-                    f"No task found with ID {task_id} in todo list '{list_id}'."
-                )
-            data["tasks"] = [
-                task for task in data["tasks"] if task["id"] != task_id
-            ]
-            _atomic_write(list_id, data)
-            return (
-                f"[DEL] Deleted task {task_id}: {target['text']}\n"
-                + _format_todos(data)
-            )
-
-        # clear removes tasks, not the independently addressable list itself.
-        data["tasks"] = []
-        data["next_id"] = 1
-        data["title"] = "My Tasks"
-        _atomic_write(list_id, data)
         return (
-            "[CLEAR] All tasks cleared. The todo list is now empty.\n"
+            f"[ ] Unchecked task {task_id}: {target['text']}\n"
             + _format_todos(data)
         )
+
+    if action == "delete":
+        target = next(
+            (task for task in data["tasks"] if task["id"] == task_id), None
+        )
+        if target is None:
+            raise TodoStoreError(
+                f"No task found with ID {task_id} in todo list '{list_id}'."
+            )
+        data["tasks"] = [
+            task for task in data["tasks"] if task["id"] != task_id
+        ]
+        return (
+            f"[DEL] Deleted task {task_id}: {target['text']}\n"
+            + _format_todos(data)
+        )
+
+    # clear removes tasks, not the independently addressable list itself.
+    data["tasks"] = []
+    data["next_id"] = 1
+    data["title"] = "My Tasks"
+    return (
+        "[CLEAR] All tasks cleared. The todo list is now empty.\n"
+        + _format_todos(data)
+    )
 
 
 def manage(action: str, title=None, tasks=None, task_id=None, text=None,
            list_id=None, auto_delete=None) -> str:
     """Implement ``manage_todos`` while keeping its result a plain string."""
-    legacy_list_id = None
+    global _IMPORT_NOTICE
     try:
         normalized_action = action.strip().lower() if isinstance(action, str) else ""
         if normalized_action not in _VALID_ACTIONS:
@@ -448,13 +375,23 @@ def manage(action: str, title=None, tasks=None, task_id=None, text=None,
         if normalized_action != "create":
             list_id = _validate_list_id(list_id)
 
-        legacy_list_id = _migrate_legacy()
-        if normalized_action == "create":
-            result = _create_list(title, tasks, text, retention)
-        else:
-            result = _update_list(
-                list_id, normalized_action, title, tasks, task_id, text, retention
-            )
-    except (TodoStoreError, TimeoutError, OSError) as exc:
+        with _LOCK:
+            if not _LOADED:
+                _import_disk_lists()
+            if normalized_action == "create":
+                result = _create_list(title, tasks, text, retention)
+            else:
+                result = _update_list(
+                    list_id, normalized_action, title, tasks, task_id, text, retention
+                )
+    except TodoStoreError as exc:
         result = f"[ERROR] {exc}\n"
-    return _migration_notice(result, legacy_list_id)
+
+    # The one-time import notice is reported with whichever result carried
+    # the first store access — even when that call itself was an error.
+    with _LOCK:
+        notice, _IMPORT_NOTICE = _IMPORT_NOTICE, None
+    if notice:
+        separator = "" if result.endswith("\n") else "\n"
+        result = result + separator + notice
+    return result

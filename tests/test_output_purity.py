@@ -120,7 +120,7 @@ def _run_turn(monkeypatch, payloads, tool_result="tool output",
     # The tool itself is irrelevant here — only the assistant messages
     # around it matter.
     monkeypatch.setattr(lc, "_dispatch_tool",
-                        lambda tc, voice=False: tool_result)
+                        lambda tc, voice=False, should_cancel=None: tool_result)
     # The expand/collapse preference is global state (config.json), so it is
     # pinned here — otherwise the test depends on the order the suite runs.
     monkeypatch.setattr(lc.display_state, "is_expanded", lambda: expanded)
@@ -271,7 +271,9 @@ def test_working_events_describe_real_calls_without_raw_arguments():
         "output": "42| <orion-app>", "complete": True,
     }
     assert events[1]["name"] == "shell"
-    assert events[1]["summary"] == ""
+    assert events[1]["summary"] == "timeout=30s"
+    assert events[1]["command"] == "echo secret"
+    # Arbitrary raw arguments (and unrelated values) never reach display events
     assert all("arguments" not in event for event in events)
     assert "must-not-be-copied" not in json.dumps(events)
 

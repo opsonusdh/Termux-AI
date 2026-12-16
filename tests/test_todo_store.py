@@ -1,19 +1,18 @@
-"""Isolated todo lists: generated IDs, retention, migration, concurrency.
+"""Session-local todo lists: sequential IDs, retention, import, thread safety.
 
-``manage_todos`` used to keep one global list in ``logs/todos.json``, so two
-concurrent sessions overwrote each other and ``create`` destroyed whatever
-existed before.  The store now keeps one generated ID — and one JSON file —
-per list under ``logs/todo_lists/``.  These tests pin the contract that made
-that change safe: no implicit current list, automatic deletion exactly when a
-list finishes, retention that can be changed before the final check, a
-one-time migration of the legacy file, and updates that survive genuine
-cross-process races.
+``manage_todos`` keeps its lists in this process's memory under small
+sequential IDs (1, 2, 3 …) and writes nothing to disk.  These tests pin the
+contract that keeps that safe: no implicit current list, automatic deletion
+exactly when a list finishes, retention that can be changed before the final
+check, a one-time import of lists saved by the earlier disk-based store, and
+updates that survive genuine thread races.
 """
 import json
 import os
 import re
-import subprocess
 import sys
+import threading
+import time
 
 import pytest
 
@@ -23,50 +22,54 @@ if REPO_ROOT not in sys.path:
 
 from core import todo_store  # noqa: E402
 
-# \b, not \Z: IDs are searched inside multi-line tool output.
-ID_PATTERN = re.compile(r"todo_[0-9a-f]{32}\b")
+# IDs are searched inside multi-line tool output.
+ID_LINE = re.compile(r"^list_id: ([1-9][0-9]*)$", re.MULTILINE)
 
 
 # ── fixtures ──────────────────────────────────────────────────────────────────
 
 @pytest.fixture
 def store(tmp_path, monkeypatch):
-    """Point the todo store at a private directory for this test."""
-    todo_dir = tmp_path / "todo_lists"
-    legacy = tmp_path / "todos.json"
-    monkeypatch.setattr(todo_store, "_TODO_DIR", str(todo_dir))
-    monkeypatch.setattr(todo_store, "_LEGACY_TODO_FILE", str(legacy))
+    """A private disk location (import only) and fresh RAM state per test."""
+    monkeypatch.setattr(todo_store, "_TODO_DIR", str(tmp_path / "todo_lists"))
+    monkeypatch.setattr(todo_store, "_LEGACY_TODO_FILE",
+                        str(tmp_path / "todos.json"))
+    todo_store._LISTS.clear()
+    monkeypatch.setattr(todo_store, "_NEXT_LIST_ID", 1)
+    monkeypatch.setattr(todo_store, "_LOADED", False)
+    monkeypatch.setattr(todo_store, "_IMPORT_NOTICE", None)
     return todo_store
 
 
 def _list_id(output: str) -> str:
-    match = ID_PATTERN.search(output)
-    assert match, f"no generated list_id in output:\n{output}"
-    return match.group(0)
+    match = ID_LINE.search(output)
+    assert match, f"no list_id in output:\n{output}"
+    return match.group(1)
 
 
 def _stored(store, list_id: str) -> dict:
-    with open(os.path.join(store._TODO_DIR, f"{list_id}.json"),
-              encoding="utf-8") as handle:
-        return json.load(handle)
+    return store._LISTS[list_id]
 
 
 def _exists(store, list_id: str) -> bool:
-    return os.path.exists(os.path.join(store._TODO_DIR, f"{list_id}.json"))
+    return list_id in store._LISTS
 
 
 # ── the generated-ID contract ─────────────────────────────────────────────────
 
-def test_create_returns_generated_id_and_persists(store):
-    out = store.manage("create", title="Ship", tasks=["alpha", "beta"])
-    list_id = _list_id(out)
-    assert f"list_id: {list_id}" in out
-    data = _stored(store, list_id)
-    assert data["list_id"] == list_id
+def test_create_returns_sequential_ids_and_never_writes_disk(store):
+    first = _list_id(store.manage("create", title="Ship", tasks=["alpha", "beta"]))
+    second = _list_id(store.manage("create", title="Second", tasks=["one"]))
+    assert (first, second) == ("1", "2")
+    data = _stored(store, first)
+    assert data["list_id"] == first
     assert data["title"] == "Ship"
     assert [task["text"] for task in data["tasks"]] == ["alpha", "beta"]
     # New lists default to automatic deletion once complete.
     assert data["auto_delete"] is True
+    # Nothing touched the disk: no list directory, no legacy file.
+    assert not os.path.exists(store._TODO_DIR)
+    assert not os.path.exists(store._LEGACY_TODO_FILE)
 
 
 def test_lists_are_independent(store):
@@ -96,14 +99,15 @@ def test_missing_list_id_is_an_error_without_fallback(store):
 
 
 def test_unknown_and_malformed_list_ids_are_errors(store):
-    assert "No todo list found" in store.manage(
-        "list", list_id=f"todo_{'0' * 32}")
+    assert "No todo list found" in store.manage("list", list_id="999")
     out = store.manage("list", list_id="not-an-id")
     assert out.startswith("[ERROR]") and "Invalid list_id" in out
     out = store.manage("list", list_id="../../etc/passwd")
     assert out.startswith("[ERROR]") and "Invalid list_id" in out
+    out = store.manage("list", list_id="todo_" + "a" * 32)
+    assert out.startswith("[ERROR]") and "Invalid list_id" in out
     # create refuses a caller-supplied ID rather than adopting it.
-    out = store.manage("create", list_id="todo_" + "a" * 32)
+    out = store.manage("create", list_id="3")
     assert out.startswith("[ERROR]") and "own list_id" in out
 
 
@@ -205,97 +209,96 @@ def test_task_validation_errors(store):
     assert "Unknown action" in store.manage("frobnicate", list_id=list_id)
 
 
-# ── legacy migration ─────────────────────────────────────────────────────────
+# ── the one-time import of saved disk lists ──────────────────────────────────
 
-def _write_legacy(store, payload):
-    with open(store._LEGACY_TODO_FILE, "w", encoding="utf-8") as handle:
+def _write_list_file(store, name, payload, mtime=None):
+    os.makedirs(store._TODO_DIR, exist_ok=True)
+    path = os.path.join(store._TODO_DIR, f"{name}.json")
+    with open(path, "w", encoding="utf-8") as handle:
         json.dump(payload, handle)
+    if mtime is not None:
+        os.utime(path, (mtime, mtime))
+    return path
 
 
-def test_legacy_list_migrates_once_with_retention(store):
-    _write_legacy(store, {
-        "title": "Old Global", "next_id": 3,
-        "tasks": [{"id": 1, "text": "legacy one", "done": False},
-                  {"id": 2, "text": "legacy two", "done": True}],
+def test_saved_disk_lists_are_imported_once(store):
+    old = time.time() - 7200
+    _write_list_file(store, "todo_" + "a" * 32, {
+        "title": "Older", "next_id": 2,
+        "tasks": [{"id": 1, "text": "from disk", "done": False}],
+    }, mtime=old)
+    _write_list_file(store, "todo_" + "b" * 32, {
+        "title": "Newer", "next_id": 2,
+        "tasks": [{"id": 1, "text": "second", "done": True}],
+    }, mtime=old + 60)
+
+    # Any first call performs the import; this one addresses a stale ID.
+    out = store.manage("list", list_id="42")
+    assert out.startswith("[ERROR]")
+    assert "Imported saved todo list(s)" in out
+    assert f"todo_{'a' * 32} -> 1" in out
+    assert f"todo_{'b' * 32} -> 2" in out
+
+    # The imported lists work under their new numeric IDs.
+    assert "from disk" in store.manage("list", list_id="1")
+    assert _stored(store, "2")["tasks"][0]["done"] is True
+    # The next created list continues the sequence.
+    assert _list_id(store.manage("create", tasks=["fresh"])) == "3"
+
+    # The disk files were left untouched, and nothing new was written.
+    assert os.path.exists(os.path.join(store._TODO_DIR, "todo_" + "a" * 32 + ".json"))
+    assert len(os.listdir(store._TODO_DIR)) == 2
+
+
+def test_import_happens_once_per_process(store):
+    _write_list_file(store, "todo_" + "c" * 32, {
+        "title": "Once", "tasks": [{"id": 1, "text": "x", "done": False}],
     })
-    out = store.manage("add", tasks=["x"],
-                       list_id=f"todo_{'1' * 32}")  # any action triggers it
-    assert out.startswith("[ERROR]")  # that ID does not exist…
-    # …but the migration still ran first and is reported.
-    assert "legacy_list_id:" in out
-
-    migrated = _list_id(out.split("legacy_list_id:")[1])
-    data = _stored(store, migrated)
-    assert data["title"] == "Old Global"
-    assert [task["text"] for task in data["tasks"]] == ["legacy one", "legacy two"]
-    assert data["auto_delete"] is False  # legacy data never chose deletion
-    assert not os.path.exists(store._LEGACY_TODO_FILE)
-
-    # A second call must not migrate anything again.
-    out2 = store.manage("list", list_id=migrated)
-    assert "legacy_list_id:" not in out2
+    store.manage("create", tasks=["trigger"])
+    out = store.manage("create", tasks=["again"])
+    assert "Imported saved todo list(s)" not in out
 
 
-def test_corrupt_legacy_list_is_not_migrated(store):
-    with open(store._LEGACY_TODO_FILE, "w", encoding="utf-8") as handle:
+def test_corrupt_disk_lists_are_skipped(store):
+    os.makedirs(store._TODO_DIR, exist_ok=True)
+    with open(os.path.join(store._TODO_DIR, "todo_" + "d" * 32), "w",
+              encoding="utf-8") as handle:
         handle.write("{not json")
     out = store.manage("create", tasks=["fresh"])
-    # Creation is refused while the legacy file is unreadable — the user's
-    # data is never silently abandoned, and no new list quietly appeared.
-    assert out.startswith("[ERROR]") and "corrupted" in out
-    assert not ID_PATTERN.search(out)
-    assert os.path.exists(store._LEGACY_TODO_FILE)  # left untouched
+    # Creation still works; the unreadable file is simply not imported.
+    assert "[OK] Created" in out
+    assert "Imported saved todo list(s)" not in out
 
 
-# ── real cross-process concurrency ───────────────────────────────────────────
-
-DRIVER = """import json, os, sys
-for p in (os.environ["CORE_DIR"], os.environ["ROOT_DIR"]):
-    if p not in sys.path:
-        sys.path.insert(0, p)
-import paths
-paths.TODO_DIR = os.environ["TODO_DIR"]
-paths.TODO_FILE = os.environ["LEGACY_FILE"]
-import todo_store
-kwargs = json.loads(sys.argv[2]) if len(sys.argv) > 2 else {}
-print(todo_store.manage(sys.argv[1], **kwargs))
-"""
-
-
-@pytest.fixture
-def driver(tmp_path, monkeypatch):
-    """Run store calls in fresh subprocesses against a shared directory."""
-    todo_dir = tmp_path / "todo_lists"
-    script = tmp_path / "driver.py"
-    script.write_text(DRIVER, encoding="utf-8")
-    env = dict(os.environ,
-               CORE_DIR=os.path.join(REPO_ROOT, "core"),
-               ROOT_DIR=REPO_ROOT,
-               TODO_DIR=str(todo_dir),
-               LEGACY_FILE=str(tmp_path / "todos.json"))
-
-    def run(action, kwargs=None, wait=True):
-        argv = [sys.executable, str(script), action,
-                json.dumps(kwargs or {})]
-        process = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE, text=True)
-        if not wait:
-            return process
-        out, err = process.communicate(timeout=60)
-        return out
-
-    return run
+def test_legacy_single_file_is_imported_with_retention(store):
+    with open(store._LEGACY_TODO_FILE, "w", encoding="utf-8") as handle:
+        json.dump({
+            "title": "Old Global", "next_id": 2,
+            "tasks": [{"id": 1, "text": "legacy one", "done": False}],
+        }, handle)
+    out = store.manage("create", tasks=["fresh"])
+    assert "Imported saved todo list(s)" in out
+    assert "legacy -> 1" in out
+    assert _stored(store, "1")["title"] == "Old Global"
+    # Legacy data never expressed a deletion preference, so retention is
+    # the only safe default.
+    assert _stored(store, "1")["auto_delete"] is False
 
 
-def test_concurrent_adds_across_processes(store, driver):
-    list_id = _list_id(driver("create", {"title": "Race", "tasks": ["seed"]}))
+# ── thread safety ────────────────────────────────────────────────────────────
 
-    processes = [driver("add", {"list_id": list_id, "text": f"task {n}"},
-                        wait=False)
-                 for n in range(6)]
-    for process in processes:
-        out, _err = process.communicate(timeout=60)
-        assert "ERROR" not in out, out
+def test_concurrent_adds_across_threads(store):
+    list_id = _list_id(store.manage("create", title="Race", tasks=["seed"]))
+
+    def add(number):
+        out = store.manage("add", list_id=list_id, text=f"task {number}")
+        assert "ERROR" not in out
+
+    threads = [threading.Thread(target=add, args=(n,)) for n in range(6)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
 
     data = _stored(store, list_id)
     texts = [task["text"] for task in data["tasks"]]
@@ -304,21 +307,23 @@ def test_concurrent_adds_across_processes(store, driver):
     assert data["next_id"] == 8  # no ID was handed out twice
 
 
-def test_concurrent_final_check_is_atomic(store, driver):
-    list_id = _list_id(driver("create", {"tasks": ["last one"]}))
+def test_concurrent_creates_get_distinct_ids(store):
+    ids: list[str] = []
+    lock = threading.Lock()
 
-    processes = [driver("check", {"list_id": list_id, "task_id": 1},
-                        wait=False) for _ in range(2)]
-    outputs = [process.communicate(timeout=60)[0] for process in processes]
+    def create():
+        out = store.manage("create", tasks=["t"])
+        got = _list_id(out)
+        with lock:
+            ids.append(got)
 
-    # The confirmation sentence ("was automatically deleted") only appears in
-    # a winning result; the loser's error mentions deletion too, so match it
-    # exactly — otherwise the race could look like two winners.
-    deleted = [out for out in outputs if "was automatically deleted." in out]
-    errors = [out for out in outputs if out.startswith("[ERROR]")]
-    assert len(deleted) == 1, outputs
-    assert len(errors) == 1, outputs
-    assert not _exists(store, list_id)
+    threads = [threading.Thread(target=create) for _ in range(5)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+
+    assert sorted(ids, key=int) == ["1", "2", "3", "4", "5"]
 
 
 # ── schema and dispatch wiring ───────────────────────────────────────────────
@@ -329,6 +334,7 @@ def test_schema_advertises_list_id_and_auto_delete():
                   if tool["function"]["name"] == "manage_todos")
     properties = schema["parameters"]["properties"]
     assert "list_id" in properties and "auto_delete" in properties
+    assert properties["list_id"]["type"] == "integer"
     assert schema["parameters"]["required"] == ["action"]
     import inspect
     parameters = inspect.signature(tools.manage_todos).parameters
@@ -348,6 +354,15 @@ def test_dispatch_passes_new_arguments(store, monkeypatch):
 
     out = call("create", title="Via dispatch", tasks=["only"])
     list_id = _list_id(out)
-    out = call("check", list_id=list_id, task_id=1)
+    # Providers commonly decode the bare numeric ID as a JSON integer.
+    out = call("list", list_id=int(list_id))
+    assert "Via dispatch" in out
+    out = call("check", list_id=int(list_id), task_id=1)
     assert "automatically deleted" in out
     assert not _exists(store, list_id)
+
+
+def test_boolean_list_ids_are_not_accepted_as_numbers(store):
+    _list_id(store.manage("create", tasks=["one"]))
+    out = store.manage("list", list_id=True)
+    assert out.startswith("[ERROR]") and "Invalid list_id" in out

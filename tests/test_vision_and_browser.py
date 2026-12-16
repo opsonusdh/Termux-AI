@@ -655,6 +655,45 @@ class TestBrowserHelpers:
         tools._prune_screenshots()
         assert (shots / "only.jpg").exists()
 
+    def test_pruning_protects_pending_and_cached_images(self, tmp_path, monkeypatch):
+        shots = tmp_path / "shots"
+        shots.mkdir()
+        monkeypatch.setattr(tools, "_SCREENSHOT_DIR", str(shots))
+        monkeypatch.setattr(tools, "_SCREENSHOT_KEEP", 2)
+        paths = []
+        for index in range(6):
+            path = shots / f"shot_{index}.jpg"
+            path.write_bytes(b"\xff\xd8\xff")
+            os.utime(path, (1000 + index, 1000 + index))
+            paths.append(str(path))
+        monkeypatch.setattr(
+            tools, "_IMAGE_ATTACHMENTS", [{"path": paths[0], "label": "pending"}])
+        monkeypatch.setattr(
+            tools, "_IMAGE_DATA_URI_CACHE", {paths[1]: (1001, "cached")})
+
+        tools._prune_screenshots()
+
+        assert not os.path.exists(paths[2])
+        assert not os.path.exists(paths[3])
+        for index in (0, 1, 4, 5):
+            assert os.path.exists(paths[index])
+
+    def test_screenshot_names_do_not_collide_within_one_second(
+            self, tmp_path, monkeypatch):
+        monkeypatch.setattr(tools, "_SCREENSHOT_DIR", str(tmp_path))
+        monkeypatch.setattr(tools, "_IMAGE_ATTACHMENTS", [])
+        monkeypatch.setattr(tools, "_IMAGE_DATA_URI_CACHE", {})
+        raw = base64.b64encode(b"\xff\xd8\xffnot-a-full-jpeg").decode()
+        monkeypatch.setattr(
+            tools, "_send_cdp",
+            lambda *_args, **_kwargs: {"result": {"data": raw}},
+        )
+        session = {"ws": object(), "msg_id": 1}
+        first = tools._browser_screenshot(session, label="same")
+        second = tools._browser_screenshot(session, label="same")
+        assert first != second
+        assert os.path.isfile(first) and os.path.isfile(second)
+
     def test_pruning_a_missing_directory_does_not_raise(self, tmp_path,
                                                         monkeypatch):
         monkeypatch.setattr(tools, "_SCREENSHOT_DIR",

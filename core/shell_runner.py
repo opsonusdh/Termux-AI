@@ -770,6 +770,7 @@ class ShellResult:
     stderr: str = ""
     returncode: int | None = None
     timed_out: bool = False
+    cancelled: bool = False
     #: True when one stage of the chain hit its own ``timeout`` budget.  This is
     #: detected even when the chain's exit status hides it (``a || b``,
     #: ``a ; b``, ``a | b`` all swallow the 124 of a timing-out stage).
@@ -847,11 +848,21 @@ def compute_budget(
     return None, False
 
 
+def _cancel_requested(should_cancel) -> bool:
+    if should_cancel is None:
+        return False
+    if callable(should_cancel):
+        return bool(should_cancel())
+    is_set = getattr(should_cancel, "is_set", None)
+    return bool(is_set()) if callable(is_set) else False
+
+
 def run(
     cmd: str,
     timeout: int = DEFAULT_STAGE_TIMEOUT,
     cwd: str | None = None,
     total_timeout: int | None = None,
+    should_cancel=None,
 ) -> ShellResult:
     """Run *cmd* with a per-stage timeout and guaranteed tree termination.
 
@@ -860,6 +871,8 @@ def run(
     the number of stages, so a long chain can never outrun it.
     """
     started = time.monotonic()
+    if _cancel_requested(should_cancel):
+        return ShellResult(cancelled=True, duration=0.0, command=cmd)
 
     try:
         timeout = int(timeout)
@@ -921,17 +934,44 @@ def run(
     t_out.start()
     t_err.start()
 
+    cancel_state = {"cancelled": False, "killed": 0}
+    kill_lock = threading.Lock()
+    kill_state = {"done": False}
+
+    def _kill_once() -> int:
+        with kill_lock:
+            if kill_state["done"] or proc.poll() is not None:
+                return 0
+            kill_state["done"] = True
+            return kill_tree(proc.pid)
+
+    t_cancel = None
+    if should_cancel is not None:
+        def _watch_cancel():
+            while proc.poll() is None:
+                if _cancel_requested(should_cancel):
+                    cancel_state["cancelled"] = True
+                    cancel_state["killed"] += _kill_once()
+                    return
+                time.sleep(0.05)
+        t_cancel = threading.Thread(target=_watch_cancel, daemon=True)
+        t_cancel.start()
+
     timed_out = False
     killed = 0
     try:
         proc.wait(timeout=budget)
     except subprocess.TimeoutExpired:
         timed_out = True
-        killed = kill_tree(proc.pid)
+        killed = _kill_once()
         try:
             proc.wait(timeout=KILL_GRACE_SECONDS)
         except subprocess.TimeoutExpired:
             pass
+
+    if t_cancel is not None:
+        t_cancel.join(timeout=1.0)
+    killed += cancel_state["killed"]
 
     # Drain whatever is left.  The readers are daemon threads, so a pipe that
     # is still held open by a stray process can never block the caller.
@@ -964,6 +1004,7 @@ def run(
         stderr=stderr,
         returncode=proc.returncode,
         timed_out=timed_out,
+        cancelled=cancel_state["cancelled"],
         stage_timed_out=(proc.returncode == TIMEOUT_EXIT_CODE),
         duration=time.monotonic() - started,
         stages=stage_count,
@@ -983,6 +1024,9 @@ def describe(result: ShellResult, timeout: int) -> str:
     output = result.stdout
     if result.stderr:
         output += f"\n[STDERR]\n{result.stderr}"
+
+    if result.cancelled:
+        output += "\n[STOPPED] The command was cancelled and its process tree was terminated."
 
     if result.timed_out:
         budget = int(result.budget) if result.budget else int(result.duration)

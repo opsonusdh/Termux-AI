@@ -481,7 +481,7 @@ def _run_startup_voice_case(monkeypatch, tmp_path, autolisten, speak_on):
     ai_calls = []
     spoken = []
 
-    def fake_ask_ai(prompt, history=None, voice=False):
+    def fake_ask_ai(prompt, history=None, voice=False, on_delta=None):
         ai_calls.append((prompt, history, voice))
         return "Hello, Sir."
 

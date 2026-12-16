@@ -46,6 +46,53 @@ def _public_working_events(value) -> list[dict]:
     return events
 
 
+def _public_activity_items(value) -> list[dict]:
+    """Normalize the ordered live-activity timeline for one assistant turn.
+
+    Items keep their chronological kind — ``thinking`` (native reasoning),
+    ``working`` (mid-turn narration) or ``tool`` (a real call plus its
+    output) — so the browser can render one interleaved "Working…" blob
+    instead of the old grouped reasoning/trace/tool blocks.  Malformed
+    entries are dropped; tool items never carry raw arguments.
+    """
+    if not isinstance(value, list):
+        return []
+    items = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("kind") or "").strip()
+        if kind in {"thinking", "working"}:
+            text = str(item.get("text") or "")
+            if not text.strip():
+                continue
+            items.append({
+                "kind": kind,
+                "text": text,
+                "model": str(item.get("model") or ""),
+            })
+        elif kind == "tool":
+            name = str(item.get("name") or "").strip()
+            if not name:
+                continue
+            normalized = {
+                "kind": "tool",
+                "name": name,
+                "summary": str(item.get("summary") or ""),
+                "output": str(item.get("output") or ""),
+                "complete": item.get("complete") is not False,
+            }
+            if name == "shell" and item.get("command") is not None:
+                normalized["command"] = str(item.get("command") or "")
+            elif name == "find_replace":
+                if item.get("find") is not None:
+                    normalized["find"] = str(item.get("find") or "")
+                if item.get("replace") is not None:
+                    normalized["replace"] = str(item.get("replace") or "")
+            items.append(normalized)
+    return items
+
+
 class SessionNotFoundError(KeyError):
     """Raised when a caller refers to a conversation that does not exist."""
 
@@ -218,6 +265,7 @@ class SessionStore:
             "reasoning": str(message.get("reasoning") or ""),
             "working_trace": str(message.get("working_trace") or ""),
             "working_events": _public_working_events(message.get("working_events")),
+            "activity_items": _public_activity_items(message.get("activity_items")),
             "provider": str(message.get("provider") or ""),
             "model": str(message.get("model") or ""),
             "created_at": _timestamp(message.get("created_at"), fallback),
@@ -242,7 +290,9 @@ class SessionStore:
             self._public_message(message, index, updated_at)
             for index, message in enumerate(internal, 1)
             if message.get("role") in {"user", "assistant", "status"}
-            and (str(message.get("content") or "").strip() or normalize_attachments(message.get("attachments")))
+            and (str(message.get("content") or "").strip()
+                 or normalize_attachments(message.get("attachments"))
+                 or _public_activity_items(message.get("activity_items")))
         ]
         preview = messages[-1]["content"] if messages else str(data.get("summary") or "")
         if not preview and messages and messages[-1]["attachments"]:
@@ -400,12 +450,13 @@ class SessionStore:
         self,
         session_id: str,
         role: str,
-        content: str,
+        content: str | None = None,
         *,
         reasoning: str = "",
         reasoning_details=None,
         working_trace: str = "",
         working_events=None,
+        activity_items=None,
         attachments=None,
         provider: str = "",
         model: str = "",
@@ -415,7 +466,7 @@ class SessionStore:
             raise ValueError("role must be 'user', 'assistant', or 'status'")
         text = str(content or "")
         references = normalize_attachments(attachments)
-        if not text.strip() and not references:
+        if not text.strip() and not references and content is not None:
             raise ValueError("message content cannot be blank")
         with _STORE_LOCK:
             canonical = _safe_id(session_id)
@@ -433,6 +484,7 @@ class SessionStore:
                 "reasoning": str(reasoning or ""),
                 "working_trace": str(working_trace or ""),
                 "working_events": _public_working_events(working_events),
+                "activity_items": _public_activity_items(activity_items),
                 "attachments": references,
                 "provider": str(provider or ""),
                 "model": str(model or ""),
@@ -462,6 +514,31 @@ class SessionStore:
             record["token_estimate"] = len(json.dumps(record, ensure_ascii=False)) // 4
             self._write(path, record)
             return self._public_message(message, len(messages), timestamp)
+
+    def attach_activity(self, session_id: str, message_id, activity_items=None) -> dict | None:
+        """Attach a partial activity timeline to an existing message.
+
+        Used when a turn is stopped or errors after its status line was
+        already saved: the trace gathered so far is kept on that message
+        instead of vanishing.  Returns the updated public message, or
+        ``None`` when the session/message is gone.
+        """
+        items = _public_activity_items(activity_items)
+        if not items:
+            return None
+        with _STORE_LOCK:
+            canonical = _safe_id(session_id)
+            path, record = self._read(canonical)
+            messages = self._migrate(record)
+            for index, message in enumerate(messages):
+                if str(message.get("id")) == str(message_id):
+                    message["activity_items"] = items
+                    record["token_estimate"] = (
+                        len(json.dumps(record, ensure_ascii=False)) // 4)
+                    self._write(path, record)
+                    return self._public_message(
+                        message, index + 1, message.get("created_at") or "")
+            return None
 
     def delete_session(self, session_id: str) -> None:
         with _STORE_LOCK:

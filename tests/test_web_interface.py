@@ -235,6 +235,7 @@ def test_bootstrap_settings_are_allowlisted_and_merge_updates(client, config_sta
         "show_details": False,
         "autonomous": "off",
         "upload_cap_bytes": 10 * 1024 * 1024,
+        "history_max_entries": 1000,
     }
     assert payload["settings"]["speech"]["mode"] == "auto"
     assert payload["settings"]["speech"]["label"] == "HeyGen Voice 1 Turbo"
@@ -869,6 +870,14 @@ def test_slash_session_new_is_idempotent_and_resume_uses_same_store(client):
     assert reused.status_code == 200
     assert reused.get_json()["session"]["id"] == first["id"]
     client.post(f"/api/sessions/{first['id']}/messages", json={"message": "Persist me"})
+    # Turns now run eagerly on a producer thread; wait for this one to
+    # drain before running a command (which is correctly busy-guarded).
+    import time as _time
+
+    for _ in range(100):
+        if first["id"] not in client.get("/api/activity").get_json()["active_sessions"]:
+            break
+        _time.sleep(0.05)
     fresh = client.post(f"/api/sessions/{first['id']}/command", json={"command": "/session new"})
     second = fresh.get_json()["session"]
     assert second["id"] != first["id"]
@@ -1156,7 +1165,26 @@ def test_agent_auto_runner_is_shared(monkeypatch):
 
 
 
-def test_activity_and_cancel_suppress_a_queued_reply(client, app):
+def test_activity_and_cancel_suppress_a_queued_reply(client, app, monkeypatch):
+    # Turns now start eagerly on their own producer thread (so a reload
+    # cannot lose a reply), which means an instant runner can finish
+    # before this assertion runs.  Gate the runner so the queued state
+    # is observable deterministically, exactly as a real provider behaves.
+    import threading
+
+    gate = threading.Event()
+    calls = []
+
+    class GatedRunner(FakeRunner):
+        def stream(self, prompt, history, mode):
+            calls.append({"prompt": prompt, "history": history, "mode": mode})
+            assert gate.wait(5)
+            yield {"type": "status", "status": "thinking"}
+            yield {"type": "reply", "content": "should be suppressed",
+                   "metadata": {"state": "complete"}}
+
+    gated = GatedRunner()
+    monkeypatch.setattr(app.config["CHAT_RUNNER"], "stream", gated.stream)
     session = new_session(client)
     response = client.post(
         f"/api/sessions/{session['id']}/messages",
@@ -1173,10 +1201,13 @@ def test_activity_and_cancel_suppress_a_queued_reply(client, app):
     assert cancelled.get_json()["status"] == "stopping"
     assert cancelled.get_json()["message"]["role"] == "status"
     assert cancelled.get_json()["message"]["content"] == "Stopped by user"
+    gate.set()  # let any queued producer observe the cancel boundary
     streamed = events(response)
     assert [event["type"] for event in streamed] == ["status", "cancelled"]
     assert streamed[-1]["message"]["content"] == "Stopped by user"
-    assert app.config["FAKE_RUNNER"].calls == []
+    # The eager producer may have entered the gated runner before the
+    # cancel landed; its late reply must be suppressed either way.
+    assert [m["role"] for m in app.config["SESSION_STORE"].get_session(session["id"])["messages"]] == ["user", "status"]
     response.close()
 
     assert client.get("/api/activity").get_json()["active_sessions"] == []
@@ -1299,6 +1330,84 @@ def test_activity_session_and_atom_static_contract(client):
     assert 'send.querySelector("use").setAttribute("href", generating ? "#i-stop" : "#i-send")' in app_js
     assert "setTimeout(() => notification.close(), 8000)" in app_js
     assert 'matches(":popover-open")' in app_js
+
+
+def test_session_library_page_contract(client):
+    """Clicking 'Session library' routes to a dedicated /sessions page where
+    every session can be renamed or deleted; the sidebar list itself stays
+    open-only.  Direct GET /sessions serves the same app shell."""
+    html = client.get("/").get_data(as_text=True)
+    assert 'id="session-library-toggle"' in html
+    assert 'id="session-library-page"' in html
+    assert 'id="library-session-list"' in html
+    assert 'id="delete-description"' in html
+    # The toggle is a route into the page, not an inline list toggle.
+    assert 'aria-controls="session-library-page"' in html
+    assert 'aria-expanded' not in html.split('id="session-library-toggle"')[1].split(">")[0]
+
+    library = client.get("/sessions")
+    assert library.status_code == 200
+    assert 'id="session-library-page"' in library.get_data(as_text=True)
+
+    components = client.get("/static/js/components.js").get_data(as_text=True)
+    assert 'session-open' in components
+    # Manageable rows (library page only) carry labelled Rename/Delete
+    # buttons next to the open button — nothing nested.
+    assert 'manageable' in components
+    assert '"Rename"' in components
+    assert '"Delete"' in components
+    assert 'dataset.action = "rename"' in components
+    assert 'dataset.action = "delete"' in components
+    assert 'node("button", "session-item")' not in components
+
+    app_js = client.get("/static/app.js").get_data(as_text=True)
+    assert "#openLibrary" in app_js
+    assert "#renderLibrary" in app_js
+    assert '"/sessions"' in app_js
+    assert "#openRename(sessionId" in app_js
+    assert "#confirmDelete(sessionId" in app_js
+    assert "#pendingRenameId" in app_js
+    # Sidebar click handler must NOT route rename/delete anymore.
+    sidebar_block = app_js.split('el["session-list"]', 1)[1].split("});", 1)[0]
+    assert "rename" not in sidebar_block
+    assert "delete" not in sidebar_block
+
+    styles = client.get("/static/styles.css").get_data(as_text=True)
+    assert ".session-open" in styles
+    assert ".session-library-page" in styles
+    assert ".library-session-list" in styles
+
+
+def test_session_open_loading_state_contract(client):
+    """Opening a saved session shows the atom loading state at click time:
+    the transcript is swapped for the moving atom + label while the
+    history fetch is in flight, and restored in the finally block."""
+    html = client.get("/").get_data(as_text=True)
+    assert 'id="session-open-loading"' in html
+    assert 'id="session-loading-label"' in html
+    assert 'class="atom-logo session-loading-atom"' in html
+    assert 'role="status"' in html.split('id="session-open-loading"')[1].split(">")[0]
+
+    app_js = client.get("/static/app.js").get_data(as_text=True)
+    assert "#showSessionLoading(sessionId)" in app_js
+    assert "#hideSessionLoading(revision)" in app_js
+    assert '#openingRevision' in app_js
+    assert 'this.#elements["session-open-loading"].hidden = false' in app_js
+    assert 'this.#elements.transcript.hidden = true' in app_js
+    assert 'Loading ${title}…' in app_js
+    assert 'setAttribute("aria-busy", "true")' in app_js
+    # Shown before the await; hidden in finally so errors also restore.
+    show_at = app_js.index("const loadingRevision = provided ? null : this.#showSessionLoading(sessionId);")
+    await_at = app_js.index("await api(`/api/sessions/${encodeURIComponent(sessionId)}`)", show_at)
+    hide_at = app_js.index("this.#hideSessionLoading(loadingRevision);", await_at)
+    assert show_at < await_at < hide_at
+    assert "finally {" in app_js[await_at:hide_at + 60]
+
+    styles = client.get("/static/styles.css").get_data(as_text=True)
+    assert ".session-open-loading" in styles
+    assert ".session-loading-label" in styles
+    assert ".session-item[data-opening=\"true\"]" in styles
+    assert ".app-shell .session-open-loading .atom-orbit-a" in styles
 
 
 def test_draft_commands_do_not_create_a_session_record(client, app):

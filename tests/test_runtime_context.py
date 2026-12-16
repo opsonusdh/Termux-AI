@@ -76,7 +76,8 @@ def test_the_block_does_not_list_the_imported_skills(monkeypatch):
 def test_every_request_carries_the_runtime_context(caller, monkeypatch):
     captured = {}
 
-    def _capture(prompt, history, voice, system_content, model_slots):
+    def _capture(prompt, history, voice, system_content, model_slots,
+                 on_delta=None):
         captured["system"] = system_content
         return "ok"
 
@@ -100,7 +101,8 @@ def test_agent_addendum_is_loaded_from_markdown():
 def test_only_agent_requests_include_the_agent_addendum(monkeypatch):
     captured = {}
 
-    def _capture(prompt, history, voice, system_content, model_slots):
+    def _capture(prompt, history, voice, system_content, model_slots,
+                 on_delta=None):
         captured[prompt] = system_content
         return "ok"
 

@@ -56,11 +56,18 @@ DEFAULT_CONFIG: dict = {
     "show_details": False,
     "autonomous":  False,
     "notify":      True,
+    # Terminal CLI history cap: how many entries data/cli_history keeps.
+    # 0 keeps everything.  /histcap changes this shared setting.
+    "cli_history_max_entries": 1000,
     # Oversized tool results go to disk instead of into the context window.
     # The threshold is in tokens (roughly 4 characters each); 4000 tokens is
     # about 16 KB, so an ordinary command still arrives whole.
     "spill_trigger_tokens": 4000,
     "spill_enabled":        True,
+    # Spill directories are pruned oldest-first by age and total footprint;
+    # either zero disables the corresponding rule.
+    "spill_retention_days": 7,
+    "spill_max_mb": 100,
     # Maximum size of each file accepted from a remote browser.  The
     # /uploadcap command changes this shared setting for both interfaces.
     "browser_upload_max_bytes": 10 * 1024 * 1024,
@@ -195,3 +202,44 @@ def configure_browser_upload_limit(argument: str) -> tuple[dict, str]:
     size = parse_browser_upload_limit(word)
     stored = save_config(browser_upload_max_bytes=size)
     return stored, f"Remote browser upload limit is now {format_byte_size(size)} per file."
+
+
+_MAX_HISTORY_ENTRIES = 100_000
+
+
+def history_limit_entries(config: dict | None = None) -> int:
+    """Return the CLI-history cap in entries; 0 keeps everything."""
+    current = load_config() if config is None else config
+    value = current.get(
+        "cli_history_max_entries", DEFAULT_CONFIG["cli_history_max_entries"],
+    )
+    if type(value) is not int:
+        value = DEFAULT_CONFIG["cli_history_max_entries"]
+    return min(_MAX_HISTORY_ENTRIES, max(0, value))
+
+
+def parse_history_limit(value) -> int:
+    """Parse a non-negative /histcap integer; 0 keeps everything."""
+    word = str(value or "").strip()
+    if not word.isdigit():
+        raise ValueError("Use a non-negative whole number of history entries")
+    limit = int(word)
+    if limit > _MAX_HISTORY_ENTRIES:
+        raise ValueError(f"History cap must be between 0 and {_MAX_HISTORY_ENTRIES}")
+    return limit
+
+
+def format_history_limit(limit: int) -> str:
+    """Describe the history cap without hiding the unlimited case."""
+    return "unlimited" if limit == 0 else f"{limit} entries"
+
+
+def configure_history_limit(argument: str) -> tuple[dict, str]:
+    """Shared /histcap executor for terminal and browser."""
+    word = str(argument or "").strip()
+    if word.casefold() in {"", "status"}:
+        limit = history_limit_entries()
+        return load_config(), f"CLI history limit: {format_history_limit(limit)}."
+    limit = parse_history_limit(word)
+    stored = save_config(cli_history_max_entries=limit)
+    return stored, f"CLI history limit is now {format_history_limit(limit)}."

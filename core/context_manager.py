@@ -121,6 +121,8 @@ TARGET_SUBCHUNK_CHARS = 12_000 # target size per subchunk
 COMPRESSION_STAGES   = ["short", "micro", "oneline"]
 STAGE_CHAR_LIMITS    = {"short": 800, "micro": 300, "oneline": 120}
 SUMMARIZER_MODEL     = "gemini-2.5-flash-lite"
+DEFAULT_CHUNK_PAGE_SIZE = 20
+MAX_CHUNK_PAGE_SIZE = 50
 
 # ── In-memory state ────────────────────────────────────────────────────────
 # _parent_ids     : ordered list of parent integer IDs (stable, monotone)
@@ -686,43 +688,58 @@ def retrieve_chunk(chunk_id) -> str:
     return json.dumps(entry, ensure_ascii=False, indent=2)
 
 
-def list_chunks() -> str:
-    """
-    Return a JSON list of all parent chunk IDs with their one-line summaries
-    (or a first-message snippet if not yet summarised).  Includes a 'split'
-    flag and subchunk count for parents that were split.
-    """
+def list_chunks(page: int = 1, page_size: int = DEFAULT_CHUNK_PAGE_SIZE) -> str:
+    """Return one newest-first page of parent chunk summaries."""
+    try:
+        page = max(1, int(page))
+    except (TypeError, ValueError):
+        page = 1
+    try:
+        page_size = int(page_size)
+    except (TypeError, ValueError):
+        page_size = DEFAULT_CHUNK_PAGE_SIZE
+    page_size = max(1, min(page_size, MAX_CHUNK_PAGE_SIZE))
+
     with _lock:
         parent_ids = list(_parent_ids)
-        summaries  = dict(_summaries)
-        index      = dict(_chunk_index)
+        summaries = dict(_summaries)
+        index = dict(_chunk_index)
 
+    parent_ids.sort(reverse=True)
+    total_chunks = len(parent_ids)
+    total_pages = (total_chunks + page_size - 1) // page_size
+    start = (page - 1) * page_size
     result = []
-    for pid in parent_ids:
-        entry     = index.get(pid, {})
-        is_split  = "subchunks" in entry
-        oneline   = summaries.get(pid, {}).get("oneline", "")
-
+    for pid in parent_ids[start:start + page_size]:
+        entry = index.get(pid, {})
+        is_split = "subchunks" in entry
+        oneline = summaries.get(pid, {}).get("oneline", "")
         if not oneline:
             if is_split:
                 first_sc = index.get(entry["subchunks"][0], {})
                 first_user = next(
                     (m["content"] for m in first_sc.get("messages", [])
-                     if m.get("role") == "user"), ""
-                )
+                     if m.get("role") == "user"), "")
             else:
                 first_user = next(
                     (m["content"] for m in entry.get("messages", [])
-                     if m.get("role") == "user"), ""
-                )
+                     if m.get("role") == "user"), "")
             oneline = first_user[:80]
-
         rec = {"id": pid, "ts": entry.get("ts", ""), "oneline": oneline}
         if is_split:
             rec["subchunks"] = entry["subchunks"]
         result.append(rec)
 
-    return json.dumps(result, ensure_ascii=False, indent=2)
+    has_older = page < total_pages
+    return json.dumps({
+        "chunks": result,
+        "page": page,
+        "page_size": page_size,
+        "total_chunks": total_chunks,
+        "total_pages": total_pages,
+        "has_older": has_older,
+        "next_older_page": page + 1 if has_older else None,
+    }, ensure_ascii=False, indent=2)
 
 
 # ══════════════════════════════════════════════════════════════════════════

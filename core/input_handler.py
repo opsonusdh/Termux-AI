@@ -19,6 +19,7 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 import paths
+from core import app_config
 from core.renderer import GRAY, CYAN, YELLOW, RESET
 import core.display_state as display_state
 
@@ -27,6 +28,77 @@ os.makedirs(paths.DATA_DIR, exist_ok=True)
 os.makedirs(paths.WORKSPACE_DIR, exist_ok=True)
 
 HISTORY_FILE = os.path.join(paths.DATA_DIR, "cli_history")
+
+
+def _history_limit() -> int:
+    """Return the configured history cap (0 means unlimited)."""
+    return app_config.history_limit_entries()
+
+
+def _split_history_blocks(text: str) -> list[str]:
+    """Split prompt_toolkit or readline history without rewriting entries."""
+    if any(line.startswith("+") for line in text.splitlines()):
+        blocks, current = [], []
+        for line in text.splitlines(keepends=True):
+            if line.startswith("#") and any(item.startswith("+") for item in current):
+                blocks.append("".join(current))
+                current = [line]
+            else:
+                current.append(line)
+        if any(item.startswith("+") for item in current):
+            blocks.append("".join(current))
+        return blocks
+
+    blocks, current = [], []
+    for line in text.splitlines(keepends=True):
+        current.append(line)
+        if line.rstrip("\r\n").endswith("\\"):
+            continue
+        blocks.append("".join(current))
+        current = []
+    if current:
+        blocks.append("".join(current))
+    return [block for block in blocks if block.strip()]
+
+
+def trim_history_file(path: str | None = None, limit: int | None = None) -> tuple[int, int]:
+    """Keep the newest history blocks byte-for-byte; return (kept, removed)."""
+    target = path or HISTORY_FILE
+    cap = _history_limit() if limit is None else limit
+    if cap <= 0 or not os.path.isfile(target):
+        return 0, 0
+    try:
+        with open(target, "r", encoding="utf-8") as handle:
+            text = handle.read()
+    except OSError:
+        return 0, 0
+    blocks = _split_history_blocks(text)
+    if len(blocks) <= cap:
+        return len(blocks), 0
+    kept = blocks[-cap:]
+    removed = len(blocks) - len(kept)
+    temporary = f"{target}.tmp"
+    with open(temporary, "w", encoding="utf-8") as handle:
+        handle.write("".join(kept))
+    os.replace(temporary, target)
+    return len(kept), removed
+
+
+def apply_history_limit_command(argument: str) -> tuple[dict, str]:
+    """Apply /histcap immediately to config, the file, and readline."""
+    stored, message = app_config.configure_history_limit(argument)
+    limit = app_config.history_limit_entries(stored)
+    _kept, removed = trim_history_file(limit=limit)
+    if _HAS_READLINE:
+        readline.set_history_length(limit if limit > 0 else -1)
+    if removed:
+        message += f" Removed {removed} older entries."
+    return stored, message
+
+
+# Trim once on startup before either history backend reads the file.
+trim_history_file()
+
 
 # Check for prompt_toolkit
 _HAS_PROMPT_TOOLKIT = False
@@ -148,6 +220,7 @@ if not _HAS_PROMPT_TOOLKIT:
     try:
         import readline
         _HAS_READLINE = True
+        trim_history_file()
         try:
             readline.read_history_file(HISTORY_FILE)
         except (FileNotFoundError, IOError):
@@ -329,6 +402,12 @@ def get_interactive_input(prompt_str: str = "\nYOU > ", prefill: str = "") -> st
             raw_input = input(prompt_str)
     else:
         raw_input = _fallback_multiline_input(prompt_str, prefill=prefill)
+
+    limit = _history_limit()
+    if limit > 0:
+        trim_history_file(limit=limit)
+        if _HAS_READLINE and not _HAS_PROMPT_TOOLKIT:
+            readline.set_history_length(limit)
 
     cleaned = raw_input.strip()
     if not cleaned:

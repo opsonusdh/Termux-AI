@@ -15,6 +15,7 @@ import requests
 import threading
 import subprocess
 import base64
+from types import SimpleNamespace
 from pathlib import Path
 from openai import OpenAI
 from urllib.parse import urljoin, urlparse
@@ -1825,10 +1826,28 @@ TOOLS_DESCRIPTION = [
         "type": "function",
         "function": {
             "name": "list_chunks",
-            "description": "List all stored conversation chunks with their IDs and one-line summaries.",
+            "description": (
+                "List one page of stored conversation chunk summaries, newest first. "
+                "Page 1 contains the latest chunks; larger page numbers contain older "
+                "chunks. Use next_older_page from the result to continue browsing."
+            ),
             "parameters": {
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "page": {
+                        "type": "integer",
+                        "description": "1-based page number. Default 1 (the newest chunks).",
+                        "default": 1,
+                        "minimum": 1
+                    },
+                    "page_size": {
+                        "type": "integer",
+                        "description": "Chunks per page. Default 20; maximum 50.",
+                        "default": 20,
+                        "minimum": 1,
+                        "maximum": 50
+                    }
+                },
                 "required": []
             }
         }
@@ -2258,9 +2277,9 @@ TOOLS_DESCRIPTION = [
                         "description": "Single task text (alternative to 'tasks' for 'add' action).",
                     },
                     "list_id": {
-                        "type": "string",
+                        "type": "integer",
                         "description": (
-                            "ID of the todo list, as returned by 'create'. Required for "
+                            "Numeric ID of the todo list, as returned by 'create'. Required for "
                             "every action except 'create'; there is no implicit shared list."
                         ),
                     },
@@ -4980,7 +4999,18 @@ def _prune_screenshots() -> None:
         entries.sort(key=os.path.getmtime)
     except OSError:
         return
+    with _IMAGE_ATTACHMENT_LOCK:
+        protected = {
+            os.path.normcase(os.path.abspath(item.get("path", "")))
+            for item in _IMAGE_ATTACHMENTS if item.get("path")
+        }
+        protected.update(
+            os.path.normcase(os.path.abspath(path))
+            for path in _IMAGE_DATA_URI_CACHE
+        )
     for stale in entries[:len(entries) - _SCREENSHOT_KEEP]:
+        if os.path.normcase(os.path.abspath(stale)) in protected:
+            continue
         try:
             os.remove(stale)
         except OSError:
@@ -5010,7 +5040,7 @@ def _browser_screenshot(session: dict, label: str = "screenshot") -> str | None:
     os.makedirs(_SCREENSHOT_DIR, exist_ok=True)
     safe_label = "".join(c for c in (label or "screenshot") if c.isalnum()
                          or c in "-_") or "screenshot"
-    name = f"{safe_label}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    name = f"{safe_label}_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{time.time_ns()}"
     path = os.path.join(_SCREENSHOT_DIR, name + ".jpg")
     _prune_screenshots()
 
@@ -5834,6 +5864,7 @@ def delegate_subtask(
     available_tools: list[str] | None = None,
     tool_call_iterations: int = 5,
     system_prompt: str | None = None,
+    on_delta=None,
 ) -> str:
     """Delegate a subtask to a sub-AI, routed by intelligence level.
 
@@ -5883,7 +5914,7 @@ def delegate_subtask(
     if context and context.strip():
         user_message += f"\n\n## Context\n{context.strip()}"
 
-    from llm_client import API_KEYS, _sanitize_messages_for_provider
+    from llm_client import API_KEYS, _sanitize_messages_for_provider, _create_completion
 
     # Build the rotation: every model of the requested tier first, then the
     # tiers below it (degrade).  The ladder never climbs — a "medium" request
@@ -6056,10 +6087,12 @@ def delegate_subtask(
             # The account may not be able to afford the registered output
             # ceiling (OpenRouter checks the requested budget against the
             # balance).  Halve it and retry the very same route before giving
-            # up on the model.
+            # up on the model.  The shared helper streams when on_delta is
+            # given and falls back to buffered otherwise.
             while True:
                 try:
-                    resp = client.chat.completions.with_raw_response.create(**create_kwargs)
+                    msg_dict, finish_reason, raw_json = _create_completion(
+                        client, create_kwargs, on_delta)
                     break
                 except Exception as exc:
                     if not (
@@ -6085,21 +6118,27 @@ def delegate_subtask(
                         create_kwargs["tool_choice"] = "auto"
                     print(f"{GRAY}[DELEGATE] output ceiling too large for the account — retrying with {budget}{RESET}")
 
-            response = resp.parse()
-            raw_json = json.loads(resp.text)
-            msg = response.choices[0].message
-            content = msg.content
-
-            # Extract reasoning for potential carry to the next model.
-            reasoning = getattr(msg, "reasoning", None) or getattr(
-                msg, "reasoning_content", None
-            )
-            reasoning_details = getattr(msg, "reasoning_details", None)
-            if not reasoning_details:
+            content = msg_dict.get("content")
+            reasoning = msg_dict.get("reasoning") or msg_dict.get("reasoning_content")
+            reasoning_details = msg_dict.get("reasoning_details")
+            if not reasoning_details and raw_json:
                 raw_message = (
                     raw_json.get("choices", [{}])[0].get("message", {})
                 )
                 reasoning_details = raw_message.get("reasoning_details")
+            msg = SimpleNamespace(
+                content=content,
+                tool_calls=[
+                    SimpleNamespace(
+                        id=tc.get("id", ""),
+                        function=SimpleNamespace(
+                            name=tc.get("function", {}).get("name", ""),
+                            arguments=tc.get("function", {}).get("arguments", "{}"),
+                        ),
+                    )
+                    for tc in (msg_dict.get("tool_calls") or [])
+                ] or None,
+            )
 
             if reasoning or reasoning_details:
                 carried_reasoning = {
@@ -6125,8 +6164,6 @@ def delegate_subtask(
                           f"{cfg['pid']}/{cfg['name']}{RESET}")
                     for line in reasoning_text.splitlines():
                         print(f"{GRAY}    {line}{RESET}")
-
-            finish_reason = response.choices[0].finish_reason
 
             # ── TOOL-CALLING LOOP ────────────────────────────────────────────
             # If the sub-AI made tool calls, execute them via _dispatch_sub_tool
@@ -6192,11 +6229,22 @@ def delegate_subtask(
                     followup_kwargs["tools"] = sub_tools
                     followup_kwargs["tool_choice"] = "auto"
 
-                resp2 = client.chat.completions.with_raw_response.create(**followup_kwargs)
-                response = resp2.parse()
-                msg = response.choices[0].message
-                content = msg.content
-                finish_reason = response.choices[0].finish_reason
+                msg_dict, finish_reason, _raw = _create_completion(
+                    client, followup_kwargs, on_delta)
+                content = msg_dict.get("content")
+                msg = SimpleNamespace(
+                    content=content,
+                    tool_calls=[
+                        SimpleNamespace(
+                            id=tc.get("id", ""),
+                            function=SimpleNamespace(
+                                name=tc.get("function", {}).get("name", ""),
+                                arguments=tc.get("function", {}).get("arguments", "{}"),
+                            ),
+                        )
+                        for tc in (msg_dict.get("tool_calls") or [])
+                    ] or None,
+                )
             # ── END TOOL-CALLING LOOP ────────────────────────────────────────
 
             if content and finish_reason != "length":
@@ -7436,7 +7484,8 @@ def search_in_files(
 
 # ── TOOL FUNCTIONS ─────────────────────────────────────────────────────────────
 
-def shell(bash: str, timeout: int = 30, total_timeout: int | None = None) -> str:
+def shell(bash: str, timeout: int = 30, total_timeout: int | None = None,
+          should_cancel=None) -> str:
     """Execute shell commands in system environment after permission validation.
 
     ``timeout`` is applied **per stage**: every command of an ``&&``/``||``/
@@ -7462,7 +7511,8 @@ def shell(bash: str, timeout: int = 30, total_timeout: int | None = None) -> str
 
     try:
         result = shell_runner.run(
-            bash, timeout=timeout, cwd=AI_ROOT, total_timeout=total_timeout
+            bash, timeout=timeout, cwd=AI_ROOT, total_timeout=total_timeout,
+            should_cancel=should_cancel,
         )
     except Exception as e:
         return f"[ERROR] Failed to execute command: {e}"
@@ -8771,7 +8821,7 @@ def share_drive_file(file_id: str, email: str, role: str = "reader",
             f"(role={data.get('role', role)}, type={data.get('type', permission_type)}).")
 
 
-def ask_ai_simple(prompt: str, model_name: str = "openai/gpt-oss-120b", system_prompt: str = "") -> str:
+def ask_ai_simple(prompt: str, model_name: str = "openai/gpt-oss-120b", system_prompt: str = "", on_delta=None) -> str:
     """Execute a lightweight tool-free LLM completion for internal tasks (summaries, auto-replies)."""
     try:
         from llm_client import API_KEYS, PROVIDERS
@@ -8831,12 +8881,15 @@ def ask_ai_simple(prompt: str, model_name: str = "openai/gpt-oss-120b", system_p
         for key in keys:
             try:
                 client = OpenAI(api_key=key, base_url=url, default_headers=headers)
-                resp = client.chat.completions.create(
-                    model=model_name,
-                    messages=messages,
-                    max_tokens=1024
-                )
-                return resp.choices[0].message.content or ""
+                if on_delta is None:
+                    resp = client.chat.completions.create(
+                        model=model_name, messages=messages, max_tokens=1024)
+                    return resp.choices[0].message.content or ""
+                from llm_client import _create_completion
+                msg_dict, _finish, _raw = _create_completion(client, {
+                    "model": model_name, "messages": messages,
+                    "max_tokens": 1024}, on_delta)
+                return msg_dict.get("content") or ""
             except Exception:
                 continue
 
@@ -9737,6 +9790,20 @@ def make_decision(question: str, options: list[str] | None = None,
 #: not the only way to answer: whatever is typed is handed to the AI as-is.
 ASK_USER_HINT = "Type an option number or the answer you want to give the AI:"
 
+# Browser turns install their question channel only on their inference thread;
+# terminal calls and other web sessions keep their own independent behavior.
+_question_local = threading.local()
+
+
+def set_question_prompter(fn) -> None:
+    """Install this thread's question prompter (None restores terminal input)."""
+    _question_local.fn = fn
+
+
+def get_question_prompter():
+    """Return the current thread's question prompter, if one is installed."""
+    return getattr(_question_local, "fn", None)
+
 
 def _parse_option_choice(text: str):
     """Return the option number *text* selects, or None when it selects none.
@@ -9805,12 +9872,27 @@ def ask_user(
 
     # One loop, not recursion: a wrong number only asks again when the user
     # was picking from the list.  Free text is always a valid answer.
+    question_prompter = get_question_prompter()
     while True:
-        # Get user input
-        try:
-            user_input = input(prompt).strip()
-        except (EOFError, KeyboardInterrupt):
-            return "[USER CANCELLED]"
+        if question_prompter is not None:
+            answer = question_prompter({
+                "question": question,
+                "options": [str(option) for option in (options or [])],
+                "allow_custom": bool(allow_custom),
+                "confirm": False,
+            })
+            if answer is None:
+                if default is None:
+                    return "[USER CANCELLED]"
+                if isinstance(default, int) and options and 1 <= default <= len(options):
+                    return options[default - 1]
+                return str(default)
+            user_input = str(answer or "").strip()
+        else:
+            try:
+                user_input = input(prompt).strip()
+            except (EOFError, KeyboardInterrupt):
+                return "[USER CANCELLED]"
 
         # Handle empty input with default
         if not user_input and default is not None:
@@ -9831,7 +9913,8 @@ def ask_user(
             return user_input
 
         # Numbers only, and this one does not exist: ask again.
-        print(f"Please enter a number between 1 and {len(options)}.")
+        if question_prompter is None:
+            print(f"Please enter a number between 1 and {len(options)}.")
 
 
 def confirm(question: str, default: bool = True) -> bool:
@@ -9852,10 +9935,22 @@ def confirm(question: str, default: bool = True) -> bool:
     # background — with "notify" switched off this is a no-op.
     notifier.confirmation(question, default)
     
-    try:
-        response = input(question + suffix).strip().lower()
-    except (EOFError, KeyboardInterrupt):
-        return default
+    question_prompter = get_question_prompter()
+    if question_prompter is not None:
+        answer = question_prompter({
+            "question": question,
+            "options": [],
+            "allow_custom": True,
+            "confirm": True,
+        })
+        if answer is None:
+            return default
+        response = str(answer or "").strip().lower()
+    else:
+        try:
+            response = input(question + suffix).strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return default
     
     if not response:
         return default

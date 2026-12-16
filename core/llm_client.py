@@ -3,6 +3,9 @@ import sys
 import time
 import json
 import re
+import copy
+import functools
+import threading
 
 # Path bootstrap
 _CORE   = os.path.dirname(os.path.abspath(__file__))
@@ -137,7 +140,22 @@ _persistent_exhausted_keys: dict[tuple[str, str], set[str]] = {}
 # can be retried after _EXHAUSTED_COOLDOWN seconds (rate-limit reset window).
 _exhausted_key_timestamps: dict[tuple[str, str], dict[str, float]] = {}
 
+# Inference may run in parallel in different web sessions.  Keep provider
+# health/key bookkeeping atomic, but never hold this lock across a provider
+# request, retry sleep, tool call, or any other blocking external operation.
+_provider_state_lock = threading.RLock()
 
+
+def _provider_state_synchronized(function):
+    """Run one short provider-state operation under the shared reentrant lock."""
+    @functools.wraps(function)
+    def synchronized(*args, **kwargs):
+        with _provider_state_lock:
+            return function(*args, **kwargs)
+    return synchronized
+
+
+@_provider_state_synchronized
 def _next_key(
     provider_id: str,
     model_name: str,
@@ -161,10 +179,12 @@ def _next_key(
     return None
 
 
+@_provider_state_synchronized
 def _mark_model_bad(provider_id: str, model_name: str) -> None:
     _bad_models.add((provider_id, model_name))
 
 
+@_provider_state_synchronized
 def _reset_provider(provider_id: str) -> None:
     # Reset per-model key cursors for this provider
     for key in list(_key_cursor):
@@ -172,6 +192,7 @@ def _reset_provider(provider_id: str) -> None:
             _key_cursor.pop(key, None)
 
 
+@_provider_state_synchronized
 def _reset_error_counters(provider_id: str, model_name: str) -> None:
     """Reset persistent error counters for a provider+model (called on success).
 
@@ -186,6 +207,7 @@ def _reset_error_counters(provider_id: str, model_name: str) -> None:
     _exhausted_key_timestamps.pop(_pkey, None)
 
 
+@_provider_state_synchronized
 def _get_exhausted_keys(pid: str, model_name: str,
                         exhausted_keys: dict) -> set[str]:
     """Union of locally- and persistently-exhausted keys for a provider+model.
@@ -230,6 +252,36 @@ def _get_exhausted_keys(pid: str, model_name: str,
         | _persistent_exhausted_keys.get(pkey, set())
     )
     return merged
+
+
+@_provider_state_synchronized
+def _record_error_status(provider_id: str, model_name: str,
+                         status: int | None) -> int:
+    """Increment and return one provider/model same-status error streak."""
+    pkey = (provider_id, model_name)
+    if (pkey in _consecutive_error_count
+            and status == _consecutive_error_status.get(pkey)):
+        _consecutive_error_count[pkey] += 1
+    else:
+        _consecutive_error_status[pkey] = status
+        _consecutive_error_count[pkey] = 1
+    return _consecutive_error_count[pkey]
+
+
+@_provider_state_synchronized
+def _clear_error_streak(provider_id: str, model_name: str) -> None:
+    """Reset only the consecutive-error streak, retaining exhausted keys."""
+    pkey = (provider_id, model_name)
+    _consecutive_error_status[pkey] = None
+    _consecutive_error_count[pkey] = 0
+
+
+@_provider_state_synchronized
+def _mark_key_exhausted(provider_id: str, model_name: str, api_key: str) -> None:
+    """Remember one exhausted key and its cooldown start as one atomic update."""
+    pkey = (provider_id, model_name)
+    _persistent_exhausted_keys.setdefault(pkey, set()).add(api_key)
+    _exhausted_key_timestamps.setdefault(pkey, {})[api_key] = time.time()
 
 
 def _log_api_error_log(
@@ -1092,6 +1144,12 @@ def _trace_text(value: object) -> str:
 
 def _tool_event_summary(name: str, arguments: dict) -> str:
     """Summarize a call without copying raw arguments or credential values."""
+    if name == "shell":
+        timeout = _safe_int(arguments.get("timeout"), 30) if arguments.get("timeout") is not None else 30
+        parts = [f"timeout={timeout}s"]
+        if arguments.get("total_timeout") is not None:
+            parts.append(f"total_timeout={_safe_int(arguments.get('total_timeout'), 0)}s")
+        return ", ".join(parts)
     path = arguments.get("path") or arguments.get("file_path")
     summary = str(path or "").strip()
     if name == "read_file" and arguments.get("segment_start") is not None:
@@ -1100,7 +1158,47 @@ def _tool_event_summary(name: str, arguments: dict) -> str:
         unit = "bytes" if arguments.get("unit") == "bytes" else "lines"
         span = str(start) if end == start else f"{start}–{end}"
         summary = f"{summary}, {unit} {span}" if summary else f"{unit} {span}"
+    elif name == "find_replace" and (
+        arguments.get("segment_start") is not None
+        or arguments.get("segment_end") is not None
+    ):
+        start = arguments.get("segment_start")
+        end = arguments.get("segment_end")
+        span = f"(at lines {start if start is not None else 1}-{end if end is not None else 'end'})"
+        summary = f"{summary} {span}" if summary else span
     return summary
+
+
+def _tool_event_details(name: str, arguments: dict) -> dict:
+    """Return allowlisted, redacted display fields for shell/find_replace only."""
+    if name == "shell":
+        return {"command": confidential.redact_credentials(
+            str(arguments.get("bash") or ""))}
+    if name == "find_replace":
+        return {
+            "find": confidential.redact_credentials(str(arguments.get("find") or "")),
+            "replace": confidential.redact_credentials(str(arguments.get("replace") or "")),
+        }
+    return {}
+
+
+def _call_arguments(call: dict) -> tuple[str, dict]:
+    """Tool name and parsed arguments for one assistant tool call."""
+    function = call.get("function")
+    if not isinstance(function, dict):
+        return "tool", {}
+    name = str(function.get("name") or "tool")
+    raw_arguments = function.get("arguments") or {}
+    if isinstance(raw_arguments, str):
+        try:
+            arguments = json.loads(raw_arguments)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            arguments = {}
+    else:
+        arguments = raw_arguments
+    if not isinstance(arguments, dict):
+        arguments = {}
+    return name, arguments
 
 
 def _working_tool_events(messages: list[dict]) -> list[dict]:
@@ -1126,27 +1224,87 @@ def _working_tool_events(messages: list[dict]) -> list[dict]:
         for call in calls:
             if not isinstance(call, dict):
                 continue
-            function = call.get("function")
-            if not isinstance(function, dict):
-                continue
-            name = str(function.get("name") or "tool")
-            raw_arguments = function.get("arguments") or {}
-            if isinstance(raw_arguments, str):
-                try:
-                    arguments = json.loads(raw_arguments)
-                except (TypeError, ValueError, json.JSONDecodeError):
-                    arguments = {}
-            else:
-                arguments = raw_arguments
-            if not isinstance(arguments, dict):
-                arguments = {}
+            name, arguments = _call_arguments(call)
             call_id = call.get("id")
             events.append({
                 "name": name,
                 "summary": _tool_event_summary(name, arguments),
                 "output": results.get(call_id, ""),
                 "complete": call_id in results,
+                **_tool_event_details(name, arguments),
             })
+    return events
+
+
+def _turn_activity_events(messages: list[dict]) -> list[dict]:
+    """Rebuild one turn's chronological activity for the browser blob.
+
+    Thinking (native reasoning), working narration (assistant text that
+    rides alongside tool calls) and the tool calls themselves are normally
+    kept in separate buckets, which is why the browser could only ever
+    show them as three grouped blobs.  Walking the turn's messages in order
+    and pairing each tool result with its call restores the real sequence:
+    thinking, narration, tool, thinking, narration, tool, ...
+
+    Reasoning snapshots are stashed on each assistant message under the
+    private ``_activity_reasoning`` key when it completes (see
+    ``_ask_with_slots``); ``_sanitize_messages_for_provider`` allowlists
+    keys for the wire, so that key never reaches a provider.  Tool items
+    keep the safe name/summary from :func:`_working_tool_events` — never
+    raw arguments, which can carry credentials.  The narration-only final
+    answer is excluded (the caller may append it as a working item when it
+    becomes the visible reply).
+    """
+    results = {
+        message.get("tool_call_id"): _trace_text(message.get("content"))
+        for message in messages
+        if message.get("role") == "tool" and message.get("tool_call_id") is not None
+    }
+    events: list[dict] = []
+    last = len(messages) - 1
+    for index, message in enumerate(messages):
+        role = message.get("role")
+        if role == "tool":
+            continue
+        if role != "assistant":
+            continue
+        reasoning = _reasoning_flatten(
+            message.get("reasoning") or message.get("reasoning_content"),
+            message.get("reasoning_details"))
+        if not reasoning:
+            reasoning = str(message.get("_activity_reasoning") or "").strip()
+        if reasoning:
+            events.append({
+                "kind": "thinking",
+                "text": reasoning,
+                "model": str(
+                    message.get("_reasoning_model")
+                    or message.get("_activity_model") or ""),
+            })
+        calls = message.get("tool_calls")
+        has_calls = isinstance(calls, list) and bool(calls)
+        content = message.get("content")
+        narration = content.strip() if isinstance(content, str) else ""
+        # The final assistant message becomes the answer, not narration —
+        # unless it also carries tool calls, in which case its text is
+        # narration by definition.
+        is_final = index == last and not has_calls
+        if narration and not is_final:
+            events.append({"kind": "working", "text": narration})
+        if has_calls:
+            for call in calls:
+                if not isinstance(call, dict):
+                    continue
+                name, arguments = _call_arguments(call)
+                call_id = call.get("id")
+                events.append({
+                    "kind": "tool",
+                    "name": name,
+                    "summary": _tool_event_summary(name, arguments),
+                    "output": results.get(call_id, ""),
+                    "complete": call_id in results,
+                **_tool_event_details(name, arguments),
+                })
     return events
 
 
@@ -1540,7 +1698,7 @@ def _print_tool_header(name: str, args: dict, expanded: bool) -> str:
     return header["tool_name"]
 
 
-def _dispatch_tool(tool_call: dict, voice: bool = False) -> str:
+def _dispatch_tool(tool_call: dict, voice: bool = False, should_cancel=None) -> str:
     name     = tool_call["function"]["name"]
     raw_args = tool_call["function"].get("arguments", "{}")
     try:
@@ -1610,6 +1768,7 @@ def _dispatch_tool(tool_call: dict, voice: bool = False) -> str:
                                 bash         = g("bash", ""),
                                 timeout      = _safe_int(g("timeout", 30), 30),
                                 total_timeout = _safe_int(g("total_timeout"), 0) if "total_timeout" in args else None,
+                                **({"should_cancel": should_cancel} if should_cancel is not None else {}),
                            ),
         "save_memory":     lambda: save_memory(
                                 text     = g("text", ""),
@@ -1724,7 +1883,10 @@ def _dispatch_tool(tool_call: dict, voice: bool = False) -> str:
         "retrieve_chunk":  lambda: _cm.retrieve_chunk(
                                  chunk_id = g("chunk_id", 0),
                              ),
-        "list_chunks":     lambda: _cm.list_chunks(),
+        "list_chunks":     lambda: _cm.list_chunks(
+                                 page      = int(g("page", 1) or 1),
+                                 page_size = int(g("page_size", 20) or 20),
+                             ),
         "retrieve_archive": lambda: _cc.retrieve_archive(
                                    archive_id = g("archive_id", ""),
                                    offset     = int(g("offset", 0) or 0),
@@ -1983,6 +2145,8 @@ def _dispatch_tool(tool_call: dict, voice: bool = False) -> str:
         # asked and with which arguments — which is the whole point of a
         # real-time log.
         runtime_log.log_tool_call(name, args)
+        _print_tool_display(name, args, header, expanded, colors)
+        sys.stdout.flush()
 
         try:
             res = fn()
@@ -1994,7 +2158,6 @@ def _dispatch_tool(tool_call: dict, voice: bool = False) -> str:
             # exception path used to log and return it untouched.
             message = confidential.redact_credentials(str(exc))
             runtime_log.log_tool_result(name, message, elapsed, error=True)
-            _print_tool_display(name, args, header, expanded, colors)
             if expanded:
                 print(f"{body_color}[OUTPUT]{RESET}")
                 print(f"{body_color}{message}{RESET}")
@@ -2019,7 +2182,6 @@ def _dispatch_tool(tool_call: dict, voice: bool = False) -> str:
         # turn ends.
         runtime_log.log_tool_result(name, normalized, elapsed)
 
-        _print_tool_display(name, args, header, expanded, colors)
         if expanded:
             print(f"{body_color}[OUTPUT]{RESET}")
             _print_tool_output(tool_name, args, normalized, body_color)
@@ -2031,6 +2193,29 @@ def _dispatch_tool(tool_call: dict, voice: bool = False) -> str:
     _print_tool_header(name, args, display_state.is_expanded())
     print(f"{RED}[ERROR] Unknown tool: {name}{RESET}")
     return f"[ERROR] Unknown tool: {name}"
+
+
+# These are the tools that currently call queue_image_attachment().  Their
+# dispatch and drain must be atomic with respect to every other drain: the
+# queue itself has list-operation locking, but that alone cannot establish
+# which concurrent inference turn owns an image.  Ordinary tools still run in
+# parallel; only their brief drain waits behind an image-producing call.
+_IMAGE_ATTACHMENT_TOOLS = frozenset({"browse_web", "browser", "generate_image"})
+_image_attachment_turn_lock = threading.Lock()
+
+
+def _dispatch_tool_and_attachments(tool_call: dict, tool_name: str,
+                                   voice: bool, should_cancel):
+    """Dispatch one tool and drain only images belonging to that invocation."""
+    if tool_name in _IMAGE_ATTACHMENT_TOOLS:
+        with _image_attachment_turn_lock:
+            result = _dispatch_tool(
+                tool_call, voice=voice, should_cancel=should_cancel)
+            return result, _tool_runtime.pop_image_attachments()
+    result = _dispatch_tool(tool_call, voice=voice, should_cancel=should_cancel)
+    with _image_attachment_turn_lock:
+        attachments = _tool_runtime.pop_image_attachments()
+    return result, attachments
 
 
 _EXHAUSTED_COOLDOWN = 30
@@ -2067,7 +2252,21 @@ def _safe_int(value, default: int = 0) -> int:
 
 DEBUG = False
 
-_last_response_metadata: dict = {}
+# This channel is read immediately after ask_ai()/ask_agent() on the same
+# worker thread.  Thread-local storage preserves that public contract while
+# preventing parallel web turns from overwriting each other's metadata.
+_response_metadata_local = threading.local()
+
+
+def _set_response_metadata(metadata: dict) -> dict:
+    """Replace and return the current inference thread's response metadata."""
+    _response_metadata_local.value = metadata
+    return metadata
+
+
+def _mutable_response_metadata() -> dict:
+    """Return the current thread's mutable metadata, initially an empty dict."""
+    return getattr(_response_metadata_local, "value", {})
 
 
 def _dbg(*args) -> None:
@@ -2076,8 +2275,271 @@ def _dbg(*args) -> None:
 
 
 def get_last_response_metadata() -> dict:
-    """Return native reasoning metadata from the most recent response."""
-    return dict(_last_response_metadata)
+    """Return this thread's latest response metadata without shared activity."""
+    metadata = dict(_mutable_response_metadata())
+    if "activity_items" in metadata:
+        metadata["activity_items"] = copy.deepcopy(metadata["activity_items"])
+    return metadata
+
+
+def _reasoning_flatten(reasoning: object = None,
+                       reasoning_details: object = None) -> str:
+    """Plain reasoning text from a plain field and/or typed detail blocks."""
+    text = str(reasoning).strip() if reasoning else ""
+    if text:
+        return text
+    if isinstance(reasoning_details, list):
+        parts = []
+        for item in reasoning_details:
+            if isinstance(item, dict) and item.get("text"):
+                parts.append(str(item["text"]))
+            elif item:
+                parts.append(str(item))
+        return "\n".join(parts).strip()
+    return str(reasoning_details).strip() if reasoning_details else ""
+
+
+def _field(obj, name: str):
+    """One field from a dict or SDK object, including ``model_extra`` extras."""
+    if isinstance(obj, dict):
+        return obj.get(name)
+    value = getattr(obj, name, None)
+    if value is None and hasattr(obj, "model_extra"):
+        extra = obj.model_extra or {}
+        if isinstance(extra, dict):
+            value = extra.get(name)
+    return value
+
+
+class TurnCancelled(Exception):
+    """Cooperative stop requested by the terminal or a browser turn."""
+
+
+def _cancel_predicate(should_cancel):
+    """Normalize an Event-like object or callable into a cancel predicate."""
+    if should_cancel is None:
+        return lambda: False
+    if callable(should_cancel):
+        return should_cancel
+    is_set = getattr(should_cancel, "is_set", None)
+    if callable(is_set):
+        return is_set
+    raise TypeError("should_cancel must be callable or expose is_set()")
+
+
+def _raise_if_cancelled(should_cancel) -> None:
+    if should_cancel is not None and should_cancel():
+        raise TurnCancelled("Turn stopped by user")
+
+
+def _cancelable_stream(stream, should_cancel):
+    """Yield chunks until cancellation, closing the provider stream on stop."""
+    try:
+        for chunk in stream:
+            _raise_if_cancelled(should_cancel)
+            yield chunk
+    finally:
+        if should_cancel():
+            close = getattr(stream, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+
+
+def _consume_completion_stream(stream, on_delta=None, should_cancel=None):
+    """Accumulate one streamed completion into ``(msg_dict, finish_reason)``.
+
+    Content, reasoning and tool-call fragments are emitted live through
+    ``on_delta(kind, text)`` — kind is ``"content"``, ``"reasoning"`` or
+    ``"tool_call"`` (the tool name, once known) — and reassembled here so the
+    caller keeps working with the same message dict the buffered path builds.
+    Through ``_announce_reasoning_route`` the callback also receives a
+    ``"reasoning_route"`` (``provider/model``) and ``"reasoning_model"`` (bare
+    model) event before each reasoning segment, so live streamers can render
+    the same labelled headers the buffered path prints.
+    """
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    detail_acc: dict[int, dict] = {}
+    tool_acc: dict[int, dict] = {}
+    finish_reason = None
+
+    def emit(kind, text):
+        if on_delta is not None and text:
+            on_delta(kind, text)
+
+    for chunk in _cancelable_stream(stream, _cancel_predicate(should_cancel)):
+        choices = _field(chunk, "choices") or []
+        if not choices:
+            continue
+        choice = choices[0]
+        finish_reason = _field(choice, "finish_reason") or finish_reason
+        delta = _field(choice, "delta")
+        if delta is None:
+            delta = _field(choice, "message")
+        if delta is None:
+            continue
+
+        content = _field(delta, "content")
+        if isinstance(content, str) and content:
+            content_parts.append(content)
+            emit("content", content)
+
+        reasoning = _field(delta, "reasoning") or _field(delta, "reasoning_content")
+        if isinstance(reasoning, str) and reasoning:
+            reasoning_parts.append(reasoning)
+            emit("reasoning", reasoning)
+
+        details = _field(delta, "reasoning_details")
+        if isinstance(details, list):
+            for pos, item in enumerate(details):
+                frag = dict(item) if isinstance(item, dict) else (
+                    item.model_dump(exclude_none=True)
+                    if hasattr(item, "model_dump") else {})
+                text = frag.get("text") or frag.get("summary") or frag.get("content")
+                if not text:
+                    continue
+                idx = frag.get("index", pos)
+                entry = detail_acc.setdefault(idx, {})
+                entry.update({k: v for k, v in frag.items() if k != "text"})
+                entry["text"] = str(entry.get("text", "")) + str(text)
+                if not reasoning:
+                    emit("reasoning", str(text))
+
+        for pos, tc in enumerate(_field(delta, "tool_calls") or []):
+            idx = _field(tc, "index")
+            idx = pos if idx is None else idx
+            acc = tool_acc.setdefault(idx, {
+                "id": "", "type": "function",
+                "function": {"name": "", "arguments": ""},
+            })
+            if _field(tc, "id"):
+                acc["id"] = _field(tc, "id")
+            fn = _field(tc, "function")
+            if fn is not None:
+                if _field(fn, "name"):
+                    acc["function"]["name"] += _field(fn, "name")
+                if _field(fn, "arguments"):
+                    acc["function"]["arguments"] += _field(fn, "arguments")
+            extra = _field(tc, "extra_content")
+            if extra is not None:
+                acc["extra_content"] = (
+                    extra.model_dump(exclude_none=True)
+                    if hasattr(extra, "model_dump") else extra)
+            # The name arrives fragmented too ("read_" + "file"): tool-call
+            # announcement happens once, at dispatch in _ask_with_slots,
+            # where the complete name/summary/detail are known.  Announcing
+            # here as well produced a duplicate (bare name + JSON detail)
+            # that broke the streaming contract for other consumers.
+
+    msg_dict: dict = {"role": "assistant", "content": "".join(content_parts)}
+    if reasoning_parts:
+        msg_dict["reasoning_content"] = "".join(reasoning_parts)
+    if detail_acc:
+        msg_dict["reasoning_details"] = [detail_acc[k] for k in sorted(detail_acc)]
+    if tool_acc:
+        msg_dict["tool_calls"] = [tool_acc[k] for k in sorted(tool_acc)]
+    return msg_dict, finish_reason
+
+
+def _create_completion(client, kwargs: dict, on_delta=None, should_cancel=None):
+    """One completion as ``(msg_dict, finish_reason, raw_json_or_None)``.
+
+    Without a callback this is the buffered raw-response path, unchanged.
+    With one, the request streams and deltas go to the callback; a provider
+    (or fake client) that cannot stream falls back to the buffered call
+    before anything was emitted, so fallback logic downstream is unaffected.
+    """
+    should_cancel = _cancel_predicate(should_cancel)
+    _raise_if_cancelled(should_cancel)
+
+    def buffered():
+        _raise_if_cancelled(should_cancel)
+        raw = client.chat.completions.with_raw_response.create(**kwargs)
+        response = raw.parse()
+        raw_json = json.loads(raw.text)
+        choice = response.choices[0]
+        return _msg_to_dict(choice.message), choice.finish_reason, raw_json
+
+    if on_delta is None:
+        return buffered()
+
+    emitted = False
+
+    def emit(kind, text):
+        nonlocal emitted
+        emitted = True
+        on_delta(kind, text)
+
+    def replay(msg_dict):
+        reasoning = msg_dict.get("reasoning") or msg_dict.get("reasoning_content")
+        reasoning_text = _reasoning_flatten(
+            reasoning, msg_dict.get("reasoning_details"))
+        if reasoning_text:
+            emit("reasoning", reasoning_text)
+        if msg_dict.get("content"):
+            emit("content", msg_dict["content"])
+        # tool_call is announced once at dispatch (see _ask_with_slots);
+        # replaying the bare name here too would duplicate that event.
+
+    try:
+        stream = client.chat.completions.create(**kwargs, stream=True)
+    except TurnCancelled:
+        raise
+    except Exception:
+        if emitted:
+            raise
+        msg_dict, finish_reason, raw_json = buffered()
+        replay(msg_dict)
+        return msg_dict, finish_reason, raw_json
+    if hasattr(stream, "parse") and hasattr(stream, "text"):
+        # A client that ignored stream=True answered buffered (fakes do).
+        response = stream.parse()
+        raw_json = json.loads(stream.text)
+        choice = response.choices[0]
+        msg_dict = _msg_to_dict(choice.message)
+        replay(msg_dict)
+        return msg_dict, choice.finish_reason, raw_json
+    try:
+        msg_dict, finish_reason = _consume_completion_stream(
+            stream, emit, should_cancel=should_cancel)
+        return msg_dict, finish_reason, None
+    except TurnCancelled:
+        raise
+    except Exception:
+        if emitted:
+            raise  # partial output already shown; let the caller's handler deal with it
+        msg_dict, finish_reason, raw_json = buffered()
+        replay(msg_dict)
+        return msg_dict, finish_reason, raw_json
+
+
+def _announce_reasoning_route(on_delta, provider_id: str, model_name: str):
+    """Wrap the delta callback so every reasoning segment opens with its route.
+
+    The live streamers build the reasoning header from the route event — the
+    same ``[Reasoning | provider/model]`` line the buffered path prints — and
+    a route must precede each reasoning segment, because one turn can stream
+    several of them (one per completion, across slot fallbacks too).
+    """
+    if on_delta is None:
+        return None
+    state = {"last": ""}
+
+    def routed(kind: str, text: str) -> None:
+        if kind == "reasoning" and text and state["last"] != "reasoning":
+            # The terminal header shows the full route; the web live block
+            # shows the bare model name, the same meta the persisted message
+            # carries.
+            on_delta("reasoning_route", f"{provider_id}/{model_name}")
+            on_delta("reasoning_model", model_name)
+        if text:
+            state["last"] = kind
+        on_delta(kind, text)
+
+    return routed
 
 
 def _display_reasoning(
@@ -2092,17 +2554,7 @@ def _display_reasoning(
 
     print(f"\n{GRAY}[Reasoning | {provider_id}/{model_name}]{RESET}")
 
-    text = str(reasoning).strip() if reasoning else ""
-    if not text and isinstance(reasoning_details, list):
-        parts = []
-        for item in reasoning_details:
-            if isinstance(item, dict) and item.get("text"):
-                parts.append(str(item["text"]))
-            elif item:
-                parts.append(str(item))
-        text = "\n".join(parts).strip()
-    elif not text and reasoning_details:
-        text = str(reasoning_details).strip()
+    text = _reasoning_flatten(reasoning, reasoning_details)
 
     # The reasoning is logged as soon as the provider returns it, before the
     # tool calls that follow are even issued — so the log shows what the
@@ -2157,8 +2609,11 @@ def _ask_with_slots(
     voice: bool,
     system_content: str,
     model_slots: list[dict],
+    on_delta=None,
+    should_cancel=None,
 ) -> str:
-    global _last_response_metadata
+    _set_response_metadata({})
+    should_cancel = _cancel_predicate(should_cancel)
     base_messages: list[dict] = [{"role": "system", "content": system_content}]
     if history:
         base_messages.extend(history)
@@ -2201,11 +2656,12 @@ def _ask_with_slots(
     invalid_request_retries: set[tuple[str, str]] = set()
 
     while True:
+        _raise_if_cancelled(should_cancel)
         if slot >= len(model_slots):
-            _last_response_metadata = {
+            _set_response_metadata({
                 "state": "all_models_unavailable",
                 "reasoning_complete": False,
-            }
+            })
             return (
                 "[ERROR] All configured models are currently unavailable. "
                 "No usable key/model combination remains."
@@ -2217,7 +2673,9 @@ def _ask_with_slots(
         max_tok = slot_max_tokens.get((pid, model_name),
                                       slot_cfg["max_tokens"])
 
-        if (pid, model_name) in _bad_models:
+        with _provider_state_lock:
+            model_bad = (pid, model_name) in _bad_models
+        if model_bad:
             slot += 1
             continue
 
@@ -2370,6 +2828,7 @@ def _ask_with_slots(
 
         try:
             while True:
+                _raise_if_cancelled(should_cancel)
                 # The payload is sent as it is.  Whether it fits the model's
                 # window is the provider's decision, not a local guess: the
                 # registry of "context limits per model" was wrong about the
@@ -2412,12 +2871,11 @@ def _ask_with_slots(
                     f"messages: {len(messages)} | max_tokens: {max_tok}"
                 )
 
-                raw = client.chat.completions.with_raw_response.create(**kwargs)
-                response = raw.parse()
-                raw_json = json.loads(raw.text)
-                choice = response.choices[0]
-                finish_reason = choice.finish_reason
-                msg_dict = _msg_to_dict(choice.message)
+                _raise_if_cancelled(should_cancel)
+                msg_dict, finish_reason, raw_json = _create_completion(
+                    client, kwargs,
+                    _announce_reasoning_route(on_delta, pid, model_name),
+                    should_cancel=should_cancel)
 
                 # Any successful model response resets the generic API-error
                 # streak (both within-call and persistent same-status-code
@@ -2433,17 +2891,25 @@ def _ask_with_slots(
                 if reasoning or reasoning_details:
                     msg_dict["_reasoning_provider"] = pid
                     msg_dict["_reasoning_model"] = model_name
+                # Snapshot this segment's reasoning for the browser activity
+                # timeline.  The private key is allowlist-stripped before the
+                # wire (see _sanitize_messages_for_provider), so it never
+                # reaches a provider.
+                _activity_text = _reasoning_flatten(reasoning, reasoning_details)
+                if _activity_text:
+                    msg_dict["_activity_reasoning"] = _activity_text
+                    msg_dict["_activity_model"] = model_name
 
-                _last_response_metadata = {
+                _set_response_metadata({
                     "provider": pid,
                     "model": model_name,
                     "reasoning": reasoning,
                     "reasoning_details": reasoning_details,
                     "reasoning_provider": pid if (reasoning or reasoning_details) else None,
                     "finish_reason": finish_reason,
-                }
+                })
 
-                if msg_dict.get("tool_calls"):
+                if raw_json and msg_dict.get("tool_calls"):
                     raw_tcs = (
                         raw_json.get("choices", [{}])[0]
                         .get("message", {})
@@ -2454,7 +2920,7 @@ def _ask_with_slots(
                         if raw_extra and "extra_content" not in tc_dict:
                             tc_dict["extra_content"] = raw_extra
 
-                if pid == "openrouter" and not msg_dict.get("reasoning_details"):
+                if raw_json and pid == "openrouter" and not msg_dict.get("reasoning_details"):
                     raw_message = (
                         raw_json.get("choices", [{}])[0]
                         .get("message", {})
@@ -2463,16 +2929,22 @@ def _ask_with_slots(
                     if raw_details:
                         msg_dict["reasoning_details"] = raw_details
                         reasoning_details = raw_details
-                        _last_response_metadata["reasoning_details"] = raw_details
+                        _mutable_response_metadata()["reasoning_details"] = raw_details
 
                 # Display the final native reasoning payload after all SDK/raw
-                # fallback extraction has completed.
-                _display_reasoning(
-                    pid,
-                    model_name,
-                    reasoning,
-                    reasoning_details,
-                )
+                # fallback extraction has completed.  When deltas were
+                # streamed live the callback already showed it; only log it.
+                if on_delta is not None:
+                    text = _reasoning_flatten(reasoning, reasoning_details)
+                    if text:
+                        runtime_log.log_reasoning(pid, model_name, text)
+                else:
+                    _display_reasoning(
+                        pid,
+                        model_name,
+                        reasoning,
+                        reasoning_details,
+                    )
 
                 if msg_dict.get("tool_calls"):
                     if finish_reason == "length":
@@ -2501,7 +2973,16 @@ def _ask_with_slots(
                             call_args = json.loads(raw_args or "{}")
                         except Exception:
                             call_args = {}
-                        tool_result = _dispatch_tool(tc, voice=voice)
+                        if not isinstance(call_args, dict):
+                            call_args = {}
+                        if on_delta is not None:
+                            on_delta("tool_call", json.dumps({
+                                "name": tool_name,
+                                "summary": _tool_event_summary(tool_name, call_args),
+                                "id": tc.get("id"),
+                                **_tool_event_details(tool_name, call_args),
+                            }, ensure_ascii=False))
+                        _raise_if_cancelled(should_cancel)
 
                         # Drain any images the tool produced (a browser
                         # screenshot, for instance).  They are collected here
@@ -2509,8 +2990,14 @@ def _ask_with_slots(
                         # the tool results: Google rejects an image part
                         # inside a tool message ("Invalid content part type:
                         # image_url"), while a following user message works
-                        # on every provider that can see images.
-                        turn_attachments.extend(_tool_runtime.pop_image_attachments())
+                        # on every provider that can see images.  The helper
+                        # keeps image ownership atomic between parallel turns.
+                        tool_result, produced_attachments = (
+                            _dispatch_tool_and_attachments(
+                                tc, tool_name, voice=voice,
+                                should_cancel=should_cancel)
+                        )
+                        turn_attachments.extend(produced_attachments)
 
                         # Stable signature: identical tool + arguments + error.
                         # The error check lives in core/tool_pipeline.py — one
@@ -2559,13 +3046,21 @@ def _ask_with_slots(
                             "tool_call_id": tc["id"],
                             "content": tool_result,
                         })
+                        if on_delta is not None:
+                            on_delta("tool_result", json.dumps({
+                                "id": tc.get("id"),
+                                "output": confidential.redact_credentials(
+                                    _trace_text(tool_result)),
+                            }, ensure_ascii=False))
 
                         if is_failure and tool_failure_counts.get(signature, 0) >= 3:
                             # Hand over whatever pictures the failed call
                             # produced before the turn is abandoned, so they
                             # are not left dangling in the queue.
                             _append_image_message(messages, turn_attachments)
-                            _last_response_metadata["state"] = "repeated_tool_failure"
+                            _mutable_response_metadata()["state"] = "repeated_tool_failure"
+                            _mutable_response_metadata()["activity_items"] = (
+                                _turn_activity_events(messages[base_len:]))
                             _cm.set_tool_context(messages[base_len:])
                             return (
                                 f"[ERROR] Agent stopped after repeated identical "
@@ -2616,8 +3111,8 @@ def _ask_with_slots(
                 ):
                     exhaustion_key = (pid, model_name, api_key)
                     retry_count = reasoning_exhaustion_retries.get(exhaustion_key, 0)
-                    _last_response_metadata["state"] = "reasoning_exhausted"
-                    _last_response_metadata["reasoning_complete"] = False
+                    _mutable_response_metadata()["state"] = "reasoning_exhausted"
+                    _mutable_response_metadata()["reasoning_complete"] = False
 
                     if retry_count == 0:
                         reasoning_exhaustion_retries[exhaustion_key] = 1
@@ -2626,12 +3121,6 @@ def _ask_with_slots(
                         # reasoning run that filled the window falls back to
                         # another route rather than being asked again with a
                         # weaker effort.
-                        print(
-                            f"{YELLOW}[{pid}/{model_name}] "
-                            f"Reasoning budget exhausted before a final answer. "
-                            f"Falling back instead of continuing the same reasoning loop.{RESET}"
-                        )
-
                         print(
                             f"{YELLOW}[{pid}/{model_name}] "
                             f"Reasoning budget exhausted before a final answer. "
@@ -2693,23 +3182,38 @@ def _ask_with_slots(
                     })
                     continue
 
-                _last_response_metadata["state"] = "complete"
-                _last_response_metadata["reasoning_complete"] = bool(
+                _mutable_response_metadata()["state"] = "complete"
+                _mutable_response_metadata()["reasoning_complete"] = bool(
                     reasoning or reasoning_details
                 )
                 _cm.set_tool_context(messages[base_len:])
                 answer, trace = _split_assistant_turns(
                     messages[base_len:], partial
                 )
-                _last_response_metadata["working_trace"] = trace
-                _last_response_metadata["working_events"] = _working_tool_events(
+                _mutable_response_metadata()["working_trace"] = trace
+                _mutable_response_metadata()["working_events"] = _working_tool_events(
                     messages[base_len:]
                 )
+                # The final completion is not appended to ``messages`` on
+                # this path, so include it: its reasoning snapshot belongs
+                # at the end of the timeline (its text is the answer).
+                _activity = _turn_activity_events(
+                    messages[base_len:] + [msg_dict])
+                if trace and not answer:
+                    # Narration-only turn: the trace becomes the visible
+                    # reply, so the timeline carries it as a working item
+                    # instead of leaving the blob empty.
+                    _activity.append({"kind": "working", "text": trace})
+                _mutable_response_metadata()["activity_items"] = _activity
                 if trace:
                     if answer:
                         # Narration goes to the trace channel, never into
-                        # the answer the user reads.
-                        _display_working_trace(trace)
+                        # the answer the user reads.  Streamed live it was
+                        # already shown as it arrived; log it either way.
+                        if on_delta is None:
+                            _display_working_trace(trace)
+                        else:
+                            runtime_log.log_working_trace(trace)
                     else:
                         # The turn produced narration but no final answer:
                         # show it as the answer instead of "[EMPTY RESPONSE]".
@@ -2846,16 +3350,7 @@ def _ask_with_slots(
             # status code is seen _SAME_STATUS_THRESHOLD (10) times in a row
             # the current API key is exhausted and the next key is tried.
             _pkey = (pid, model_name)
-            if (
-                _pkey in _consecutive_error_count
-                and status == _consecutive_error_status.get(_pkey)
-            ):
-                _consecutive_error_count[_pkey] += 1
-            else:
-                _consecutive_error_status[_pkey] = status
-                _consecutive_error_count[_pkey] = 1
-
-            error_count = _consecutive_error_count[_pkey]
+            error_count = _record_error_status(pid, model_name, status)
 
             print(
                 f"{RED}[{pid}/{model_name}] API error "
@@ -2893,8 +3388,7 @@ def _ask_with_slots(
             # retried either.
             if status == 400:
                 invalid_request_retries.add(_pkey)
-                _consecutive_error_status[_pkey] = None
-                _consecutive_error_count[_pkey] = 0
+                _clear_error_streak(pid, model_name)
                 forced_retry_key = None
                 last_slot = -1
                 print(
@@ -2913,8 +3407,7 @@ def _ask_with_slots(
             # Same status code reached the threshold — exhaust this key
             # for this model and switch to the next available key.
             exhausted_keys.setdefault((pid, model_name), set()).add(api_key)
-            _persistent_exhausted_keys.setdefault(_pkey, set()).add(api_key)
-            _exhausted_key_timestamps.setdefault(_pkey, {})[api_key] = time.time()
+            _mark_key_exhausted(pid, model_name, api_key)
             remaining = len(API_KEYS.get(pid, [])) - len(
                 _get_exhausted_keys(pid, model_name, exhausted_keys)
             )
@@ -2935,8 +3428,7 @@ def _ask_with_slots(
             # the _EXHAUSTED_COOLDOWN window elapses (via _get_exhausted_keys).
             forced_retry_key = None
             last_slot = -1
-            _consecutive_error_status[_pkey] = None
-            _consecutive_error_count[_pkey] = 0
+            _clear_error_streak(pid, model_name)
 
             # Stay on this model while another key is available. Once every
             # key has reached the threshold of identical failures, move to
@@ -2963,6 +3455,8 @@ def ask_ai(
     prompt: str | list[dict],
     history: list[dict] | None = None,
     voice: bool = False,
+    on_delta=None,
+    should_cancel=None,
 ) -> str:
     memory_block = build_memory_block(_prompt_memory_text(prompt))
     system_content = (
@@ -2974,7 +3468,9 @@ def ask_ai(
     # turn instead of the next restart.
     system_content = system_content + "\n\n" + runtime_context_block()
     return _ask_with_slots(
-        prompt, history, voice, system_content, MODEL_SLOTS
+        prompt, history, voice, system_content, MODEL_SLOTS,
+        on_delta=on_delta,
+        **({"should_cancel": should_cancel} if should_cancel is not None else {}),
     )
 
 
@@ -2982,6 +3478,8 @@ def ask_agent(
     prompt: str | list[dict],
     history: list[dict] | None = None,
     voice: bool = False,
+    on_delta=None,
+    should_cancel=None,
 ) -> str:
     """Execute one turn of the persistent direct coding/reasoning agent."""
     memory_block = build_memory_block(_prompt_memory_text(prompt))
@@ -2990,7 +3488,9 @@ def ask_agent(
         system_content = memory_block + "\n\n" + system_content
     system_content = system_content + "\n\n" + runtime_context_block()
     return _ask_with_slots(
-        prompt, history, voice, system_content, AGENT_MODEL_SLOTS
+        prompt, history, voice, system_content, AGENT_MODEL_SLOTS,
+        on_delta=on_delta,
+        **({"should_cancel": should_cancel} if should_cancel is not None else {}),
     )
 
 

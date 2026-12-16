@@ -28,11 +28,11 @@
       </div>
       <p class="auth-code">Remote access</p>
       <h1 id="auth-title">Connect to this device</h1>
-      <p class="auth-intro">Enter the access token printed by <code>python -m web</code>. The launch URL also works, but you do not need it.</p>
+      <p class="auth-intro">Enter this server’s access token. Auto-generated tokens are printed by <code>python -m web</code>; a custom <code>ORION_WEB_TOKEN</code> is the value chosen by the operator.</p>
       <form method="post" action="/auth" class="auth-form" aria-describedby="token-help">
         <label for="access-token">Access token</label>
         <input id="access-token" name="token" type="password" required autofocus autocomplete="current-password" autocapitalize="none" autocorrect="off" spellcheck="false" aria-describedby="token-help{% if error %} token-error{% endif %}">
-        <p id="token-help" class="auth-help">Paste the token exactly as shown in the terminal.</p>
+        <p id="token-help" class="auth-help">Paste the token exactly as configured or shown in the terminal.</p>
         {% if error %}<p id="token-error" class="auth-error" role="alert">{{ error }}</p>{% endif %}
         <button type="submit" class="auth-submit">Unlock Orion</button>
       </form>

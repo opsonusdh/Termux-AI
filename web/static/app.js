@@ -6,6 +6,7 @@ import { syncLivePreviewThemes } from "./js/rich_text.js";
 const WS_CONNECTING = window.WebSocket?.CONNECTING ?? 0;
 const WS_OPEN = window.WebSocket?.OPEN ?? 1;
 const WS_CLOSING = window.WebSocket?.CLOSING ?? 2;
+const FOLLOW_LATEST_THRESHOLD = 420;
 
 const DEFAULT_SETTINGS = {
   speak: false,
@@ -28,6 +29,11 @@ class OrionApp extends HTMLElement {
   #speech = null;
   #player = null;
   #pendingDeleteId = null;
+  #pendingRenameId = null;
+  #view = "chat";
+  #pendingPermission = null;
+  #pendingQuestion = null;
+  #spokenAskIds = new Set();
   #commands = [];
   #attachments = [];
   #slashMatches = [];
@@ -52,6 +58,9 @@ class OrionApp extends HTMLElement {
   #freshReplies = new Map();
   #visibleFreshReply = null;
   #runs = new Map();
+  #remoteSeq = new Map();
+  #openingSessionId = null;
+  #openingRevision = 0;
   #serverActive = new Set();
   #stoppingSessions = new Set();
   #unreadSessions = new Set();
@@ -62,17 +71,27 @@ class OrionApp extends HTMLElement {
   #deviceSelection = new Set();
   #headerLastScroll = 0;
   #headerFrame = null;
+  #historySessionId = null;
+  #historyHasOlder = false;
+  #historyBefore = null;
+  #historyLoading = false;
+  #historyReady = false;
 
   connectedCallback() {
     if (this.#speech) return;
     const ids = [
-      "session-list", "session-search", "session-count", "new-chat-button",
+      "session-list", "session-search", "session-count", "session-library-toggle", "new-chat-button",
+      "session-library-page", "library-session-list", "library-search", "library-back-button",
       "connection-label", "conversation-title", "conversation-scroll", "transcript",
+      "session-open-loading", "session-loading-label", "session-state",
       "composer", "composer-input", "composer-expand", "send-button", "listen-button", "listening-label",
-      "input-mode-hint", "mode-label", "mode-button", "mode-button-label", "session-state",
+      "input-mode-hint", "mode-label", "mode-button", "mode-button-label",
       "rename-button", "delete-button", "theme-button", "theme-setting", "settings-panel", "autonomy-setting",
       "voice-setting", "delete-dialog", "rename-dialog", "rename-form", "rename-input",
-      "rename-cancel", "toast-region", "inline-notice", "jump-latest", "sidebar-backdrop",
+      "permission-dialog", "permission-list", "permission-allow", "permission-deny",
+      "question-dialog", "question-form", "question-kind", "question-text", "question-options",
+      "question-custom-label", "question-custom", "question-hint", "question-cancel", "question-send",
+      "rename-cancel", "delete-description", "toast-region", "inline-notice", "jump-latest", "sidebar-backdrop",
       "sidebar-open", "sidebar-close", "sidebar", "sidebar-resizer", "app",
       "attachment-button", "attachment-list", "attachment-dialog", "attachment-cancel", "attachment-root", "attachment-up", "attachment-current-path", "device-file-list", "attachment-picker-status", "attachment-selection-count", "attachment-confirm", "attachment-upload", "attachment-source-label", "attachment-intro", "remote-upload-panel", "remote-upload-help", "slash-button", "slash-menu", "remote-file-input", "speech-model-setting", "speech-voice-setting", "edge-voice-setting", "speech-save-button", "upload-cap-label",
     ];
@@ -92,6 +111,8 @@ class OrionApp extends HTMLElement {
     this.#initializeSidebarResizer();
     this.#resizeComposer();
     this.#syncSettings();
+    this.#view = location.pathname === "/sessions" ? "library" : "chat";
+    this.#syncView();
     if (!this.#speech.recognitionSupported) {
       this.#elements["listen-button"].disabled = true;
       this.#elements["listen-button"].title = "Speech recognition is not available in this browser";
@@ -108,12 +129,30 @@ class OrionApp extends HTMLElement {
 
   #bindEvents() {
     const el = this.#elements;
-    el["new-chat-button"].addEventListener("click", () => this.#newConversation());
+    el["new-chat-button"].addEventListener("click", () => this.#newConversation(true, true));
+    el["session-library-toggle"].addEventListener("click", () => this.#openLibrary());
+    el["library-back-button"].addEventListener("click", () => this.#backToChat());
     el["session-list"].addEventListener("click", (event) => {
+      const control = event.target.closest("[data-action]");
+      const item = event.target.closest("[data-session-id]");
+      const sessionId = control?.dataset.sessionId || item?.dataset.sessionId;
+      if (sessionId) this.#selectSession(sessionId);
+    });
+    el["library-session-list"].addEventListener("click", (event) => {
+      const control = event.target.closest("[data-action]");
+      if (control) {
+        const { action, sessionId } = control.dataset;
+        if (!sessionId) return;
+        if (action === "rename") this.#openRename(sessionId);
+        else if (action === "delete") this.#confirmDelete(sessionId);
+        else if (action === "open") this.#selectSession(sessionId);
+        return;
+      }
       const item = event.target.closest("[data-session-id]");
       if (item) this.#selectSession(item.dataset.sessionId);
     });
     el["session-search"].addEventListener("input", () => this.#renderSessions());
+    el["library-search"].addEventListener("input", () => this.#renderLibrary());
     el.composer.addEventListener("submit", (event) => {
       event.preventDefault();
       this.#sendCurrentMessage();
@@ -205,8 +244,21 @@ class OrionApp extends HTMLElement {
       }
       this.#pendingDeleteId = null;
     });
+    el["permission-allow"].addEventListener("click", () => this.#answerPermission(true));
+    el["permission-deny"].addEventListener("click", () => this.#answerPermission(false));
+    el["permission-dialog"].addEventListener("close", () => {
+      if (this.#pendingPermission && this.#pendingPermission.id) this.#answerPermission(false);
+    });
+    el["question-cancel"].addEventListener("click", () => this.#answerQuestion(""));
+    el["question-form"].addEventListener("submit", () => this.#answerQuestion(el["question-custom"].value));
+    el["question-dialog"].addEventListener("close", () => {
+      if (this.#pendingQuestion?.id) this.#answerQuestion("");
+    });
     el["rename-button"].addEventListener("click", () => this.#openRename());
-    el["rename-cancel"].addEventListener("click", () => el["rename-dialog"].close());
+    el["rename-cancel"].addEventListener("click", () => {
+      this.#pendingRenameId = null;
+      el["rename-dialog"].close();
+    });
     el["rename-form"].addEventListener("submit", (event) => this.#renameSession(event));
     el["rename-input"].addEventListener("input", () => el["rename-input"].setCustomValidity(""));
     el["theme-button"].addEventListener("click", () => this.#toggleTheme());
@@ -244,7 +296,24 @@ class OrionApp extends HTMLElement {
       this.#liveStopped = false;
       this.#connectLive();
     });
-    el["jump-latest"].addEventListener("click", () => this.#scrollToLatest());
+    window.addEventListener("popstate", () => {
+      const sessionId = this.#sessionIdFromPath();
+      if (sessionId) {
+        this.#view = "chat";
+        this.#syncView();
+        this.#selectSession(sessionId, null, "none");
+      } else if (location.pathname === "/sessions") {
+        this.#view = "library";
+        this.#syncView();
+        this.#renderPromptHead();
+      } else {
+        this.#view = "chat";
+        this.#newConversation(false);
+        this.#syncView();
+        this.#renderPromptHead();
+      }
+    });
+    el["jump-latest"].addEventListener("click", () => this.#scrollToLatest("instant"));
     el["conversation-scroll"].addEventListener("scroll", () => this.#onConversationScroll(), { passive: true });
     document.querySelector(".topbar").addEventListener("focusin", () => this.#setHeaderHidden(false));
     el["sidebar-open"].addEventListener("click", () => this.#sidebar(this.dataset.sidebarOpen !== "true"));
@@ -280,10 +349,26 @@ class OrionApp extends HTMLElement {
       this.#syncSettings();
       this.#renderSessions();
       this.#connectionStatus(true);
-      // Always land on an unsaved draft. Existing sessions stay in the library;
-      // merely opening the page must not create or select a JSON conversation.
+      // A direct saved-chat link wins over automatic resume. Otherwise keep
+      // the unsaved draft (or the session library) and resume only on /.
       this.#newConversation(false);
+      const deepLinkSession = this.#sessionIdFromPath();
+      if (this.#view === "library") this.#syncView();
       if (payload.activity) await this.#applyActivity(payload.activity);
+      const bootRuns = payload.activity?.live?.runs || [];
+      const latest = bootRuns[bootRuns.length - 1];
+      let pendingReplySession = "";
+      try { pendingReplySession = localStorage.getItem("orion-resume-reply") || ""; } catch {}
+      if (deepLinkSession) {
+        await this.#selectSession(deepLinkSession, null, "replace");
+      } else if (this.#view !== "library") {
+        if (latest?.session_id) await this.#selectSession(latest.session_id, null, "replace");
+        else if (pendingReplySession
+            && this.#state.sessions.some((session) => session.id === pendingReplySession)) {
+          await this.#selectSession(pendingReplySession, null, "replace");
+        }
+      }
+      this.#renderPromptHead();
       if (this.#state.settings.autolisten) {
         this.#toast("Auto listen is enabled. Tap the microphone to start the loop.");
       }
@@ -355,6 +440,10 @@ class OrionApp extends HTMLElement {
         this.#handleLiveSnapshot(payload).catch(() => {
           // A later pushed revision retries transient transcript refresh failures.
         });
+      } else if (payload.type === "turn_event") {
+        this.#handleTurnEvent(payload).catch(() => {
+          // A later snapshot reconciles any missed live state.
+        });
       } else if (payload.type === "error" && payload.error) {
         this.#toast(payload.error, "error");
       }
@@ -413,9 +502,14 @@ class OrionApp extends HTMLElement {
   #applySettings(settings) {
     const wasListening = this.#state.settings.autolisten;
     const wasSpeaking = this.#state.settings.speak;
+    const wasExpanded = this.#state.settings.show_details;
     this.#state.settings = { ...DEFAULT_SETTINGS, ...settings };
     this.#syncSettings();
-    this.#applyDetails(this.#state.settings.show_details);
+    // Live snapshots repeat unchanged settings after deltas. Only a real
+    // /expand or /collapse change may override manual blob toggles.
+    if (wasExpanded !== this.#state.settings.show_details) {
+      this.#applyDetails(this.#state.settings.show_details);
+    }
     if (wasListening && !this.#state.settings.autolisten) this.#speech.setAutoListen(false);
     if (wasSpeaking && !this.#state.settings.speak) this.#player.stop();
     this.#maxUploadBytes = Number(this.#state.settings.upload_cap_bytes ?? this.#maxUploadBytes);
@@ -437,12 +531,21 @@ class OrionApp extends HTMLElement {
         if (!this.#serverActive.has(sessionId)) this.#stoppingSessions.delete(sessionId);
       }
       for (const sessionId of completedSessionIds(previous, payload.sessions || [])) {
+        // The originating device's SSE stream owns its finish handling in
+        // #sendCurrentMessage, which already marks the session unread when
+        // the user is elsewhere (or the page is hidden).  A snapshot here
+        // must not re-mark it: #selectSession deletes the unread flag on
+        // open even when the fresh reply has not been applied yet, and a
+        // second mark after that delete would be lost on the next render.
+        const ownRun = this.#runs.get(sessionId);
+        if (ownRun && !ownRun.remote) continue;
         const session = (payload.sessions || []).find((item) => item.id === sessionId);
         this.#freshReplies.set(sessionId, session?.last_message_id);
-        if (sessionId !== this.#state.active?.id || document.hidden) {
+        const opening = this.#openingSessionId === sessionId;
+        if (!opening && (sessionId !== this.#state.active?.id || document.hidden)) {
           this.#unreadSessions.add(sessionId);
         }
-        if (sessionId !== this.#state.active?.id) {
+        if (!opening && sessionId !== this.#state.active?.id) {
           this.#toast(`Reply ready in ${session?.title || "another conversation"}`);
           this.#browserNotification(sessionId, { content: session?.preview || "Reply ready" });
         }
@@ -454,6 +557,11 @@ class OrionApp extends HTMLElement {
         const messages = this.#state.active.messages || [];
         this.#state.active = { ...this.#state.active, ...activeSummary, messages };
       }
+      // Rebuild live blobs for runs started on other devices / before a
+      // reload, and drop runs this device still tracks but the server no
+      // longer does (a finished turn's snapshot pass already applied the
+      // reply; a stale placeholder must not linger).
+      if (payload.live?.runs) this.#reconcileLiveRuns(payload.live.runs);
       this.#renderHeader();
       this.#renderSessions();
       this.#syncActivityState();
@@ -461,7 +569,7 @@ class OrionApp extends HTMLElement {
         activeSummary
         && !this.#runs.has(activeId)
         && !this.#serverActive.has(activeId)
-        && Number(activeSummary.message_count || 0) !== (this.#state.active?.messages || []).length
+        && String(this.#state.active?.messages?.at(-1)?.id ?? "") !== String(activeSummary.last_message_id ?? "")
       ) {
         await this.#refreshSessionAfterActivity(activeId, activeSummary.last_message_id);
       }
@@ -475,12 +583,15 @@ class OrionApp extends HTMLElement {
 
   async #refreshSessionAfterActivity(sessionId, expectedReplyId) {
     try {
+      const revision = this.#openingRevision;
       const payload = await api(`/api/sessions/${encodeURIComponent(sessionId)}`);
       if (
         this.#state.active?.id !== sessionId
+        || revision !== this.#openingRevision
         || this.#runs.has(sessionId)
         || String(payload.session.last_message_id ?? "") !== String(expectedReplyId ?? "")
       ) return;
+      this.#setHistoryPage(payload.session);
       this.#state.active = payload.session;
       this.#visibleFreshReply = this.#freshReplies.get(sessionId) ?? null;
       this.#freshReplies.delete(sessionId);
@@ -494,8 +605,260 @@ class OrionApp extends HTMLElement {
     }
   }
 
-  #newConversation(focus = true) {
+  #clearReplyResume(sessionId) {
+    try {
+      if (localStorage.getItem("orion-resume-reply") === sessionId) {
+        localStorage.removeItem("orion-resume-reply");
+      }
+    } catch {}
+  }
+
+  #remoteRunFor(sessionId) {
+    // A run this device did not start (other tab/device, or pre-reload):
+    // same shape #sendCurrentMessage builds, minus the SSE controller.
+    return {
+      session: null,
+      localUser: null,
+      prompt: "",
+      attachments: [],
+      controller: null,
+      label: "Working",
+      thinkingElement: null,
+      userElement: null,
+      liveElement: null,
+      remote: true,
+      replyReceived: false,
+      streamFailed: false,
+      rejected: false,
+      redirecting: false,
+      stopping: false,
+      cancelled: false,
+      prompts: [],
+    };
+  }
+
+  #reconcileLiveRuns(runs) {
+    const liveIds = new Set();
+    for (const snap of runs) {
+      const sessionId = snap.session_id;
+      if (!sessionId) continue;
+      liveIds.add(sessionId);
+      const seenSeq = this.#remoteSeq.get(sessionId) || 0;
+      const run = this.#runs.get(sessionId);
+      const snapshotPrompts = this.#snapshotPrompts(snap);
+      const previousPrompts = run?.prompts || [];
+      if (run) run.prompts = snapshotPrompts.map((prompt) => ({ ...prompt }));
+      if (run && !run.remote) {
+        this.#renderPromptHead();
+        // This device's SSE stream owns the run: never overwrite its live
+        // state from a snapshot (snapshot _progress can lag a delta).
+        // Keep the sticky note too — an empty snapshot live_note must not
+        // clear a trace the server has not flushed yet.
+        continue;
+      }
+      // Dialogs are snapshot state, not seq-ordered deltas: even when the
+      // timeline is caught up (snap.seq <= seenSeq, e.g. this device saw
+      // the turn_events before a reload), a pending permission/question
+      // must still (re)open, and one the server no longer reports must be
+      // dismissed.  Falling through to the full restore below handles
+      // both; the seq check only skips when nothing dialog-shaped is at
+      // stake.
+      const askChanged = JSON.stringify(snapshotPrompts) !== JSON.stringify(previousPrompts);
+      if (run && run.remote && !askChanged && typeof snap.seq === "number" && snap.seq <= seenSeq) {
+        // Already caught up via turn_events; only the label may need a tick.
+        if (this.#state.active?.id === sessionId) this.#syncActivityState(snap.label || "");
+        continue;
+      }
+      let target = run;
+      if (!target) {
+        target = this.#remoteRunFor(sessionId);
+        this.#runs.set(sessionId, target);
+      }
+      target.remote = run ? Boolean(run.remote) : true;
+      if (snap.user_message) target.sessionUser = snap.user_message;
+      target.prompt = snap.prompt || target.prompt || "";
+      target.label = snap.label || "Working";
+      target.stopping = Boolean(snap.cancelling);
+      target.liveItems = (snap.activity_items || []).map((item) => ({ ...item }));
+      target.liveWorking = snap.pending_working || "";
+      // Sticky: an empty live_note/pending here must not clear a note the
+      // server has not flushed yet (tool boundary just classified it).
+      const snapNote = snap.live_note || snap.pending_working || "";
+      if (snapNote) target.liveNote = snapNote;
+      else target.liveNote ||= "";
+      target.liveModel = snap.live_model || "";
+      if (typeof snap.seq === "number") this.#remoteSeq.set(sessionId, snap.seq);
+      target.prompts = snapshotPrompts.map((prompt) => ({ ...prompt }));
+      this.#renderPromptHead();
+      if (this.#state.active?.id === sessionId) {
+        this.#restoreRun(sessionId, target);
+        this.#syncActivityState(target.stopping ? "Stopping" : target.label);
+      }
+    }
+    // Runs the server no longer reports are finished; the completion path
+    // (turn_event or the activity refresh below) already delivered the
+    // outcome.  Drop remote placeholders so their session shows Send.
+    for (const [sessionId, run] of [...this.#runs]) {
+      if (run.remote && !liveIds.has(sessionId)) {
+        this.#dismissAsks(sessionId);
+        run.thinkingElement?.remove();
+        run.liveElement?.remove();
+        this.#runs.delete(sessionId);
+        this.#stoppingSessions.delete(sessionId);
+      }
+    }
+    this.#renderSessions();
+    this.#renderPromptHead();
+  }
+
+  async #handleTurnEvent(payload) {
+    const sessionId = payload.session_id;
+    const event = payload.event;
+    if (!sessionId || !event?.type) return;
+    const viewing = this.#state.active?.id === sessionId;
+    const run = this.#runs.get(sessionId);
+    if (run && !run.remote && payload.run_id !== undefined) {
+      // Our own SSE stream drives this run; the WebSocket echo is a duplicate.
+      return;
+    }
+    if (typeof payload.seq === "number") {
+      const seen = this.#remoteSeq.get(sessionId) || 0;
+      if (payload.seq <= seen) return;
+      this.#remoteSeq.set(sessionId, payload.seq);
+    }
+    let target = run;
+    if (!target) {
+      target = this.#remoteRunFor(sessionId);
+      this.#runs.set(sessionId, target);
+    }
+    if (event.type === "status") {
+      const labels = {
+        received: "Message received",
+        queued: "Waiting for the current turn",
+        thinking: "Thinking",
+      };
+      target.label = labels[event.status] || "Working";
+      if (event.status === "received" && event.message?.role === "user") {
+        target.sessionUser = event.message;
+        target.prompt = event.message.content || target.prompt;
+      }
+      if (viewing) {
+        // Make sure the user line + placeholder exist, then tick the label.
+        if (!target.liveElement && !target.thinkingElement) this.#restoreRun(sessionId, target);
+        this.#updateThinking(target.label, sessionId);
+      }
+      this.#renderSessions();
+      if (viewing) this.#syncActivityState(target.label);
+    } else if (event.type === "delta") {
+      this.#applyDelta(target, sessionId, event, { remote: true });
+    } else if (event.type === "permission" || event.type === "question") {
+      this.#enqueuePrompt(sessionId, event);
+    } else if (event.type === "message") {
+      this.#dismissAsks(sessionId);
+      target.replyReceived = true;
+      target.reply = event.message;
+      const session = event.session || null;
+      target.thinkingElement?.remove();
+      target.liveElement?.remove();
+      target.liveElement = null;
+      target.thinkingElement = null;
+      if (session) this.#updateSession(session);
+      if (viewing) {
+        const messages = (this.#state.active.messages ||= []);
+        if (!messages.some((message) => String(message.id) === String(event.message.id))) {
+          messages.push(event.message);
+        }
+        this.#visibleFreshReply = String(event.message.id);
+        this.#renderTranscript();
+        this.#clearReplyResume(sessionId);
+        if (this.#state.settings.speak) {
+          const fresh = Array.from(this.#elements.transcript.querySelectorAll('chat-message[data-role="assistant"]'))
+            .find((element) => String(element.dataset.messageId) === String(event.message.id));
+          if (fresh) this.#player.speak(event.message, fresh.querySelector('[data-action="speak"]'));
+        }
+      } else {
+        this.#unreadSessions.add(sessionId);
+        this.#freshReplies.set(sessionId, event.message.id);
+        this.#toast(`Reply ready in ${session?.title || "another conversation"}`);
+        this.#browserNotification(sessionId, event.message);
+      }
+      this.#cleanupRun(sessionId, target);
+      this.#renderSessions();
+      if (viewing) this.#syncActivityState();
+    } else if (event.type === "cancelled") {
+      this.#dismissAsks(sessionId);
+      target.cancelled = true;
+      target.stopping = true;
+      this.#stoppingSessions.add(sessionId);
+      target.thinkingElement?.remove();
+      target.liveElement?.remove();
+      target.liveElement = null;
+      target.thinkingElement = null;
+      const sessionUser = target.sessionUser;
+      const stoppedMessage = {
+        id: `stopped-${payload.run_id || sessionId}`,
+        role: "status",
+        content: "Stopped by user",
+        activity_items: target.liveItems?.length
+          ? target.liveItems
+          : ((target.liveNote || target.liveWorking)?.trim() ? [{ kind: "working", text: (target.liveNote || target.liveWorking).trim() }] : []),
+        work_state: "interrupted",
+        created_at: new Date().toISOString(),
+      };
+      if (sessionUser) {
+        target.session = target.session || (viewing ? this.#state.active : null);
+        if (target.session) {
+          target.session.messages ||= [];
+          if (!target.session.messages.some((message) => String(message.id) === String(sessionUser.id))) {
+            target.session.messages.push(sessionUser);
+          }
+        }
+      }
+      if (viewing) this.#showStopped(sessionId, stoppedMessage);
+      else this.#unreadSessions.add(sessionId);
+      this.#cleanupRun(sessionId, target);
+      this.#renderSessions();
+      if (viewing) this.#syncActivityState();
+    } else if (event.type === "error") {
+      this.#dismissAsks(sessionId);
+      target.streamFailed = true;
+      target.thinkingElement?.remove();
+      target.liveElement?.remove();
+      target.liveElement = null;
+      target.thinkingElement = null;
+      if (event.session) this.#updateSession(event.session);
+      if (viewing) {
+        this.#clearReplyResume(sessionId);
+        this.#appendError(event.error || "Inference failed");
+      } else this.#toast(event.error || "Inference failed", "error");
+      this.#cleanupRun(sessionId, target);
+      this.#renderSessions();
+      if (viewing) this.#syncActivityState();
+    } else if (event.type === "done") {
+      this.#cleanupRun(sessionId, target);
+      this.#renderSessions();
+      if (viewing) this.#syncActivityState();
+    }
+  }
+
+  #cleanupRun(sessionId, run) {
+    if (this.#runs.get(sessionId) === run) this.#runs.delete(sessionId);
+    this.#serverActive.delete(sessionId);
+    this.#stoppingSessions.delete(sessionId);
+  }
+
+  #newConversation(focus = true, updateHistory = false) {
+    // NOTE: no view switch here — #load() calls this on every boot to set
+    // up the draft, including on a direct /sessions load where switching
+    // would push "/" and bounce the user off the library page.  User
+    // intents (New button, select, slash actions) switch explicitly.
     if (isBlankSession(this.#state.active) && this.#state.active?.draft) {
+      if (updateHistory) {
+        this.#view = "chat";
+        this.#updateSessionUrl(null);
+        this.#syncView();
+      }
+      this.#renderPromptHead();
       this.#sidebar(false);
       if (focus) this.#elements["composer-input"].focus();
       return this.#state.active;
@@ -506,6 +869,7 @@ class OrionApp extends HTMLElement {
     this.#speech.pause();
     this.#headerLastScroll = 0;
     this.#elements["conversation-scroll"].scrollTop = 0;
+    this.#hideSessionLoading(this.#openingRevision);
     this.#state.active = {
       id: null,
       draft: true,
@@ -516,11 +880,23 @@ class OrionApp extends HTMLElement {
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
     };
+    this.#setHistoryPage(this.#state.active);
     this.#visibleFreshReply = null;
     this.#setHeaderHidden(false);
     this.#renderHeader();
     this.#renderTranscript();
     this.#renderSessions();
+    // A draft has no session id, so the run guards above pass trivially and
+    // would leave this button in the previous chat's Stop state.  A draft
+    // is by definition idle: force Send.
+    this.#state.generating = false;
+    this.#syncActivityState();
+    if (updateHistory) {
+      this.#view = "chat";
+      this.#updateSessionUrl(null);
+      this.#syncView();
+    }
+    this.#renderPromptHead();
     this.#sidebar(false);
     if (focus) this.#elements["composer-input"].focus();
     return this.#state.active;
@@ -537,6 +913,8 @@ class OrionApp extends HTMLElement {
     // selected while the request was in flight.
     if (this.#state.active === source) {
       this.#state.active = payload.session;
+      this.#updateSessionUrl(payload.session.id, "replace");
+      this.#setHistoryPage(payload.session);
       this.#renderHeader();
       this.#renderTranscript();
       this.#renderSessions();
@@ -544,29 +922,110 @@ class OrionApp extends HTMLElement {
     return payload.session;
   }
 
-  async #selectSession(sessionId, provided = null) {
+  #showSessionLoading(sessionId) {
+    // Click-time feedback for opening a saved session: the old
+    // transcript stays in the DOM but is swapped out in the same frame,
+    // so a long history on the wire reads as "loading" (moving atom +
+    // label) instead of a dead click. The clicked row also gets a
+    // spinner + aria-busy and the header title switches to the target
+    // session at once. Restored by #hideSessionLoading on settle.
+    const revision = ++this.#openingRevision;
+    const title = this.#state.sessions.find((session) => session.id === sessionId)?.title
+      || this.#state.active?.title
+      || "conversation";
+    this.#elements.transcript.hidden = true;
+    this.#elements["session-loading-label"].textContent = `Loading ${title}…`;
+    this.#elements["session-open-loading"].hidden = false;
+    this.#elements["session-state"].textContent = "Loading";
+    this.#elements["conversation-title"].textContent = title;
+    this.#elements["conversation-scroll"].setAttribute("aria-busy", "true");
+    this.#elements["conversation-scroll"].scrollTop = 0;
+    this.#renderOpeningSessionRow(sessionId);
+    return revision;
+  }
+
+  #renderOpeningSessionRow(sessionId) {
+    // Click feedback on the row itself: spinner + aria-busy on the
+    // clicked session while its history loads. A plain DOM toggle (no
+    // full list re-render) so the row the user clicked doesn't jump.
+    for (const item of this.#elements["session-list"].querySelectorAll("[data-session-id]")) {
+      const isTarget = item.dataset.sessionId === sessionId;
+      item.dataset.opening = String(isTarget);
+      item.querySelector(".session-open")?.toggleAttribute("aria-busy", isTarget);
+      item.querySelector(".session-spinner[data-opening]")?.remove();
+      if (isTarget && !item.querySelector(".session-spinner[data-opening]")) {
+        const open = item.querySelector(".session-open");
+        const spinner = document.createElement("span");
+        spinner.className = "session-spinner";
+        spinner.dataset.opening = "";
+        spinner.setAttribute("role", "status");
+        spinner.setAttribute("aria-label", "Loading conversation");
+        spinner.style.gridColumn = "2";
+        spinner.style.gridRow = "1 / span 2";
+        spinner.style.alignSelf = "center";
+        // The open button is a 2-col grid (title/preview in col 1,
+        // spinner/details in col 2) — insert after the title so the
+        // spinner lands in the gutter cell, not before the title.
+        const titleEl = open?.querySelector(".session-title");
+        if (open && titleEl) titleEl.after(spinner);
+        else if (open) open.append(spinner);
+      }
+    }
+  }
+
+  #hideSessionLoading(revision) {
+    // The revision guard stops a superseded open from hiding a newer
+    // loader; #newConversation passes the current revision explicitly.
+    if (revision !== this.#openingRevision) return;
+    this.#elements["session-open-loading"].hidden = true;
+    this.#elements.transcript.hidden = false;
+    this.#elements["conversation-scroll"].removeAttribute("aria-busy");
+    this.#renderOpeningSessionRow(null);
+    // Settle the header label to the real state now the load is done —
+    // #renderHeader already ran against the target, but its label
+    // update was skipped while the loader was visible.
+    this.#updateGeneratingLabel();
+  }
+
+  async #selectSession(sessionId, provided = null, historyMode = "push") {
+    if (this.#view !== "chat") this.#showChatView(false);
+    if (this.#state.active?.id !== sessionId) this.#concealPrompt();
     const selectionRevision = ++this.#selectionRevision;
     const freshReply = this.#freshReplies.get(sessionId) ?? null;
     this.#unreadSessions.delete(sessionId);
     this.#renderSessions();
+    // Remember that this session is being opened *now*: a finish that
+    // lands while the fetch below is in flight belongs to the viewed
+    // chat (it will be in the fetched payload), so it must not leave an
+    // unread badge behind on the session the user is looking at.
+    this.#openingSessionId = sessionId;
     if (this.#state.active?.id === sessionId && !provided) {
+      this.#updateSessionUrl(sessionId, historyMode);
       if (freshReply !== null) {
         this.#visibleFreshReply = freshReply;
         this.#freshReplies.delete(sessionId);
         this.#renderTranscript();
       }
+      this.#renderPromptHead();
       this.#sidebarAfterSelection();
       return;
     }
+    // Show the loader immediately, before the await: a long history
+    // takes long enough that the old transcript sitting still reads as
+    // a dead click. Provided sessions (slash commands) skip it — the
+    // payload is already in hand.
+    const loadingRevision = provided ? null : this.#showSessionLoading(sessionId);
     try {
       const payload = provided ? { session: provided } : await api(`/api/sessions/${encodeURIComponent(sessionId)}`);
       if (selectionRevision !== this.#selectionRevision) return;
+      this.#setHistoryPage(payload.session);
       this.#player.stop();
       this.#speech.pause();
       this.#headerLastScroll = 0;
       this.#setHeaderHidden(false);
       this.#elements["conversation-scroll"].scrollTop = 0;
       this.#state.active = payload.session;
+      this.#updateSessionUrl(sessionId, historyMode);
       this.#visibleFreshReply = freshReply;
       this.#freshReplies.delete(sessionId);
       this.#unreadSessions.delete(sessionId);
@@ -575,24 +1034,46 @@ class OrionApp extends HTMLElement {
       this.#renderHeader();
       this.#renderTranscript();
       if (run && !run.replyReceived && !run.streamFailed) this.#restoreRun(sessionId, run);
+      else if (["assistant", "status"].includes(payload.session.messages?.at(-1)?.role)) {
+        this.#clearReplyResume(sessionId);
+      }
       this.#renderSessions();
       this.#sidebarAfterSelection();
       this.#resizeComposer();
-      this.#syncActivityState();
+      this.#syncActivityState(run?.label || "");
+      this.#renderPromptHead();
     } catch (error) {
+      // The header title was switched to the target at click time;
+      // restore it to the session still on screen.
+      this.#renderHeader();
+      this.#renderPromptHead();
       this.#toast(errorMessage(error), "error");
+    } finally {
+      if (loadingRevision !== null) this.#hideSessionLoading(loadingRevision);
+      if (this.#openingSessionId === sessionId) this.#openingSessionId = null;
     }
   }
 
   #restoreRun(sessionId, run) {
     const messages = this.#state.active?.messages || [];
-    const hasUser = messages.some((message) => String(message.id) === String(run.localUser.id)
-      || (message.role === "user" && message.content === run.prompt));
-    if (!hasUser) {
-      messages.push(run.localUser);
-      this.#appendMessage(run.localUser);
+    const userMessage = run.sessionUser || run.localUser;
+    const hasUser = messages.some((message) => String(message.id) === String(userMessage?.id)
+      || (message.role === "user" && message.content === run.prompt && run.prompt));
+    if (!hasUser && userMessage) {
+      messages.push(userMessage);
+      this.#appendMessage(userMessage);
     }
-    run.thinkingElement = this.#thinking(run.stopping ? "Stopping" : run.label);
+    run.thinkingElement?.remove();
+    run.liveElement?.remove();
+    run.liveElement = null;
+    run.thinkingElement = null;
+    if ((run.liveItems?.length || run.liveWorking)) {
+      // Caught up mid-turn (reload / second device): rebuild the blob
+      // from the snapshot instead of starting from an empty placeholder.
+      this.#applyDelta(run, sessionId, { kind: "__restore__", text: "" }, { remote: true });
+      return;
+    }
+    run.thinkingElement = this.#workPlaceholder(run.stopping ? "Stopping" : run.label);
     this.#elements.transcript.append(run.thinkingElement);
     this.#scrollToLatest("instant");
   }
@@ -614,6 +1095,81 @@ class OrionApp extends HTMLElement {
     this.#updateGeneratingLabel();
   }
 
+  #setHistoryPage(session) {
+    const messages = session?.messages || [];
+    this.#historySessionId = session?.id || null;
+    this.#historyHasOlder = session?.has_older === undefined
+      ? messages.length < Number(session?.message_count || 0)
+      : Boolean(session.has_older);
+    this.#historyBefore = session?.next_before
+      ?? (this.#historyHasOlder ? messages[0]?.id ?? null : null);
+    this.#historyLoading = false;
+    this.#historyReady = false;
+  }
+
+  #syncHistoryStatus() {
+    const transcript = this.#elements.transcript;
+    let status = transcript.querySelector(":scope > .history-page-status");
+    if ((!this.#historyHasOlder && !this.#historyLoading) || !this.#state.active?.messages?.length) {
+      status?.remove();
+      return;
+    }
+    if (!status) {
+      status = node("button", "secondary-button history-page-status");
+      status.type = "button";
+      status.addEventListener("click", () => this.#loadOlderMessages());
+      transcript.prepend(status);
+    }
+    status.disabled = this.#historyLoading;
+    status.setAttribute("aria-busy", String(this.#historyLoading));
+    status.textContent = this.#historyLoading ? "Loading earlier messages…" : "Load earlier messages";
+  }
+
+  async #loadOlderMessages() {
+    const session = this.#state.active;
+    const sessionId = session?.id;
+    if (!sessionId || this.#historySessionId !== sessionId || !this.#historyHasOlder
+        || this.#historyLoading || this.#historyBefore == null) return;
+    const before = this.#historyBefore;
+    const revision = this.#selectionRevision;
+    this.#historyLoading = true;
+    this.#syncHistoryStatus();
+    try {
+      const payload = await api(`/api/sessions/${encodeURIComponent(sessionId)}?before=${encodeURIComponent(before)}`);
+      if (revision !== this.#selectionRevision || this.#state.active !== session
+          || String(this.#historyBefore) !== String(before)) return;
+      const messages = session.messages || [];
+      const known = new Set(messages.map((message) => String(message.id)));
+      const older = (payload.session.messages || []).filter((message) => !known.has(String(message.id)));
+      const scroller = this.#elements["conversation-scroll"];
+      const previousHeight = scroller.scrollHeight;
+      const previousTop = scroller.scrollTop;
+      session.messages = [...older, ...messages];
+      this.#historyHasOlder = Boolean(payload.session.has_older);
+      this.#historyBefore = payload.session.next_before ?? null;
+      this.#historyLoading = false;
+      this.#syncHistoryStatus();
+      if (older.length) {
+        const fragment = document.createDocumentFragment();
+        for (const message of older) fragment.append(this.#messageElement(message));
+        const first = this.#elements.transcript.querySelector(":scope > chat-message");
+        if (first) first.before(fragment);
+        else this.#elements.transcript.append(fragment);
+      }
+      // Keep the message the user was reading anchored while height is added above it.
+      scroller.scrollTop = previousTop + (scroller.scrollHeight - previousHeight);
+    } catch (error) {
+      if (revision === this.#selectionRevision && this.#state.active?.id === sessionId) {
+        this.#toast(`Earlier messages could not be loaded: ${errorMessage(error)}`, "error");
+      }
+    } finally {
+      if (revision === this.#selectionRevision && this.#historySessionId === sessionId) {
+        this.#historyLoading = false;
+        this.#syncHistoryStatus();
+      }
+    }
+  }
+
   #renderTranscript() {
     const transcript = this.#elements.transcript;
     const messages = this.#state.active?.messages || [];
@@ -621,7 +1177,16 @@ class OrionApp extends HTMLElement {
       transcript.replaceChildren(this.#emptyState);
       return;
     }
-    transcript.replaceChildren(...messages.map((message) => this.#messageElement(message)));
+    // The last assistant/status message is the latest response: only its
+    // blob follows /expand; every earlier blob renders collapsed.
+    let latestOwnIndex = -1;
+    messages.forEach((message, index) => {
+      if (message.role === "assistant" || message.role === "status") latestOwnIndex = index;
+    });
+    transcript.replaceChildren(...messages.map((message, index) => (
+      this.#messageElement(message, { latest: index === latestOwnIndex })
+    )));
+    this.#syncHistoryStatus();
     if (this.#visibleFreshReply !== null) {
       const fresh = Array.from(transcript.querySelectorAll('chat-message[data-role="assistant"]')).find(
         (element) => String(element.dataset.messageId) === String(this.#visibleFreshReply),
@@ -637,40 +1202,158 @@ class OrionApp extends HTMLElement {
       }
       this.#visibleFreshReply = null;
     }
-    requestAnimationFrame(() => this.#scrollToLatest("instant"));
+    requestAnimationFrame(() => {
+      this.#scrollToLatest("instant");
+      this.#historyReady = true;
+    });
   }
 
-  #messageElement(message) {
+  #messageElement(message, { latest = false, detailsOpen = undefined } = {}) {
     const element = document.createElement("chat-message");
     element.message = {
       ...message,
-      detailsOpen: this.#state.settings.show_details,
+      detailsOpen: detailsOpen ?? Boolean(latest && this.#state.settings.show_details),
     };
+    element.dataset.latestWork = String(latest
+      && (message.role === "assistant" || message.role === "status"));
     return element;
   }
 
-  #appendMessage(message) {
+  #appendMessage(message, { follow = true } = {}) {
     if (this.#emptyState?.isConnected) this.#emptyState.remove();
     const element = this.#messageElement(message);
     this.#elements.transcript.append(element);
-    requestAnimationFrame(() => this.#scrollToLatest());
+    // follow=false: a generated reply/stopped marker must not yank the
+    // view while the user is reading above the 420px stick zone (the
+    // jump-to-latest button remains).  Your own sent message uses the
+    // default, which always jumps to the bottom.
+    requestAnimationFrame(() => (follow ? this.#scrollToLatest() : this.#maybeFollowLatest()));
     return element;
   }
 
+  #syncSessionLibrary() {
+    // Retained name for call sites after a sessions re-render: the library
+    // page (when visible) must reflect the same state as the sidebar.
+    if (this.#view === "library") this.#renderLibrary();
+  }
+
+  #sessionIdFromPath() {
+    const match = location.pathname.match(/^\/sessions\/([^/]+)\/?$/);
+    if (!match) return null;
+    try { return decodeURIComponent(match[1]); } catch { return null; }
+  }
+
+  #sessionPath(sessionId) {
+    return `/sessions/${encodeURIComponent(sessionId)}/`;
+  }
+
+  #updateSessionUrl(sessionId, mode = "push") {
+    const pathname = sessionId ? this.#sessionPath(sessionId) : "/";
+    if (mode === "none" || location.pathname === pathname) return;
+    const method = mode === "replace" ? "replaceState" : "pushState";
+    history[method]({ orionSessionId: sessionId || null }, "", pathname);
+  }
+
+  #isLibraryPath() {
+    return location.pathname === "/sessions";
+  }
+
+  #syncView() {
+    const library = this.#elements["session-library-page"];
+    const main = this.#elements.app?.querySelector(".main-stage") || document.querySelector(".main-stage");
+    if (!library || !main) return;
+    const showLibrary = this.#view === "library";
+    library.hidden = !showLibrary;
+    if (showLibrary) {
+      main.hidden = true;
+      this.#renderLibrary();
+    } else {
+      main.hidden = false;
+    }
+    this.dataset.view = this.#view;
+    this.#renderPromptHead();
+  }
+
+  #openLibrary() {
+    if (this.#view === "library") return;
+    this.#view = "library";
+    if (!this.#isLibraryPath()) history.pushState({}, "", "/sessions");
+    document.title = "Session library | Orion";
+    this.#syncView();
+    this.#elements["library-search"]?.focus();
+  }
+
+  #backToChat() {
+    this.#showChatView();
+  }
+
+  #showChatView(updateHistory = true) {
+    const wasLibrary = this.#view !== "chat";
+    this.#view = "chat";
+    if (updateHistory) this.#updateSessionUrl(this.#state.active?.id || null);
+    this.#syncView();
+    if (wasLibrary) {
+      const active = this.#state.active;
+      document.title = active ? `${active.title} | Orion` : "Orion | Termux-AI";
+    }
+  }
+
+  #renderLibrary() {
+    const list = this.#elements["library-session-list"];
+    if (!list) return;
+    const focused = document.activeElement?.closest?.("[data-session-id]");
+    const focusAction = focused?.dataset.action || "";
+    const focusSessionId = focused?.dataset.sessionId || "";
+    const folded = (this.#elements["library-search"]?.value || "").trim().toLowerCase();
+    const sessions = this.#state.sessions.filter((session) =>
+      `${session.title} ${session.preview}`.toLowerCase().includes(folded),
+    );
+    const activeIds = new Set([...this.#serverActive, ...this.#runs.keys()]);
+    list.render(
+      sessions,
+      this.#state.active?.id,
+      this.#state.sessions.length,
+      activeIds,
+      this.#unreadSessions,
+      true,
+    );
+    if (focusSessionId && list.contains(document.activeElement) === false) {
+      const selector = focusAction
+        ? `[data-action="${focusAction}"][data-session-id="${CSS.escape(focusSessionId)}"]`
+        : `[data-action="open"][data-session-id="${CSS.escape(focusSessionId)}"]`;
+      list.querySelector(selector)?.focus();
+    }
+  }
+
   #renderSessions() {
+    const list = this.#elements["session-list"];
+    // Rebuilding the rows drops DOM focus; if it was on a row control,
+    // restore it to the same control for the same session so keyboard
+    // users don't get dumped at the top of the page on every re-render.
+    const focused = document.activeElement?.closest?.("[data-session-id]");
+    const focusAction = focused?.dataset.action || "";
+    const focusSessionId = focused?.dataset.sessionId || "";
     const folded = this.#elements["session-search"].value.trim().toLowerCase();
     const sessions = this.#state.sessions.filter((session) =>
       `${session.title} ${session.preview}`.toLowerCase().includes(folded),
     );
     this.#elements["session-count"].textContent = String(this.#state.sessions.length);
     const activeIds = new Set([...this.#serverActive, ...this.#runs.keys()]);
-    this.#elements["session-list"].render(
+    list.render(
       sessions,
       this.#state.active?.id,
       this.#state.sessions.length,
       activeIds,
       this.#unreadSessions,
     );
+    this.#syncSessionLibrary();
+    if (this.#view === "library") this.#renderLibrary();
+    if (focusSessionId && list.contains(document.activeElement) === false) {
+      const selector = focusAction
+        ? `[data-action="${focusAction}"][data-session-id="${CSS.escape(focusSessionId)}"]`
+        : `[data-action="open"][data-session-id="${CSS.escape(focusSessionId)}"]`;
+      list.querySelector(selector)?.focus();
+    }
   }
 
   #updateSession(session) {
@@ -816,7 +1499,12 @@ class OrionApp extends HTMLElement {
       if (payload.sessions) this.#state.sessions = sortedSessions(payload.sessions);
       if (payload.command_session) {
         if (this.#state.active?.id === sessionId) {
-          this.#state.active = payload.command_session;
+          const messages = this.#state.active.messages || [];
+          const known = new Set(messages.map((message) => String(message.id)));
+          for (const message of payload.command_session.messages || []) {
+            if (!known.has(String(message.id))) messages.push(message);
+          }
+          this.#state.active = { ...this.#state.active, ...payload.command_session, messages };
           this.#renderTranscript();
         }
         this.#updateSession(payload.command_session);
@@ -825,14 +1513,14 @@ class OrionApp extends HTMLElement {
       this.#renderSessions();
       const action = payload.action || {};
       if (action.type === "select") await this.#selectSession(action.session_id, payload.session || null);
-      else if (action.type === "draft") this.#newConversation();
+      else if (action.type === "draft") { this.#newConversation(true, true); }
       else if (action.type === "mode") {
         this.#state.active.mode = action.mode;
         this.#renderHeader();
       } else if (action.type === "deleted" && this.#state.active?.id === action.session_id) {
         this.#state.active = null;
         if (this.#state.sessions.length) await this.#selectSession(this.#state.sessions[0].id);
-        else this.#newConversation();
+        else this.#newConversation(true, true);
       } else if (action.type === "details") {
         this.#applyDetails(action.open);
       } else if (action.type === "sessions") {
@@ -1165,8 +1853,17 @@ class OrionApp extends HTMLElement {
       }
     }
     if (!session) return;
+    // A session created from a draft must become the viewed chat *now*:
+    // the send below appends the user message + Working blob to the
+    // transcript, and a later switch away must compare against this id.
+    // (Without this, #state.active keeps pointing at the id-less draft
+    // and off-view finish handling misfires on this session's replies.)
+    this.#state.active = session;
 
     const sessionId = session.id;
+    // If this browser closes before the reply is seen, boot returns to this
+    // chat whether the server turn is still live or has already finished.
+    try { localStorage.setItem("orion-resume-reply", sessionId); } catch {}
     const localId = `local-${crypto.randomUUID?.() || `${Date.now()}-${Math.random()}`}`;
     const localUser = {
       id: localId,
@@ -1190,6 +1887,7 @@ class OrionApp extends HTMLElement {
       redirecting: false,
       stopping: false,
       cancelled: false,
+      prompts: [],
     };
     this.#runs.set(sessionId, run);
     run.session.messages ||= [];
@@ -1203,9 +1901,9 @@ class OrionApp extends HTMLElement {
       this.#resizeComposer();
       this.#speech.pause();
       this.#player.stop();
-      run.thinkingElement = this.#thinking(run.label);
+      run.thinkingElement = this.#workPlaceholder(run.label);
       this.#elements.transcript.append(run.thinkingElement);
-      this.#scrollToLatest();
+      this.#maybeFollowLatest();
     }
     this.#syncActivityState(run.label);
     this.#renderSessions();
@@ -1241,48 +1939,78 @@ class OrionApp extends HTMLElement {
           };
           run.label = run.stopping ? "Stopping" : (labels[event.status] || "Working");
           this.#updateThinking(run.label, sessionId);
+        } else if (event.type === "delta") {
+          this.#applyDelta(run, sessionId, event);
+        } else if (event.type === "permission" || event.type === "question") {
+          this.#enqueuePrompt(sessionId, event);
         } else if (event.type === "message") {
+          this.#dismissAsks(sessionId);
           run.replyReceived = true;
           run.reply = event.message;
           run.thinkingElement?.remove();
+          run.liveElement?.remove();
+          run.liveElement = null;
           this.#updateSession(event.session);
-          const viewing = this.#state.active?.id === sessionId;
+          const viewing = this.#state.active?.id === sessionId && !document.hidden;
           if (viewing) {
             run.session = this.#state.active;
             const messages = this.#state.active.messages ||= [];
             if (!messages.some((message) => String(message.id) === String(event.message.id))) {
               messages.push(event.message);
             }
-            const messageElement = this.#appendMessage(event.message);
+            const messageElement = this.#appendMessage(event.message, { follow: false });
             if (this.#state.settings.speak) {
               this.#player.speak(event.message, messageElement.querySelector('[data-action="speak"]'));
             }
+            this.#clearReplyResume(sessionId);
           } else {
             run.session = event.session;
-            this.#toast(`Reply ready in ${event.session.title}`);
+            this.#toast(`Reply ready in ${event.session.title || "another conversation"}`);
           }
-          if (!viewing || document.hidden) {
+          if (!viewing) {
             this.#unreadSessions.add(sessionId);
             this.#freshReplies.set(sessionId, event.message.id);
           }
           this.#renderSessions();
           this.#browserNotification(sessionId, event.message);
         } else if (event.type === "cancelled") {
+          this.#dismissAsks(sessionId);
           run.cancelled = true;
           run.stopping = true;
           this.#stoppingSessions.add(sessionId);
           run.thinkingElement?.remove();
+          run.liveElement?.remove();
+          run.liveElement = null;
+          const stoppedMessage = event.message || (event.activity_items?.length ? {
+            id: `stopped-${crypto.randomUUID?.() || Date.now()}`,
+            role: "status",
+            content: "Stopped by user",
+            activity_items: event.activity_items,
+            work_state: "interrupted",
+            created_at: new Date().toISOString(),
+          } : null);
           if (event.session) this.#updateSession(event.session);
-          this.#showStopped(sessionId, event.message);
+          this.#showStopped(sessionId, stoppedMessage);
           if (this.#state.active?.id === sessionId) {
             this.#commandNotice("Turn stopped. No late assistant reply will be saved.");
           }
         } else if (event.type === "error") {
+          this.#dismissAsks(sessionId);
           run.streamFailed = true;
-          if (this.#state.active?.id === sessionId) {
-            this.#appendError(event.error || "Inference failed");
+          run.thinkingElement?.remove();
+          run.liveElement?.remove();
+          run.liveElement = null;
+          if (event.session) this.#updateSession(event.session);
+          if (event.message) {
+            const errorMessageData = { ...event.message, work_state: "error" };
+            this.#showStopped(sessionId, errorMessageData);
           }
-          this.#toast(event.error || "Inference failed", "error");
+          if (this.#state.active?.id === sessionId) {
+            this.#clearReplyResume(sessionId);
+            this.#appendError(event.error || "Inference failed");
+          } else {
+            this.#toast(event.error || "Inference failed", "error");
+          }
         }
       });
       if (!run.replyReceived && !run.streamFailed && !run.cancelled) {
@@ -1293,6 +2021,7 @@ class OrionApp extends HTMLElement {
     } catch (error) {
       const intentionalAbort = error?.name === "AbortError" && run.stopping;
       if (run.rejected) {
+        this.#clearReplyResume(sessionId);
         run.session.messages = (run.session.messages || []).filter((message) => message.id !== localId);
         run.userElement?.remove();
         if (this.#state.active?.id === sessionId && !input.value.trim()) {
@@ -1307,10 +2036,11 @@ class OrionApp extends HTMLElement {
           ? errorMessage(error)
           : `${errorMessage(error)} The server may have received your message. Reopen the chat before sending it again.`;
         if (this.#state.active?.id === sessionId) this.#appendError(detail);
-        this.#toast(errorMessage(error), "error");
+        else this.#toast(errorMessage(error), "error");
       }
     } finally {
       run.thinkingElement?.remove();
+      run.liveElement?.remove();
       if (this.#runs.get(sessionId) === run) this.#runs.delete(sessionId);
       if (run.replyReceived || run.cancelled) this.#serverActive.delete(sessionId);
       this.#syncActivityState();
@@ -1342,7 +2072,7 @@ class OrionApp extends HTMLElement {
       this.#showStopped(sessionId, payload.message);
       run?.controller.abort();
       if (this.#state.active?.id === sessionId) {
-        this.#commandNotice("Stop requested. An in-flight provider call ends at its next safe boundary; no late reply will be saved.");
+        this.#commandNotice("Stopped at once, like Ctrl+C. No late reply will be saved.");
       }
     } catch (error) {
       this.#stoppingSessions.delete(sessionId);
@@ -1381,6 +2111,370 @@ class OrionApp extends HTMLElement {
     }
   }
 
+  #parseDeltaJson(text) {
+    try {
+      const parsed = JSON.parse(text || "{}");
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  #flushRunWorking(run) {
+    const text = (run.liveWorking || "").trim();
+    run.liveWorking = "";
+    if (text) run.liveItems.push({ kind: "working", text });
+  }
+
+  #liveBlobItems(run) {
+    // Classified items only.  The newest unclassified segment
+    // (run.liveWorking) is NOT part of the blob: it renders live inside
+    // .message-content.markdown (see #syncLiveBlob) and joins this ordered
+    // timeline only when a tool_call / reasoning burst classifies it.
+    // Rendering it in both places is what duplicated traces before.
+    return [...(run.liveItems || [])];
+  }
+
+  #liveWorkingNote(run) {
+    // The newest working trace, shown in the chat body while streaming.
+    // STICKY: flushing the pending buffer into the blob timeline at a
+    // tool/reasoning boundary must NOT clear this — the trace stays in
+    // .message-content.markdown until a newer working trace replaces it
+    // or the final answer flushes it out (the live element is replaced
+    // wholesale on completion, so nothing here can leak into the answer).
+    return String(run.liveNote || run.liveWorking || "").trim();
+  }
+
+  #syncLiveBlob(run, sessionId) {
+    if (!run.liveElement) return;
+    const base = run.liveElement.message || {};
+    const wasOpen = run.liveElement.querySelector(".work-blob")?.open;
+    // Preserve each nested Thinking/tool block's open state across the
+    // re-render a streaming delta triggers, so toggling one mid-turn
+    // actually sticks.  Only the outer blob + nested blocks are tracked;
+    // new blocks fall back to the /expand default.
+    const wasNested = Array.from(
+      run.liveElement.querySelectorAll(".work-blob .trace-details"),
+    ).map((details) => details.open);
+    run.liveElement.message = {
+      ...base,
+      role: "assistant",
+      id: `live-${sessionId}`,
+      model: run.liveModel || base.model || "",
+      // Live (work_state=working): the newest working trace streams
+      // inside .message-content.markdown via live_working_note.  It is
+      // sticky — tool boundaries classify the pending buffer into the
+      // blob but leave the note showing — and flushes out only when the
+      // authoritative final content arrives (the final message event
+      // replaces this element wholesale, so the note never survives as
+      // answer text).
+      content: "",
+      live_working_note: this.#liveWorkingNote(run),
+      reasoning: "", working_trace: "", working_events: [],
+      activity_items: this.#liveBlobItems(run),
+      work_state: "working",
+      detailsOpen: wasOpen === undefined ? this.#state.settings.show_details : wasOpen,
+      nestedOpen: wasNested,
+    };
+  }
+
+  #applyDelta(run, sessionId, event, options = {}) {
+    // DOM work only happens for the viewed session; state updates below run
+    // regardless so a run started here keeps its timeline while the user
+    // looks at another chat (and a remote run stays caught up).
+    const viewing = this.#state.active?.id === sessionId;
+    const restore = event.kind === "__restore__";
+    if (!run.liveElement && !viewing && !restore) {
+      // Not viewed and nothing to show yet: still classify below, but the
+      // element is built lazily by #restoreRun if the user opens the chat.
+      run.liveItems ||= [];
+      run.liveWorking ||= "";
+      run.liveNote ||= "";
+      run.liveModel ||= "";
+    }
+    if (!run.liveElement && (viewing || restore)) {
+      const placeholderOpen = run.thinkingElement?.querySelector(".work-blob")?.open;
+      run.liveItems = restore ? (run.liveItems || []) : [];
+      run.liveWorking = restore ? (run.liveWorking || "") : "";
+      run.liveNote = restore ? (run.liveNote || run.liveWorking || "") : "";
+      run.liveModel = restore ? (run.liveModel || "") : "";
+      run.liveElement = this.#messageElement({
+        id: `live-${sessionId}`,
+        role: "assistant",
+        content: "",
+        reasoning: "",
+        working_trace: "",
+        working_events: [],
+        activity_items: [],
+        live_working_note: "",
+        work_state: "working",
+        model: "",
+      }, {
+        latest: true,
+        detailsOpen: placeholderOpen ?? this.#state.settings.show_details,
+      });
+      run.thinkingElement?.remove();
+      run.liveElement.setAttribute("data-live", "");
+      this.#elements.transcript.append(run.liveElement);
+    }
+    // Narration arriving with a tool call is classified as working trace,
+    // exactly like the server-side split; buffered content that never
+    // reaches a tool call becomes the answer and is not shown in the blob.
+    if (event.kind === "reasoning_model") {
+      // Bare model name for the next Thinking segment's meta.
+      run.liveModel = event.text || "";
+    } else if (event.kind === "reasoning") {
+      // Narration buffered before this burst precedes it; flush first so
+      // the live blob keeps terminal order (see the server classifier).
+      this.#flushRunWorking(run);
+      const text = event.text || "";
+      if (text) {
+        const last = run.liveItems[run.liveItems.length - 1];
+        if (last?.kind === "thinking" && last.model === (run.liveModel || "")) {
+          last.text += text;
+        } else {
+          run.liveItems.push({ kind: "thinking", text, model: run.liveModel || "" });
+        }
+      }
+    } else if (event.kind === "content") {
+      // Tentative segment: streams live inside message-content as the
+      // newest working trace (#syncLiveBlob -> live_working_note).  A
+      // tool_call / reasoning burst classifies the buffer into the blob
+      // timeline WITHOUT clearing the note (sticky); the next content
+      // segment is a newer trace and replaces the note.  A plain-answer
+      // ending supersedes the note with the final message.
+      const delta = event.text || "";
+      if (!run.liveWorking && run.liveNote) run.liveNote = "";
+      run.liveWorking = (run.liveWorking || "") + delta;
+      run.liveNote = (run.liveNote || "") + delta;
+    } else if (event.kind === "tool_call") {
+      this.#flushRunWorking(run);
+      const detail = this.#parseDeltaJson(event.text);
+      const name = detail.name || event.text || "Tool";
+      run.label = `Calling ${name}`;
+      if (viewing) this.#updateGeneratingLabel(run.label);
+      const item = {
+        kind: "tool", name, summary: String(detail.summary || ""),
+        output: "", complete: false, _id: detail.id ?? null,
+      };
+      if (name === "shell" && detail.command !== undefined && detail.command !== null) {
+        item.command = String(detail.command);
+      } else if (name === "find_replace") {
+        if (detail.find !== undefined && detail.find !== null) item.find = String(detail.find);
+        if (detail.replace !== undefined && detail.replace !== null) item.replace = String(detail.replace);
+      }
+      run.liveItems.push(item);
+    } else if (event.kind === "tool_result") {
+      const detail = this.#parseDeltaJson(event.text);
+      for (let index = run.liveItems.length - 1; index >= 0; index -= 1) {
+        const item = run.liveItems[index];
+        if (item.kind === "tool" && item.complete === false) {
+          if (detail.id != null && item._id != null && item._id !== detail.id) continue;
+          item.output = String(detail.output || "");
+          item.complete = true;
+          break;
+        }
+      }
+    }
+    if (run.liveElement) {
+      run.liveElement.setAttribute("data-live", "");
+      this.#syncLiveBlob(run, sessionId);
+      if (viewing) this.#maybeFollowLatest();
+    }
+  }
+
+  #snapshotPrompts(snapshot) {
+    if (Array.isArray(snapshot.prompts)) {
+      return snapshot.prompts.filter((prompt) =>
+        prompt && ["permission", "question"].includes(prompt.type) && prompt.id,
+      ).map((prompt) => ({ ...prompt }));
+    }
+    // Compatibility with a pre-FIFO server. New snapshots always use prompts.
+    return [snapshot.permission, snapshot.question].filter(Boolean).map((prompt) => ({
+      ...prompt, type: prompt.type || (prompt.requests ? "permission" : "question"),
+    }));
+  }
+
+  #enqueuePrompt(sessionId, event) {
+    const run = this.#runs.get(sessionId);
+    if (!run || !event?.id) return;
+    run.prompts ||= [];
+    if (!run.prompts.some((prompt) => prompt.type === event.type && prompt.id === event.id)) {
+      run.prompts.push({ ...event });
+    }
+    this.#renderPromptHead();
+  }
+
+  #concealPrompt() {
+    if (this.#pendingPermission) {
+      this.#pendingPermission = null;
+      const dialog = this.#elements["permission-dialog"];
+      if (dialog.open) dialog.close();
+    }
+    if (this.#pendingQuestion) {
+      this.#pendingQuestion = null;
+      const dialog = this.#elements["question-dialog"];
+      if (dialog.open) dialog.close();
+    }
+  }
+
+  #renderPromptHead() {
+    const sessionId = this.#view === "chat" ? this.#state.active?.id : null;
+    const head = sessionId ? this.#runs.get(sessionId)?.prompts?.[0] : null;
+    const pending = this.#pendingPermission || this.#pendingQuestion;
+    const pendingKind = this.#pendingPermission ? "permission" : (this.#pendingQuestion ? "question" : "");
+    const dialog = pendingKind ? this.#elements[`${pendingKind}-dialog`] : null;
+    if (pending && head && pending.sessionId === sessionId
+        && pending.id === head.id && pendingKind === head.type && dialog?.open) return;
+
+    if (pending) {
+      if (this.#pendingPermission) {
+        this.#pendingPermission = null;
+        const permissionDialog = this.#elements["permission-dialog"];
+        if (permissionDialog.open) permissionDialog.close();
+      }
+      if (this.#pendingQuestion) {
+        this.#pendingQuestion = null;
+        const questionDialog = this.#elements["question-dialog"];
+        if (questionDialog.open) questionDialog.close();
+      }
+    }
+    if (!head) return;
+    if (head.type === "permission") this.#showPermission(sessionId, head);
+    else if (head.type === "question") this.#showQuestion(sessionId, head);
+  }
+
+  #speakAsk(id, text) {
+    if (!this.#state.settings.speak || !id || this.#spokenAskIds.has(id)) return;
+    this.#spokenAskIds.add(id);
+    if (!this.#player.speakText(text, "ask")) this.#spokenAskIds.delete(id);
+  }
+
+  #showPermission(sessionId, event) {
+    const head = this.#runs.get(sessionId)?.prompts?.[0];
+    if (this.#view !== "chat" || this.#state.active?.id !== sessionId
+        || head?.type !== "permission" || head.id !== event.id) return;
+    this.#pendingPermission = { sessionId, id: event.id, answering: false };
+    const list = this.#elements["permission-list"];
+    list.replaceChildren(...(event.requests || []).map((request) => {
+      const block = node("div", "permission-request");
+      block.append(node("pre", "", request.what || ""), node("p", "", request.why || ""));
+      return block;
+    }));
+    const dialog = this.#elements["permission-dialog"];
+    if (!dialog.open) dialog.showModal();
+    this.#speakAsk(event.id, event.speak || "");
+  }
+
+  #showQuestion(sessionId, event) {
+    const head = this.#runs.get(sessionId)?.prompts?.[0];
+    if (this.#view !== "chat" || this.#state.active?.id !== sessionId
+        || head?.type !== "question" || head.id !== event.id) return;
+    const el = this.#elements;
+    this.#pendingQuestion = {
+      sessionId, id: event.id, answering: false,
+      options: event.options || [],
+      allowCustom: event.allow_custom !== false,
+      confirm: Boolean(event.confirm),
+    };
+    el["question-kind"].textContent = event.confirm ? "Confirmation" : "Question";
+    el["question-text"].textContent = event.question || "";
+    el["question-options"].replaceChildren(
+      ...(event.options || []).map((option, index) => {
+        const button = node("button", "secondary-button", `${index + 1}. ${option}`);
+        button.type = "button";
+        button.addEventListener("click", () => this.#answerQuestion(String(option)));
+        return button;
+      }),
+    );
+    const custom = el["question-custom"];
+    custom.value = "";
+    custom.placeholder = event.options?.length ? "Or type your own answer" : "Your answer";
+    el["question-custom-label"].hidden = !this.#pendingQuestion.allowCustom;
+    custom.hidden = !this.#pendingQuestion.allowCustom;
+    el["question-send"].hidden = !this.#pendingQuestion.allowCustom;
+    el["question-hint"].textContent = event.options?.length
+      ? "Pick an option, or type your own answer."
+      : (event.confirm ? "Answer yes or no." : "Type your answer.");
+    const dialog = el["question-dialog"];
+    if (!dialog.open) dialog.showModal();
+    (this.#pendingQuestion.allowCustom ? custom : el["question-options"].firstElementChild)?.focus();
+    this.#speakAsk(event.id, event.speak || event.question || "");
+  }
+
+  #removePrompt(sessionId, kind, promptId) {
+    const run = this.#runs.get(sessionId);
+    if (!run?.prompts) return;
+    const index = run.prompts.findIndex((prompt) => prompt.type === kind && prompt.id === promptId);
+    if (index >= 0) run.prompts.splice(index, 1);
+  }
+
+  async #answerQuestion(text) {
+    const pending = this.#pendingQuestion;
+    if (!pending?.id || pending.answering) return;
+    pending.answering = true;
+    const dialog = this.#elements["question-dialog"];
+    dialog.setAttribute("aria-busy", "true");
+    try {
+      await api(`/api/sessions/${encodeURIComponent(pending.sessionId)}/question`, {
+        method: "POST", body: { id: pending.id, text: String(text ?? "") },
+      });
+      this.#removePrompt(pending.sessionId, "question", pending.id);
+      if (this.#pendingQuestion === pending) {
+        this.#pendingQuestion = null;
+        if (dialog.open) dialog.close();
+      }
+    } catch (error) {
+      pending.answering = false;
+      this.#toast(errorMessage(error), "error");
+      this.#requestLiveSync();
+    } finally {
+      dialog.removeAttribute("aria-busy");
+      this.#renderPromptHead();
+    }
+  }
+
+  #dismissAsks(sessionId) {
+    const run = this.#runs.get(sessionId);
+    if (run) run.prompts = [];
+    if (this.#pendingPermission?.sessionId === sessionId) {
+      this.#pendingPermission = null;
+      const dialog = this.#elements["permission-dialog"];
+      if (dialog.open) dialog.close();
+    }
+    if (this.#pendingQuestion?.sessionId === sessionId) {
+      this.#pendingQuestion = null;
+      const dialog = this.#elements["question-dialog"];
+      if (dialog.open) dialog.close();
+    }
+    this.#renderPromptHead();
+  }
+
+  async #answerPermission(approved) {
+    const pending = this.#pendingPermission;
+    if (!pending?.id || pending.answering) return;
+    pending.answering = true;
+    const dialog = this.#elements["permission-dialog"];
+    dialog.setAttribute("aria-busy", "true");
+    try {
+      await api(`/api/sessions/${encodeURIComponent(pending.sessionId)}/permission`, {
+        method: "POST", body: { id: pending.id, approved },
+      });
+      this.#removePrompt(pending.sessionId, "permission", pending.id);
+      if (this.#pendingPermission === pending) {
+        this.#pendingPermission = null;
+        if (dialog.open) dialog.close();
+      }
+    } catch (error) {
+      pending.answering = false;
+      this.#toast(errorMessage(error), "error");
+      this.#requestLiveSync();
+    } finally {
+      dialog.removeAttribute("aria-busy");
+      this.#renderPromptHead();
+    }
+  }
+
   #showStopped(sessionId, message = null) {
     const run = this.#runs.get(sessionId);
     const session = run?.session || (this.#state.active?.id === sessionId ? this.#state.active : null);
@@ -1397,32 +2491,44 @@ class OrionApp extends HTMLElement {
       }
     }
     if (this.#state.active?.id === sessionId) {
+      this.#clearReplyResume(sessionId);
       const exists = Array.from(this.#elements.transcript.querySelectorAll('chat-message[data-role="status"]'))
         .some((element) => String(element.dataset.messageId) === String(stopped.id));
-      if (!exists) this.#appendMessage(stopped);
+      if (!exists) this.#appendMessage(stopped, { follow: false });
     }
   }
 
-  #thinking(label) {
+  #workPlaceholder(label) {
     const wrapper = node("div", "message thinking-message");
     wrapper.dataset.role = "assistant";
-    const card = node("div", "thinking-card");
-    const copy = node("span", "thinking-copy", label);
-    card.append(copy);
-    wrapper.append(card);
+    wrapper.setAttribute("data-live", "");
+    const details = node("details", "work-blob");
+    details.dataset.state = "working";
+    // The in-progress blob is the latest response, so it follows /expand.
+    details.open = Boolean(this.#state.settings.show_details);
+    const summary = node("summary", "work-blob-summary");
+    summary.append(node("span", "work-blob-label", "Working…"));
+    summary.append(icon("chevron"));
+    const body = node("div", "work-blob-body");
+    body.append(node("div", "work-item work-item-working"));
+    details.append(summary, body);
+    wrapper.append(details);
     return wrapper;
   }
 
   #updateThinking(label, sessionId = this.#state.active?.id) {
     const run = this.#runs.get(sessionId);
-    const copy = run?.thinkingElement?.querySelector(".thinking-copy");
-    if (copy) copy.textContent = label;
+    const running = run?.liveElement?.querySelector('.work-item-state');
+    if (running) running.textContent = label && label !== "Working" ? `${label}…` : "Running…";
+    const copy = run?.thinkingElement?.querySelector(".work-blob-label");
+    if (copy) copy.textContent = label === "Stopping" ? "Stopping" : "Working…";
     if (this.#state.active?.id === sessionId) this.#updateGeneratingLabel(label);
   }
 
   #syncActivityState(label = "") {
     const activeId = this.#state.active?.id;
-    const stopping = Boolean(activeId && this.#stoppingSessions.has(activeId));
+    const activeRun = activeId ? this.#runs.get(activeId) : null;
+    const stopping = Boolean(activeId && (this.#stoppingSessions.has(activeId) || activeRun?.stopping));
     const generating = Boolean(activeId && (this.#runs.has(activeId) || this.#serverActive.has(activeId)));
     this.#state.generating = generating;
     this.dataset.generating = String(this.#runs.size > 0 || this.#serverActive.size > 0);
@@ -1430,7 +2536,7 @@ class OrionApp extends HTMLElement {
     send.disabled = stopping;
     send.dataset.state = stopping ? "stopping" : (generating ? "stop" : "send");
     send.setAttribute("aria-label", stopping ? "Stopping reply" : (generating ? "Stop reply" : "Send message"));
-    send.title = stopping ? "Waiting for the next safe boundary" : (generating ? "Stop reply; an in-flight provider call finishes at a safe boundary" : "Send message");
+    send.title = stopping ? "Stopping now" : (generating ? "Stop reply now" : "Send message");
     send.querySelector("use").setAttribute("href", generating ? "#i-stop" : "#i-send");
     send.querySelector("span").textContent = stopping ? "Stopping" : (generating ? "Stop" : "Send");
     this.#elements["attachment-button"].disabled = generating;
@@ -1441,17 +2547,42 @@ class OrionApp extends HTMLElement {
   }
 
   #updateGeneratingLabel(label = "") {
+    // A session open is in flight: the header already says "Loading"
+    // (set by #showSessionLoading) — don't let a generating sync
+    // clobber it back to "Ready" before the transcript lands.
+    if (this.#openingSessionId && !this.#elements["session-open-loading"]?.hidden) return;
     const run = this.#runs.get(this.#state.active?.id);
     this.#elements["session-state"].textContent = this.#state.generating
-      ? (label || run?.label || "Working")
+      ? (run?.stopping ? "Stopping" : (label || run?.label || "Working"))
       : "Ready";
   }
 
   #appendError(message) {
+    // Red left toast, auto-dismissing after a couple of seconds — the
+    // same 2.5s lifetime + exit animation as #toast, anchored left.
+    // #toast(error) is intentionally not also called for these call sites
+    // (the SSE/WS error handlers do both today, so the message would
+    // appear twice); #toast-error-msg dedupes back-to-back repeats.
+    const region = this.#elements["toast-region"];
+    if (region.querySelector('.error-message[data-msg]')?.dataset.msg === String(message)) return;
     const error = node("div", "error-message", message);
+    error.dataset.msg = String(message);
     error.setAttribute("role", "alert");
-    this.#elements.transcript.append(error);
-    this.#scrollToLatest();
+    const finish = () => error.remove();
+    const dismiss = () => {
+      if (error.dataset.leaving === "true") return;
+      error.dataset.leaving = "true";
+      error.setAttribute("aria-hidden", "true");
+      if (matchMedia("(prefers-reduced-motion: reduce)").matches) { finish(); return; }
+      error.addEventListener("animationend", (event) => {
+        if (event.target === error && event.animationName === "error-toast-exit") finish();
+      });
+      const exitMilliseconds = Number.parseFloat(getComputedStyle(error).animationDuration) * 1000;
+      setTimeout(finish, Number.isFinite(exitMilliseconds) && exitMilliseconds > 0 ? exitMilliseconds + 40 : 180);
+    };
+    setTimeout(dismiss, 2500);
+    region.append(error);
+    while (region.childElementCount > 5) region.firstElementChild?.remove();
   }
 
   #guardIdle() {
@@ -1505,6 +2636,11 @@ class OrionApp extends HTMLElement {
     this.#resizeComposer();
   }
 
+  #distanceFromBottom() {
+    const scroller = this.#elements["conversation-scroll"];
+    return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+  }
+
   #scrollToLatest(behavior = "smooth") {
     const scroller = this.#elements["conversation-scroll"];
     const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -1512,10 +2648,21 @@ class OrionApp extends HTMLElement {
     this.#elements["jump-latest"].hidden = true;
   }
 
+  #maybeFollowLatest() {
+    // Streaming follow with a release threshold (420px, the same value
+    // #updateJumpButton uses): while the user is inside that zone the
+    // view stays pinned to the bottom so new text/tool calls are seen;
+    // once they scroll up beyond it, generation must NOT move the page —
+    // the jump-to-latest button (which re-pins) is the way back.
+    if (this.#distanceFromBottom() > FOLLOW_LATEST_THRESHOLD) {
+      this.#updateJumpButton();
+      return;
+    }
+    this.#scrollToLatest();
+  }
+
   #updateJumpButton() {
-    const scroller = this.#elements["conversation-scroll"];
-    const distance = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-    this.#elements["jump-latest"].hidden = distance < 280;
+    this.#elements["jump-latest"].hidden = this.#distanceFromBottom() < FOLLOW_LATEST_THRESHOLD;
   }
 
   #setHeaderHidden(hidden) {
@@ -1524,6 +2671,8 @@ class OrionApp extends HTMLElement {
   }
 
   #onConversationScroll() {
+    const scroller = this.#elements["conversation-scroll"];
+    if (this.#historyReady && scroller.scrollTop <= 80) this.#loadOlderMessages();
     this.#updateJumpButton();
     if (this.#headerFrame) return;
     this.#headerFrame = requestAnimationFrame(() => {
@@ -1598,8 +2747,31 @@ class OrionApp extends HTMLElement {
   }
 
   #applyDetails(open) {
-    this.#elements.transcript.querySelectorAll(".trace-details").forEach((details) => {
-      details.open = Boolean(open);
+    // /expand opens ONLY the latest assistant response's blob (the live
+    // in-progress blob counts as latest); every earlier blob — the
+    // second-last response and older — stays/becomes collapsed.  The
+    // latest blob's nested Thinking/tool blocks follow it; other blobs'
+    // blocks are reset to collapsed too, so nothing older is revealed.
+    const transcript = this.#elements.transcript;
+    const blobs = Array.from(transcript.querySelectorAll(".work-blob"));
+    // Latest = last assistant/status message that OWNS a blob (the newest
+    // response with work to show), falling back to the live in-progress
+    // blob mid-turn.  A plain answer after it must not steal "latest".
+    let latestMessage = null;
+    for (const details of blobs) {
+      const owner = details.closest("chat-message");
+      if (owner && (owner.dataset.role === "assistant" || owner.dataset.role === "status")) {
+        latestMessage = owner;
+      }
+    }
+    blobs.forEach((details) => {
+      const owner = details.closest("chat-message");
+      const isLatest = Boolean(open) && owner
+        && (owner === latestMessage || owner.hasAttribute("data-live"));
+      details.open = isLatest;
+      details.querySelectorAll(".trace-details").forEach((nested) => {
+        nested.open = isLatest;
+      });
     });
   }
 
@@ -1732,37 +2904,66 @@ class OrionApp extends HTMLElement {
     }
   }
 
-  #confirmDelete() {
-    if (!this.#guardIdle() || !this.#state.active) return;
-    this.#pendingDeleteId = this.#state.active.id;
+  #confirmDelete(sessionId = null) {
+    if (!this.#guardIdle()) return;
+    const targetId = sessionId || this.#state.active?.id;
+    if (!targetId) return;
+    const target = this.#state.sessions.find((session) => session.id === targetId)
+      || (this.#state.active?.id === targetId ? this.#state.active : null);
+    if (!target) return;
+    if (this.#elements["delete-description"]) {
+      this.#elements["delete-description"].textContent =
+        `Delete “${target.title}”? This removes the conversation from the shared session folder on this device. It cannot be undone.`;
+    }
+    this.#pendingDeleteId = targetId;
     this.#elements["delete-dialog"].showModal();
   }
 
   async #deleteSession(sessionId) {
     try {
       await api(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
+      const wasActive = this.#state.active?.id === sessionId;
       this.#state.sessions = this.#state.sessions.filter((session) => session.id !== sessionId);
+      this.#unreadSessions.delete(sessionId);
+      this.#freshReplies.delete(sessionId);
+      this.#serverActive.delete(sessionId);
+      if (!wasActive) {
+        // Deleted a background session from the library: the chat on
+        // screen is untouched — just refresh the list in place.
+        this.#renderSessions();
+        this.#renderLibrary();
+        this.#toast("Conversation deleted");
+        return;
+      }
       this.#state.active = null;
       this.#player.stop();
+      this.#showChatView(false);
       if (this.#state.sessions.length) await this.#selectSession(this.#state.sessions[0].id);
-      else this.#newConversation();
+      else this.#newConversation(true, true);
       this.#toast("Conversation deleted");
     } catch (error) {
       this.#toast(errorMessage(error), "error");
     }
   }
 
-  #openRename() {
-    if (!this.#guardIdle() || !this.#state.active) return;
+  #openRename(sessionId = null) {
+    if (!this.#guardIdle()) return;
+    const targetId = sessionId || this.#state.active?.id;
+    if (!targetId) return;
+    const target = this.#state.sessions.find((session) => session.id === targetId)
+      || (this.#state.active?.id === targetId ? this.#state.active : null);
+    if (!target) return;
+    this.#pendingRenameId = targetId;
     this.#elements["rename-input"].setCustomValidity("");
-    this.#elements["rename-input"].value = this.#state.active.title;
+    this.#elements["rename-input"].value = target.title;
     this.#elements["rename-dialog"].showModal();
     this.#elements["rename-input"].select();
   }
 
   async #renameSession(event) {
     event.preventDefault();
-    if (!this.#state.active) return;
+    const targetId = this.#pendingRenameId || this.#state.active?.id;
+    if (!targetId) return;
     const title = this.#elements["rename-input"].value.trim();
     if (!title) {
       this.#elements["rename-input"].setCustomValidity("Enter at least one non-space character.");
@@ -1771,11 +2972,12 @@ class OrionApp extends HTMLElement {
       return;
     }
     try {
-      const payload = await api(`/api/sessions/${encodeURIComponent(this.#state.active.id)}`, {
+      const payload = await api(`/api/sessions/${encodeURIComponent(targetId)}`, {
         method: "PATCH",
         body: { title },
       });
       this.#updateSession(payload.session);
+      this.#pendingRenameId = null;
       this.#elements["rename-dialog"].close();
       this.#toast("Conversation renamed");
     } catch (error) {
@@ -1949,7 +3151,7 @@ class OrionApp extends HTMLElement {
     const typing = event.target.matches("input, textarea, select, [contenteditable=true]");
     if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "n") {
       event.preventDefault();
-      this.#newConversation();
+      this.#newConversation(true, true);
     } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "o") {
       event.preventDefault();
       this.#changeSetting("show_details", !this.#state.settings.show_details,

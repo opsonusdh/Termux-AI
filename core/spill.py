@@ -27,6 +27,7 @@ from __future__ import annotations
 import os
 import re
 import secrets
+import shutil
 import time
 
 import paths
@@ -62,7 +63,9 @@ INLINE_HEAD_RATIO = 0.6
 #: model can fetch the part it needs; a week is long enough for a
 #: multi-day task and short enough that the phone's storage is not eaten
 #: by yesterday's web pages.
-SPILL_RETENTION_DAYS = 7
+SPILL_RETENTION_DAYS = int(app_config.DEFAULT_CONFIG["spill_retention_days"])
+#: Total spill footprint in MiB; 0 disables the size rule.
+SPILL_MAX_MB = int(app_config.DEFAULT_CONFIG["spill_max_mb"])
 
 #: Tools whose *target* is a path, mapped to the argument holding it.
 #: A call that reads inside the spill directory is exempt from spilling.
@@ -74,6 +77,8 @@ _UNSAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 _session_label: str | None = None
 _trigger_cache: tuple[float, int, bool] | None = None
+_retention_cache: tuple[float, int, int] | None = None
+_SESSION_DIR_RE = re.compile(r"^(\d{8}-\d{6})-p(\d+)$")
 
 
 def _safe_name(name: str) -> str:
@@ -92,6 +97,11 @@ def session_label() -> str:
     global _session_label
     if _session_label is None:
         _session_label = f"{time.strftime('%Y%m%d-%H%M%S')}-p{os.getpid()}"
+        try:
+            prune_old_sessions()
+        except Exception:
+            # Cleanup is best-effort and must never block a new session.
+            pass
     return _session_label
 
 
@@ -185,37 +195,120 @@ def should_spill(tool_name: str, args: dict | None, text: str) -> bool:
     return True
 
 
-def _prune_old_sessions(max_age_days: int = SPILL_RETENTION_DAYS) -> None:
-    """Delete the spill directories of sessions that are long gone.
+def _retention_settings() -> tuple[int, int]:
+    """Read age/size retention rules when the config changes."""
+    global _retention_cache
+    try:
+        mtime = os.path.getmtime(paths.CONFIG_FILE)
+    except OSError:
+        mtime = 0.0
+    if _retention_cache and _retention_cache[0] == mtime:
+        return _retention_cache[1], _retention_cache[2]
+    try:
+        config = app_config.load_config()
+        days = int(config.get("spill_retention_days", SPILL_RETENTION_DAYS))
+        max_mb = int(config.get("spill_max_mb", SPILL_MAX_MB))
+    except Exception:
+        days, max_mb = SPILL_RETENTION_DAYS, SPILL_MAX_MB
+    days, max_mb = max(0, days), max(0, max_mb)
+    _retention_cache = (mtime, days, max_mb)
+    return days, max_mb
 
-    A spill file is transient by nature — it exists so the model can fetch
-    the part it needs — but on a phone the storage is small and nobody
-    remembers to clean it.  The directories are named after the session that
-    wrote them, so age is enough to recognise the stale ones.
-    """
-    cutoff = time.time() - (max_age_days * 86400)
+
+def _pid_is_alive(pid: int) -> bool:
+    """Best-effort cross-platform liveness check for a spill owner."""
+    if pid == os.getpid():
+        return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+
+
+def _dir_size(directory: str) -> int:
+    """Recursive payload size in bytes; unreadable entries are skipped."""
+    total = 0
+    for root, _dirs, files in os.walk(directory):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                continue
+    return total
+
+
+def _empty_directory(directory: str) -> None:
+    for entry in os.listdir(directory):
+        target = os.path.join(directory, entry)
+        if os.path.isdir(target):
+            shutil.rmtree(target, ignore_errors=True)
+        else:
+            try:
+                os.remove(target)
+            except OSError:
+                pass
+
+
+def prune_old_sessions(max_age_days: int | None = None,
+                       max_total_mb: int | None = None) -> None:
+    """Prune stale spill sessions, then the oldest payloads over the size cap."""
+    configured_days, configured_mb = _retention_settings()
+    days = configured_days if max_age_days is None else max(0, max_age_days)
+    max_mb = configured_mb if max_total_mb is None else max(0, max_total_mb)
+    current = session_dir() if _session_label is not None else None
+    cutoff = time.time() - (days * 86400)
+    sessions = []
     try:
         entries = os.listdir(paths.SPILL_DIR)
     except OSError:
         return
     for name in entries:
+        match = _SESSION_DIR_RE.fullmatch(name)
+        if not match:
+            continue  # user files and unrelated backups are never touched
         directory = os.path.join(paths.SPILL_DIR, name)
         if not os.path.isdir(directory):
             continue
+        pid = int(match.group(2))
         try:
-            if os.path.getmtime(directory) >= cutoff:
-                continue
+            mtime = os.path.getmtime(directory)
         except OSError:
             continue
-        try:
-            for entry in os.listdir(directory):
-                try:
-                    os.remove(os.path.join(directory, entry))
-                except OSError:
-                    pass
-            os.rmdir(directory)
-        except OSError:
-            pass
+        sessions.append({"path": directory, "pid": pid, "mtime": mtime,
+                         "live": _pid_is_alive(pid)})
+
+    if days > 0:
+        for session in sessions:
+            if session["mtime"] >= cutoff:
+                continue
+            if session["path"] == current:
+                _empty_directory(session["path"])
+            elif not session["live"]:
+                shutil.rmtree(session["path"], ignore_errors=True)
+
+    if max_mb <= 0:
+        return
+    survivors = [session for session in sessions if os.path.isdir(session["path"])]
+    total = sum(_dir_size(session["path"]) for session in survivors)
+    budget = max_mb * 1024 * 1024
+    for session in sorted(survivors, key=lambda item: item["mtime"]):
+        if total <= budget:
+            break
+        # A live owner's files are never deleted to satisfy the size cap.
+        if session["live"] and session["path"] != current:
+            continue
+        size = _dir_size(session["path"])
+        if session["path"] == current:
+            _empty_directory(session["path"])
+        else:
+            shutil.rmtree(session["path"], ignore_errors=True)
+        total -= size
+
+
+def _prune_old_sessions(max_age_days: int | None = None) -> None:
+    """Backward-compatible alias for the retention pruner."""
+    prune_old_sessions(max_age_days=max_age_days)
 
 
 def _write_spill_file(directory: str, filename: str, text: str) -> str:

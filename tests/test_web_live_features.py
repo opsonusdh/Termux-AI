@@ -100,6 +100,32 @@ def test_motion_refinements_keep_accessible_fallbacks(app):
     assert 'closedby="any"' in client.get("/").get_data(as_text=True)
 
 
+def test_permission_dialog_wraps_long_requests_and_scrolls_vertically(app):
+    client = app.test_client()
+    styles = client.get("/static/styles.css").get_data(as_text=True)
+    assert "#permission-dialog { max-height: calc(100dvh - 32px); overflow-y: auto; }" in styles
+    assert "#permission-list { display: grid; max-height: min(360px, 52dvh); margin-top: 14px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }" in styles
+    assert ".permission-request pre {" in styles
+    assert "white-space: pre-wrap;" in styles
+    assert "overflow-wrap: anywhere;" in styles
+    assert "overflow-x: hidden;" in styles
+
+
+def test_live_reasoning_segments_are_separated_not_glued(app):
+    # Each reasoning segment is its own ordered activity item inside the
+    # one work blob, so segments cannot glue onto each other.
+    app_js = app.test_client().get("/static/app.js").get_data(as_text=True)
+    assert "run.liveItems.push({ kind: \"thinking\"" in app_js
+    # Live blob items = classified timeline + newest pending segment
+    # (never raw accumulated answer text, which duplicated the traces).
+    assert "activity_items: this.#liveBlobItems(run)" in app_js
+    assert "liveText" not in app_js and "live_text" not in app_js
+    components_js = app.test_client().get(
+        "/static/js/components.js").get_data(as_text=True)
+    assert "work-blob" in components_js
+    assert "activity_items" in components_js
+
+
 def test_help_command_is_a_persistent_python_rendered_chat_exchange(app):
     client = app.test_client()
     session = client.post("/api/sessions", json={}).get_json()["session"]
@@ -375,3 +401,270 @@ def test_broker_does_not_close_a_quiet_healthy_socket(monkeypatch):
         thread.join(2)
     assert not thread.is_alive()
     assert broker.client_count == 0
+
+# --- Live multi-session turns (WebSocket fan-out, snapshot, per-session) ---
+
+
+class _GatedRunner(ChatRunner):
+    """Real ChatRunner whose fake client blocks until released."""
+
+    def __init__(self, release):
+        super().__init__()
+        self.release = release
+        self.started = threading.Event()
+
+        def ask_ai(prompt, history=None, voice=False, on_delta=None):
+            self.started.set()
+            on_delta("reasoning", "thinking aloud")
+            on_delta("content", "Working on it. ")
+            assert self.release.wait(timeout=10)
+            on_delta("content", "Done now.")
+            return "Done now."
+
+        self._client = type("C", (), {
+            "ask_ai": staticmethod(ask_ai),
+            "ask_agent": staticmethod(lambda *a, **k: "agent reply"),
+            "get_last_response_metadata": staticmethod(
+                lambda: {
+                    "state": "complete",
+                    "provider": "fake",
+                    "model": "m1",
+                    "activity_items": [
+                        {"kind": "thinking", "text": "thinking aloud", "model": "m1"},
+                        {"kind": "working", "text": "Working on it. Done now."},
+                    ],
+                }
+            ),
+        })()
+
+
+@pytest.fixture()
+def gated_app(tmp_path, monkeypatch):
+    data = {"tts_enabled": False, "autolisten": False, "notify": False,
+            "show_details": False, "autonomous": False}
+    monkeypatch.setattr("web.server.display_state.configure", lambda *a, **k: None)
+    monkeypatch.setattr("web.server.display_state.is_expanded", lambda: False)
+    monkeypatch.setattr("web.server.app_config.load_config", lambda: dict(data))
+    monkeypatch.setattr("web.server.app_config.save_config", lambda **u: {**data, **u})
+    release = threading.Event()
+    runner = _GatedRunner(release)
+    store = SessionStore(sessions_dir=str(tmp_path / "logs"))
+    application = create_app({"TESTING": True}, session_store=store, runner=runner)
+    return application, runner, release
+
+
+def _send_async(application, session_id, message):
+    result = {}
+
+    def run():
+        client = application.test_client()
+        resp = client.post(
+            f"/api/sessions/{session_id}/messages", json={"message": message})
+        result["body"] = resp.get_data(as_text=True)
+        result["status"] = resp.status_code
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread, result
+
+
+def test_live_snapshot_carries_in_flight_turn_and_broker_publishes(gated_app):
+    application, runner, release = gated_app
+    client = application.test_client()
+    s1 = client.post("/api/sessions", json={"mode": "chat"}).get_json()["session"]["id"]
+    published = []
+    broker = application.config["LIVE_BROKER"]
+    original = broker.publish
+    broker.publish = lambda payload: published.append(payload) or original(payload)
+
+    thread, result = _send_async(application, s1, "hello there")
+    try:
+        assert runner.started.wait(timeout=10)
+        deadline = time.time() + 10
+        snap = None
+        while time.time() < deadline:
+            snap = client.get("/api/live").get_json()
+            runs = snap["activity"]["live"]["runs"]
+            if runs and runs[0]["activity_items"]:
+                break
+            time.sleep(0.02)
+        assert snap["activity"]["active_sessions"] == [s1]
+        run = snap["activity"]["live"]["runs"][0]
+        assert run["session_id"] == s1
+        assert run["prompt"] == "hello there"
+        assert run["user_message"]["content"] == "hello there"
+        kinds = [item["kind"] for item in run["activity_items"]]
+        assert "thinking" in kinds
+        # Streamed turn events reached the broker with a seq stamp (that
+        # is what lets a snapshot-attaching device skip duplicates).  The
+        # pre-stream "received" status is published before seq tracking
+        # starts and is expected to have none.
+        deltas = [p for p in published
+                  if p["type"] == "turn_event" and p["event"]["type"] == "delta"]
+        assert deltas
+        assert all(isinstance(p.get("seq"), int) for p in deltas)
+    finally:
+        release.set()
+        thread.join(timeout=10)
+    assert not thread.is_alive()
+    assert "Done now." in result["body"]
+    # Run is gone from the snapshot once finished; the reply is persisted.
+    after = client.get("/api/live").get_json()
+    assert after["activity"]["live"]["runs"] == []
+    session = client.get(f"/api/sessions/{s1}").get_json()["session"]
+    assert session["messages"][-1]["content"] == "Done now."
+
+
+def test_second_session_can_send_while_first_is_running(gated_app):
+    application, runner, release = gated_app
+    client = application.test_client()
+    s1 = client.post("/api/sessions", json={"mode": "chat"}).get_json()["session"]["id"]
+    s2 = client.post("/api/sessions", json={"mode": "chat"}).get_json()["session"]["id"]
+
+    t1, r1 = _send_async(application, s1, "first")
+    try:
+        assert runner.started.wait(timeout=10)
+        t2, r2 = _send_async(application, s2, "second")
+        # The second send is accepted and queued (not a 409): its user
+        # message is persisted and shows up in the live snapshot.
+        deadline = time.time() + 10
+        found = False
+        while time.time() < deadline:
+            snap = client.get("/api/live").get_json()
+            ids = {run["session_id"] for run in snap["activity"]["live"]["runs"]}
+            if ids == {s1, s2}:
+                found = True
+                break
+            time.sleep(0.02)
+        assert found
+    finally:
+        release.set()
+        t1.join(timeout=10)
+    assert not t1.is_alive()
+    t2.join(timeout=10)
+    assert not t2.is_alive()
+    assert "Done now." in r1["body"] and "Done now." in r2["body"]
+
+
+class _AskRunner(ChatRunner):
+    """Fake client that parks on a permission ask, then a content delta."""
+
+    def __init__(self):
+        super().__init__()
+        self.started = threading.Event()
+        self.answered = threading.Event()
+
+        def ask(prompt, history=None, voice=False, on_delta=None):
+            self.started.set()
+            on_delta("reasoning", "first thought")
+            from core import permissions
+            permissions._ask_permission([("shell: ls", "needs approval")])
+            self.answered.set()
+            # Post-answer delta: the live snapshot must stop advertising
+            # the (already answered) permission from here on.
+            on_delta("content", "Working after approval. ")
+            # Hold the run in the snapshot long enough for the test to
+            # observe the cleared state before the reply lands.
+            time.sleep(2)
+            return "Done."
+
+        self._client = type("C", (), {
+            "ask_ai": staticmethod(ask),
+            "ask_agent": staticmethod(lambda *a, **k: "agent reply"),
+            "get_last_response_metadata": staticmethod(
+                lambda: {"provider": "fake", "model": "m1"}),
+        })()
+
+
+@pytest.fixture()
+def ask_app(tmp_path, monkeypatch):
+    data = {"tts_enabled": False, "autolisten": False, "notify": False,
+            "show_details": False, "autonomous": False}
+    monkeypatch.setattr("web.server.display_state.configure", lambda *a, **k: None)
+    monkeypatch.setattr("web.server.display_state.is_expanded", lambda: False)
+    monkeypatch.setattr("web.server.app_config.load_config", lambda: dict(data))
+    monkeypatch.setattr("web.server.app_config.save_config", lambda **u: {**data, **u})
+    runner = _AskRunner()
+    store = SessionStore(sessions_dir=str(tmp_path / "logs"))
+    application = create_app({"TESTING": True}, session_store=store, runner=runner)
+    return application, runner
+
+
+def _live_run(client, session_id):
+    runs = client.get("/api/live").get_json()["activity"]["live"]["runs"]
+    return next((r for r in runs if r["session_id"] == session_id), None)
+
+
+def test_answered_permission_is_cleared_from_live_snapshot(ask_app):
+    """Browser-closed regression: after the ask is answered, a snapshot
+    must not keep resurrecting the dialog (a re-answered id 404s).  The
+    turn also has no SSE reader here beyond the send thread itself."""
+    application, runner = ask_app
+    client = application.test_client()
+    s1 = client.post("/api/sessions", json={"mode": "chat"}).get_json()["session"]["id"]
+
+    thread, result = _send_async(application, s1, "run it")
+    try:
+        assert runner.started.wait(timeout=10)
+        deadline = time.time() + 10
+        run = None
+        while time.time() < deadline:
+            run = _live_run(client, s1)
+            if run and run.get("permission"):
+                break
+            time.sleep(0.02)
+        assert run and run["permission"], "pending permission never reached the snapshot"
+        pid = run["permission"]["id"]
+        # Answer it (this is what a reopened browser would do).
+        resp = client.post(f"/api/sessions/{s1}/permission",
+                           json={"id": pid, "approved": True})
+        assert resp.status_code == 200, resp.get_json()
+        # The next content delta moves inference past the ask: the
+        # snapshot must now report no pending permission/question and a
+        # non-waiting label, or a reattach would re-show the dialog.
+        deadline = time.time() + 10
+        cleared = None
+        while time.time() < deadline:
+            cleared = _live_run(client, s1)
+            if cleared is not None and cleared.get("label") == "Working" \
+                    and not cleared.get("permission") and not cleared.get("question"):
+                break
+            time.sleep(0.02)
+        assert cleared is not None, "run vanished before the clear could be observed"
+        assert not cleared.get("permission"), "answered permission still advertised"
+        assert not cleared.get("question")
+        assert cleared["label"] == "Working"
+        # ...and answering the same id again now correctly 404s instead
+        # of silently succeeding against a stale snapshot.
+        again = client.post(f"/api/sessions/{s1}/permission",
+                            json={"id": pid, "approved": True})
+        assert again.status_code == 404
+    finally:
+        thread.join(timeout=10)
+    assert not thread.is_alive()
+    assert "Done." in result["body"]
+
+
+def test_frontend_contract_live_runs_and_per_session_send():
+    app_js = open("web/static/app.js", encoding="utf-8").read()
+    # Live runs reconcile from snapshots and stream over the WebSocket.
+    assert 'payload.type === "turn_event"' in app_js
+    assert "#handleTurnEvent(payload)" in app_js
+    assert "#reconcileLiveRuns(payload.live.runs)" in app_js
+    assert "#remoteRunFor(sessionId)" in app_js
+    assert "#cleanupRun(sessionId, target)" in app_js
+    # Send/Stop is decided by the *viewed* session only.
+    assert "const generating = Boolean(activeId && (this.#runs.has(activeId) || this.#serverActive.has(activeId)));" in app_js
+    assert "this.#state.generating = generating;" in app_js
+    # A run this device did not start must not be re-rendered by SSE rules,
+    # and deltas for a non-viewed session still classify into run state.
+    assert "if (!run.liveElement && (viewing || restore))" in app_js
+    # Browser-closed reattach: a pending ask re-opens even when the
+    # snapshot seq was already seen (dialogs are snapshot state), a
+    # no-longer-pending ask is dismissed, and boot lands in the running
+    # session instead of a blank draft.
+    assert "const askChanged = JSON.stringify(snapshotPrompts) !== JSON.stringify(previousPrompts);" in app_js
+    assert "target.prompts = snapshotPrompts.map((prompt) => ({ ...prompt }));" in app_js
+    assert "const bootRuns = payload.activity?.live?.runs || [];" in app_js
+    assert 'await this.#selectSession(latest.session_id, null, "replace");' in app_js
+    assert "#dismissAsks(sessionId)" in app_js

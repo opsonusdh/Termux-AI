@@ -28,6 +28,9 @@
     <symbol id="i-stopped" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="m9 9 6 6M15 9l-6 6"/></symbol>
     <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M8 21h8"/></symbol>
     <symbol id="i-speaker" viewBox="0 0 24 24"><path d="M5 10v4h4l5 4V6l-5 4H5Z"/><path d="M17 9a4 4 0 0 1 0 6M19 6a8 8 0 0 1 0 12"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="m8 5 11 7-11 7Z"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></symbol>
+    <symbol id="i-restart" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7M3 4v6h6"/></symbol>
     <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="11" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h2"/></symbol>
     <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M7 7l1 14h8l1-14M10 11v6M14 11v6"/></symbol>
     <symbol id="i-edit" viewBox="0 0 24 24"><path d="m4 20 4-1 11-11-3-3L5 16l-1 4ZM14 7l3 3"/></symbol>
@@ -81,7 +84,7 @@
         <kbd>/</kbd>
       </label>
 
-      <div class="sidebar-section-label"><span>Session library</span><span id="session-count">0</span></div>
+      <button type="button" class="sidebar-section-label" id="session-library-toggle" aria-controls="session-library-page"><span>Session library</span><span class="sidebar-section-heading"><span id="session-count">0</span><svg aria-hidden="true"><use href="#i-folder"/></svg></span></button>
       <session-list id="session-list" class="session-list" aria-label="Saved conversations">
         <div class="session-loading" aria-label="Loading chats"><span></span><span></span><span></span></div>
       </session-list>
@@ -92,6 +95,26 @@
       </div>
       <div class="sidebar-resizer" id="sidebar-resizer" role="separator" aria-label="Resize chat sidebar" aria-orientation="vertical" aria-valuemin="220" aria-valuemax="480" aria-valuenow="296" tabindex="0"></div>
     </aside>
+
+    <section class="session-library-page" id="session-library-page" aria-labelledby="session-library-title" hidden>
+      <header class="library-header">
+        <div class="library-heading">
+          <button type="button" class="secondary-button" id="library-back-button">Back to chat</button>
+          <div>
+            <p class="panel-label">Conversations on this device</p>
+            <h1 id="session-library-title">Session library</h1>
+          </div>
+        </div>
+        <label class="library-search" for="library-search">
+          <svg aria-hidden="true"><use href="#i-search"/></svg>
+          <span class="visually-hidden">Find a conversation</span>
+          <input id="library-search" name="library-search" type="search" placeholder="Find a conversation" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
+        </label>
+      </header>
+      <session-list id="library-session-list" class="library-session-list" aria-label="Saved conversations to rename or delete">
+        <div class="session-loading" aria-label="Loading chats"><span></span><span></span><span></span></div>
+      </session-list>
+    </section>
 
     <main class="main-stage">
       <header class="topbar">
@@ -124,6 +147,22 @@
       </header>
 
       <section class="conversation-scroll" id="conversation-scroll" aria-label="Conversation">
+        <!-- Opening a saved session swaps the transcript for this loading
+             state at click time (the moving atom, same CSS as the
+             empty-state atom) so the click is visibly registered while
+             the full history is still in flight; #renderTranscript
+             replaces it in one move when the payload lands. -->
+        <div class="session-open-loading" id="session-open-loading" role="status" aria-label="Loading conversation" hidden>
+          <div class="atom-logo session-loading-atom" aria-hidden="true">
+            <span class="atom">
+              <span class="atom-core"></span>
+              <span class="atom-orbit atom-orbit-a"></span>
+              <span class="atom-orbit atom-orbit-b"></span>
+              <span class="atom-orbit atom-orbit-c"></span>
+            </span>
+          </div>
+          <p class="session-loading-label" id="session-loading-label">Loading conversation…</p>
+        </div>
         <chat-transcript id="transcript" class="transcript" role="log" aria-live="polite" aria-relevant="additions text">
           <section class="empty-state" id="empty-state">
             <div class="atom-logo empty-atom" id="empty-atom" aria-hidden="true">
@@ -252,7 +291,7 @@
       <form method="dialog">
         <p class="panel-label">Permanent action</p>
         <h2 id="delete-title">Delete this conversation?</h2>
-        <p>This removes the conversation from the shared session folder on this device. It cannot be undone.</p>
+        <p id="delete-description">This removes the conversation from the shared session folder on this device. It cannot be undone.</p>
         <div class="dialog-actions"><button value="cancel" class="secondary-button">Keep chat</button><button value="delete" class="danger-button">Delete chat</button></div>
       </form>
     </dialog>
@@ -262,6 +301,28 @@
         <p class="panel-label">Conversation</p><h2 id="rename-title">Rename chat</h2>
         <label for="rename-input">Name</label><input id="rename-input" name="title" maxlength="120" required autocomplete="off">
         <div class="dialog-actions"><button type="button" class="secondary-button" id="rename-cancel">Cancel</button><button type="submit" class="primary-button">Save name</button></div>
+      </form>
+    </dialog>
+
+    <dialog class="confirm-dialog" id="permission-dialog" aria-labelledby="permission-title">
+      <form method="dialog">
+        <p class="panel-label">Permission</p>
+        <h2 id="permission-title">The AI wants to run:</h2>
+        <div id="permission-list"></div>
+        <div class="dialog-actions"><button type="button" class="danger-button" id="permission-deny">Deny</button><button type="button" class="primary-button" id="permission-allow">Allow</button></div>
+      </form>
+    </dialog>
+
+    <dialog class="confirm-dialog" id="question-dialog" aria-labelledby="question-title">
+      <form id="question-form" method="dialog">
+        <p class="panel-label" id="question-kind">Question</p>
+        <h2 id="question-title">Orion asks:</h2>
+        <p id="question-text"></p>
+        <div id="question-options" class="question-options" role="group" aria-label="Answer options"></div>
+        <label id="question-custom-label" for="question-custom">Your answer</label>
+        <input id="question-custom" class="orion-input" type="text" size="40" autocomplete="off">
+        <p id="question-hint" class="question-hint"></p>
+        <div class="dialog-actions"><button type="button" class="secondary-button" id="question-cancel">Cancel</button><button type="submit" class="primary-button" id="question-send">Answer</button></div>
       </form>
     </dialog>
 

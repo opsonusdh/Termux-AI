@@ -263,3 +263,70 @@ def test_delegate_reasoning_falls_back_to_the_summary_field():
 def test_delegate_reasoning_handles_nothing_at_all():
     assert tool_runtime._delegate_reasoning_text(None, None) == ""
     assert tool_runtime._delegate_reasoning_text("", []) == ""
+
+
+def test_shell_header_prints_before_execution_and_output_after(
+    monkeypatch, expanded_mode
+):
+    """[EXEC] and the command must appear before shell() runs, not after."""
+    seen_before_run: list[str] = []
+    buffer = io.StringIO()
+
+    def fake_shell(bash, timeout=30, total_timeout=None):
+        seen_before_run.append(buffer.getvalue())
+        return "saved result.json"
+
+    monkeypatch.setattr(llm_client, "shell", fake_shell)
+
+    with redirect_stdout(buffer):
+        result = llm_client._dispatch_tool({
+            "function": {
+                "name": "shell",
+                "arguments": json.dumps({
+                    "bash": "echo hello",
+                    "timeout": 1800,
+                    "total_timeout": 1830,
+                }),
+            }
+        })
+
+    from core import ui
+    plain_before = ui.plain(seen_before_run[0])
+    assert "[EXEC] | timeout=1800 | total_timeout=1830" in plain_before
+    assert "echo hello" in plain_before
+    assert "[OUTPUT]" not in plain_before
+
+    printed = buffer.getvalue()
+    assert printed.index("[EXEC] | timeout=1800 | total_timeout=1830") < printed.index("[OUTPUT]")
+    assert printed.index("[OUTPUT]") < printed.index("saved result.json")
+    assert result == "saved result.json"
+
+
+def test_shell_header_prints_before_error_and_output_after(
+    monkeypatch, expanded_mode
+):
+    seen_before_run: list[str] = []
+    buffer = io.StringIO()
+
+    def failing_shell(bash, timeout=30, total_timeout=None):
+        seen_before_run.append(buffer.getvalue())
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(llm_client, "shell", failing_shell)
+
+    with redirect_stdout(buffer):
+        result = llm_client._dispatch_tool({
+            "function": {
+                "name": "shell",
+                "arguments": json.dumps({"bash": "echo fail", "timeout": 60}),
+            }
+        })
+
+    assert "[EXEC] | timeout=60" in seen_before_run[0]
+    assert "[OUTPUT]" not in seen_before_run[0]
+
+    printed = buffer.getvalue()
+    assert printed.index("[EXEC] | timeout=60") < printed.index("[OUTPUT]")
+    assert printed.index("[OUTPUT]") < printed.index("boom")
+    assert "[TOOL ERROR]" in printed
+    assert result == "[TOOL ERROR] shell raised an exception: boom"

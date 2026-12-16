@@ -17,6 +17,7 @@ SLASH_COMMANDS = (
     {"name": "listen", "usage": "/listen", "description": "Listen once and place the transcript in the composer.", "aliases": []},
     {"name": "setvoice", "usage": "/setvoice [status]", "description": "Inspect or change the configured speech model and voices.", "aliases": []},
     {"name": "uploadcap", "usage": "/uploadcap [size|status]", "description": "Set the maximum size of each remote browser upload.", "aliases": ["cap"]},
+    {"name": "histcap", "usage": "/histcap [number|status]", "description": "Set how many entries the CLI history keeps (0 keeps everything).", "aliases": ["hcap"]},
     {"name": "notify", "usage": "/notify [true|false|toggle|status]", "description": "Control notifications when attention is needed.", "aliases": []},
     {"name": "expand", "usage": "/expand", "description": "Expand reasoning and working details.", "aliases": ["e", "details on", "view expanded"]},
     {"name": "collapse", "usage": "/collapse", "description": "Collapse reasoning and working details.", "aliases": ["c", "details off", "view collapsed"]},
