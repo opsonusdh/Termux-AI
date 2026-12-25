@@ -20,7 +20,7 @@ Every private artifact has a scope:
 | WhatsApp chats and logs | Private user communications |
 | SMS messages and phone numbers | Highly sensitive personal data |
 | Location, Wi-Fi scans, battery state | Device telemetry |
-| `memories.txt` | Long-lived personal memory |
+| `memory/` (and the retired `memories.txt`) | Long-lived personal memory |
 | `logs/chunks.jsonl` | Full conversation transcript |
 | `workspace/` outputs | Temporary task artifacts that may contain private data |
 
@@ -84,7 +84,13 @@ Protected files:
 - `.wwebjs_auth/`
 - `logs/chunks.jsonl`
 - `logs/context_archive.jsonl`
-- `memories.txt`
 
-The credential paths are protected in **every** permission mode, including autonomous
-mode — and they are git-ignored, so they cannot reach the remote by accident.
+The credential paths are protected in ordinary, semi, and legacy full-autonomous
+mode, and they are git-ignored so they cannot reach the remote by accident.
+The personal-memory store is deliberately outside the gate: `memory/` and the
+retired `memories.txt` are the agent's own working memory, free to read and
+manage — their content is still personal (see the scope table above), so it
+stays local and is not quoted back at length.
+The sole runtime exception is explicit **full-trust** mode (`/autonomous full`):
+permission checks and credential output redaction are disabled. This does not
+relax the separate rules for user-controlled external side effects.

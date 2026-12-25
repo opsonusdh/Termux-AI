@@ -213,8 +213,11 @@ If any, **MUST** fix errors that are found.
   and `model_supports_tools()` are the machine checks; the test suite fails on a
   violation rather than trusting a convention.
 - **Key Exhaustion & Cooldown:** Persistent error tracking in `llm_client.py` rotates
-  keys after 10 consecutive same-status failures (429 rate limits, for example) and
-  applies a timed cooldown before retrying an exhausted key.
+  keys after consecutive same-status failures (429 rate limits, for example) and
+  applies a timed cooldown before retrying an exhausted key.  The failure count is
+  per mode — chat uses `chat_failure_threshold` (default 2), the agent uses
+  `agent_failure_threshold` (default 10), both live-settable via
+  `/changethreshold <agent|chat> <value>`.
 - **Working Trace Decoupling:** Internal narration never leaks into the answer the
   user reads. `core/llm_client.py` separates the working trace from the final answer
   and shows the trace in its own labelled, collapsable block.
@@ -245,7 +248,7 @@ Termux-AI routes these tasks through a dedicated chain in
    lower-cost sibling with the same typed contract; the third fallback.
 4. **NVIDIA `nvidia/nemotron-3.5-bolt-e4b`** (4B, thinking off) — a fast free
    text model used as the *choice* fallback.
-5. **Google `gemini-2.5-flash`** — the free-tier fallback for every question
+5. **Google `gemini-3.5-flash`** — the free-tier fallback for every question
    type.
 **There is no NVIDIA decision model.**  NVIDIA exposes no decisions endpoint
 (`/v1/decisions`, `/v1/alpha/decisions` and `/v1/decision` all answer HTTP

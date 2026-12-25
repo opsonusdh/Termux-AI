@@ -24,6 +24,7 @@ import core.display_state as display_state
 import core.runtime_log as runtime_log
 import core.ui as ui
 import core.app_config as app_config
+from core import permissions
 import core.speech as speech
 import core.notifier as notifier
 from core.tools import *
@@ -90,8 +91,9 @@ if STT_PATH not in sys.path:
 class _TerminalStreamer:
     """Render streamed deltas without showing the final answer twice."""
 
-    def __init__(self, header: str):
+    def __init__(self, header: str, voice: bool = False):
         self.header = header
+        self.voice = voice
         self.streamed = False
         self._reasoning_open = False
         self._route = ""
@@ -121,7 +123,7 @@ class _TerminalStreamer:
         self._content_parts.clear()
         if not text:
             return
-        print(f"\n{text}")
+        intermediate_print(text, voice=self.voice)
         self._working_parts.append(text)
 
     def _is_only_working_trace(self, reply: str) -> bool:
@@ -172,14 +174,15 @@ class _TerminalStreamer:
             print(render_markdown_terminal(text))
 
 
-def _finish_streamed_reply(streamer: _TerminalStreamer, header: str, reply: str) -> None:
-    """Print the completed reply once through the terminal Markdown renderer."""
+def _finish_streamed_reply(streamer: _TerminalStreamer, header: str, reply: str) -> bool:
+    """Print the reply once; return whether narration already emitted it."""
     narration_only = streamer._is_only_working_trace(reply)
     streamer.finish(show_pending=False)
     if narration_only:
-        return
+        return True
     print(f"\n{header}")
     print(render_markdown_terminal(reply))
+    return False
 
 
 def _send_notification(title: str, message: str) -> None:
@@ -220,40 +223,35 @@ def _update_config(**kwargs) -> dict:
 
 
 def _autonomous_level_of(value) -> str:
-    """Normalize the config's ``autonomous`` value to full/semi/off.
-
-    The same shapes :mod:`core.permissions` accepts: booleans keep their
-    old meaning and the string ``"semi"`` (``half``/``ask`` accepted as
-    aliases) selects the middle mode.
-    """
-    if isinstance(value, str):
-        word = value.strip().lower()
-        if word in ("semi", "half", "ask"):
-            return "semi"
-        if word in ("true", "on", "yes", "1"):
-            return "full"
-        # Unknown words stay off — a typo must not silently grant autonomy.
-        return "off"
-    return "full" if value else "off"
+    """Normalize a config value through the gate's single level mapping."""
+    return permissions.normalize_autonomous_level(value)
 
 
 def _autonomous_next_level(current: str) -> str:
-    """The level ``/autonomous toggle`` moves to.
-
-    Cycles off -> semi -> full -> off, so one key reaches the middle mode
-    instead of forcing full autonomy on the way past.
-    """
-    return {"off": "semi", "semi": "full", "full": "off"}.get(current, "semi")
+    """Cycle off -> semi -> full -> off; full-trust is explicit-only."""
+    return {
+        "off": "semi",
+        "semi": "full",
+        "full": "off",
+        "full-trust": "off",
+    }.get(current, "semi")
 
 
 def _autonomous_config_value(level: str):
-    """The config.json value that selects *level* (True / "semi" / False)."""
-    return {"full": True, "semi": "semi", "off": False}[level]
+    """The config.json value that selects *level*."""
+    return {
+        "full-trust": "full-trust",
+        "full": True,
+        "semi": "semi",
+        "off": False,
+    }[level]
 
 
 def _autonomous_status_str(config: dict) -> str:
     """The human-readable autonomy level for status output."""
     level = _autonomous_level_of(config.get("autonomous", False))
+    if level == "full-trust":
+        return "FULL-TRUST (permission gate and output redaction disabled)"
     if level == "full":
         return ("AUTONOMOUS (permission gate bypassed; "
                 "confidential files refused)")
@@ -292,6 +290,69 @@ def _handle_history_limit_command(command: str) -> bool:
     argument = command.strip().split(" ", 1)[1] if " " in command.strip() else ""
     _stored, message = input_handler.apply_history_limit_command(argument)
     print(ui.notice("ok", message))
+    return True
+
+
+def _handle_spill_retention_command(command: str) -> bool:
+    """Handle /spill; return whether it was consumed."""
+    word = str(command or "").strip().casefold()
+    if not (word == "/spill" or word.startswith("/spill ")):
+        return False
+    try:
+        _stored, message = app_config.configure_spill_retention(
+            command.strip().partition(" ")[2]
+        )
+        print(ui.notice("ok", message))
+    except ValueError as exc:
+        print(ui.notice("warn", str(exc)))
+    return True
+
+
+def _handle_change_threshold_command(command: str) -> bool:
+    """Handle /changethreshold; return whether it was consumed.
+
+    Mirrors the browser command in ``web/commands.py`` so the threshold is
+    settable from the terminal chat as well: ``/changethreshold agent 10``,
+    ``/changethreshold chat 3``, ``/changethreshold status``.
+    """
+    word = str(command or "").strip().casefold()
+    if not (word == "/changethreshold" or word.startswith("/changethreshold ")):
+        return False
+    argument = command.strip().partition(" ")[2]
+    parts = argument.split()
+    usage = "Usage: /changethreshold <agent|chat> <value> or /changethreshold status"
+    if not parts or parts[0].casefold() == "status":
+        if len(parts) > 1:
+            print(ui.notice("warn", usage))
+            return True
+        current = app_config.load_config()
+        print(ui.notice("ok", (
+            f"chat failure threshold: {current.get('chat_failure_threshold', 2)}, "
+            f"agent failure threshold: {current.get('agent_failure_threshold', 10)}."
+        )))
+        return True
+    if len(parts) != 2:
+        print(ui.notice("warn", usage))
+        return True
+    mode, value = parts[0].casefold(), parts[1]
+    if mode not in {"agent", "chat"}:
+        print(ui.notice("warn", "Mode must be 'agent' or 'chat'"))
+        return True
+    if value.casefold() == "status":
+        current = app_config.load_config()
+        print(ui.notice("ok", f"{mode} failure threshold: {current.get(f'{mode}_failure_threshold')}."))
+        return True
+    try:
+        ivalue = int(value)
+    except ValueError:
+        print(ui.notice("warn", "Threshold must be a whole number"))
+        return True
+    if ivalue < 1:
+        print(ui.notice("warn", "Threshold must be at least 1"))
+        return True
+    key = f"{mode}_failure_threshold"
+    app_config.save_config(**{key: ivalue})
+    print(ui.notice("ok", f"{mode} failure threshold is now {ivalue}."))
     return True
 
 
@@ -1741,7 +1802,7 @@ def _start_whatsapp_runtime() -> bool:
     "connection refused" until the plugin was enabled again.
     """
     if not plugin_manager.is_enabled("whatsapp"):
-        print(ui.notice("muted", "WhatsApp plugin disabled — manager not started. Use '/plugin enable whatsapp' to start."))
+        # A disabled plugin is the normal case — start nothing, say nothing.
         return False
     if whatsapp_manager is None:
         print(ui.notice("warn", "Termux-WP is not installed; the gateway cannot start. Install Termux-WP to use WhatsApp tools."))
@@ -1819,10 +1880,10 @@ def chat_loop():
     # The banner, import notices, and a single status row replace the old
     # scattered prints so the terminal always shows a clean, aligned header.
 
-    banner_lines = ui.banner("Termux-AI", "Terminal AI ready.",
-                              version=VERSION)
+    banner_lines = ui.banner("ORION", f"Termux-AI v{VERSION}")
     if banner_lines:
         print(banner_lines)
+        print(ui.hint("Terminal AI ready."))
         # A rule separates the header from the status row below it, so the
         # settings are not read as part of the banner.
         print(ui.rule())
@@ -1855,7 +1916,7 @@ def chat_loop():
     # greets on startup by itself.  The greeting belongs to hands-free voice
     # mode: autolisten enables the feature and /speak supplies the audio.
     if HAS_TTS and config.get("autolisten") and config.get("tts_enabled"):
-        streamer = _TerminalStreamer("AI (Voice) >")
+        streamer = _TerminalStreamer("AI (Voice) >", voice=True)
         try:
             greeting_prompt = (
                 "SYSTEM: Start the conversation naturally like a friendly assistant. "
@@ -1871,8 +1932,10 @@ def chat_loop():
 
             runtime_log.log_user_input(greeting_prompt, source="greeting")
             reply = ask_ai(greeting_prompt, history=greeting_history, voice=config.get("tts_enabled", False) and HAS_TTS, on_delta=streamer)
-            _finish_streamed_reply(streamer, "AI (Voice) >", reply)
-            speak(reply, block=True)
+            narration_only = _finish_streamed_reply(
+                streamer, "AI (Voice) >", reply)
+            if not narration_only:
+                speak(reply, block=True)
             runtime_log.log_assistant_reply(reply, voice=True)
             history.append({"role": "user",      "content": greeting_prompt})
             history.append({"role": "assistant",  "content": reply})
@@ -1984,9 +2047,14 @@ def chat_loop():
                 user_input, source="agent" if agent_mode else "chat"
             )
 
-        # Autonomous mode commands.  One config key holds three levels:
-        # off (gate active) -> semi (gate bypassed, credentials ask) ->
-        # full (gate bypassed, credentials refused).
+        # Four stored levels: off, semi, legacy full (credentials refused),
+        # and explicit full-trust (no permission checks or output redaction).
+        if command_low in ("/autonomous full", "autonomous full",
+                           "/autonomous full-trust", "autonomous full-trust"):
+            config = _update_config(autonomous="full-trust")
+            print(ui.notice("info", "AI Mode: FULL-TRUST (permission gate and credential output redaction fully disabled)"))
+            continue
+
         if command_low in ("/autonomous on", "autonomous on", "/autonomous enable", "autonomous enable", "/autonomous 1", "/autonomous true"):
             config = _update_config(autonomous=True)
             print(ui.notice("info", "AI Mode: AUTONOMOUS (permission gate bypassed; confidential files refused)"))
@@ -2034,7 +2102,10 @@ def chat_loop():
             inline_prompt = command[6:].strip()
             print(ui.notice("info", "Agent mode enabled. Use /normal to return."))
             if inline_prompt:
-                streamer = _TerminalStreamer("Agent AI >")
+                streamer = _TerminalStreamer(
+                    "Agent AI >",
+                    voice=config.get("tts_enabled", False) and HAS_TTS,
+                )
                 try:
                     print(ui.notice("info", "Agent Thinking"))
                     runtime_log.log_user_input(inline_prompt, source="agent")
@@ -2044,9 +2115,10 @@ def chat_loop():
                         voice=config.get("tts_enabled", False) and HAS_TTS,
                         on_delta=streamer,
                     )
-                    _finish_streamed_reply(streamer, "Agent AI >", reply)
+                    narration_only = _finish_streamed_reply(
+                        streamer, "Agent AI >", reply)
                     runtime_log.log_assistant_reply(reply, agent=True)
-                    if config.get("tts_enabled") and HAS_TTS:
+                    if config.get("tts_enabled") and HAS_TTS and not narration_only:
                         speak(reply, block=True)
                     metadata = get_last_response_metadata()
                     assistant_msg = {"role": "assistant", "content": reply}
@@ -2092,6 +2164,10 @@ def chat_loop():
         # the plumbing works by sending one test notification.
         if _handle_history_limit_command(command):
             continue
+        if _handle_spill_retention_command(command):
+            continue
+        if _handle_change_threshold_command(command):
+            continue
 
         if _handle_notify_command(command_low):
             continue
@@ -2130,7 +2206,10 @@ def chat_loop():
             continue
 
         if agent_mode:
-            streamer = _TerminalStreamer("Agent AI >")
+            streamer = _TerminalStreamer(
+                "Agent AI >",
+                voice=config.get("tts_enabled", False) and HAS_TTS,
+            )
             try:
                 print(ui.notice("info", "Agent Thinking"))
                 reply = ask_agent(
@@ -2148,9 +2227,10 @@ def chat_loop():
                 print(ui.notice("error", f"Error: {e}"))
                 continue
 
-            _finish_streamed_reply(streamer, "Agent AI >", reply)
+            narration_only = _finish_streamed_reply(
+                streamer, "Agent AI >", reply)
             runtime_log.log_assistant_reply(reply, agent=True)
-            if config.get("tts_enabled") and HAS_TTS:
+            if config.get("tts_enabled") and HAS_TTS and not narration_only:
                 speak(reply, block=True)
             metadata = get_last_response_metadata()
             assistant_msg = {"role": "assistant", "content": reply}
@@ -2187,7 +2267,8 @@ def chat_loop():
             call_history = chunk_history + call_history
 
         header = "AI (Voice) >" if config.get("tts_enabled") and HAS_TTS else "AI >"
-        streamer = _TerminalStreamer(header)
+        streamer = _TerminalStreamer(
+            header, voice=config.get("tts_enabled", False) and HAS_TTS)
         try:
             reply = ask_ai(
                 user_input,
@@ -2211,8 +2292,8 @@ def chat_loop():
         else:
             runtime_log.log_assistant_reply(reply)
 
-        _finish_streamed_reply(streamer, header, reply)
-        if config.get("tts_enabled") and HAS_TTS:
+        narration_only = _finish_streamed_reply(streamer, header, reply)
+        if config.get("tts_enabled") and HAS_TTS and not narration_only:
             speak(reply, block=True)
 
         # Close the chunk with the final reply, then trigger background summarization.

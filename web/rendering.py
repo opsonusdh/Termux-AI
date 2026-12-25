@@ -7,6 +7,13 @@ import secrets
 
 import bleach
 import mistune
+from mistune.plugins.math import (
+    math,
+    math_in_list,
+    math_in_quote,
+    render_block_math,
+    render_inline_math,
+)
 
 
 MAX_LIVE_HTML_BYTES = 64 * 1024
@@ -134,7 +141,7 @@ def _live_document(source: str, channel: str = "preview") -> str:
 
 class _OrionRenderer(mistune.HTMLRenderer):
     def block_code(self, code: str, info=None) -> str:
-        language = str(info or "").strip().split(maxsplit=1)[0].casefold()
+        language = (str(info or "").strip().split(maxsplit=1) or [""])[0].casefold()
         if language != "html-live":
             return super().block_code(code, info)
         if len(code.encode("utf-8")) > MAX_LIVE_HTML_BYTES:
@@ -157,14 +164,67 @@ class _OrionRenderer(mistune.HTMLRenderer):
         )
 
 
+_BRACKET_BLOCK_MATH_PATTERN = (
+    r"^ {0,3}\\\[(?P<bracket_math_single>[^\n]*?)\\\][ \t]*(?:\n|$)|"
+    r"^ {0,3}\\\[[ \t]*\n(?P<bracket_math_multi>[\s\S]*?)\n\\\][ \t]*(?:\n|$)"
+)
+_DOLLAR_INLINE_MATH_PATTERN = (
+    r"\$\$(?P<display_math_text>(?:[^$\\]|\\.)*?)\$\$|"
+    r"\$(?P<backtick_math_marker>`+)(?P<backtick_math_text>[\s\S]*?)(?P=backtick_math_marker)\$|"
+    r"\$(?!\$)(?!\s)(?P<math_text>(?:[^$\\\n]|\\.)+?)(?<!\s)\$(?!\d)"
+)
+_BRACKET_INLINE_MATH_PATTERN = (
+    r"\\\((?P<bracket_inline_math>(?:[^\\\n]|\\.)+?)\\\)|"
+    r"\\\[(?P<bracket_display_math>(?:[^\\]|\\.)+?)\\\]"
+)
+
+
+def _parse_bracket_block_math(block, match, state):
+    text = match.group("bracket_math_single")
+    if text is None:
+        text = match.group("bracket_math_multi")
+    state.append_token({"type": "block_math", "raw": text})
+    return match.end()
+
+
+def _parse_bracket_inline_math(inline, match, state):
+    text = match.group("bracket_inline_math")
+    kind = "inline_math"
+    if text is None:
+        text = match.group("bracket_display_math")
+        kind = "block_math"
+    state.append_token({"type": kind, "raw": text})
+    return match.end()
+
+
+def _math(md):
+    """Support dollar and backslash LaTeX delimiters in Markdown containers."""
+    math(md)
+    md.inline.specification["inline_math"] = _DOLLAR_INLINE_MATH_PATTERN
+    math_in_list(md)
+    math_in_quote(md)
+    md.block.register(
+        "bracket_block_math", _BRACKET_BLOCK_MATH_PATTERN,
+        _parse_bracket_block_math, before="list",
+    )
+    md.block.insert_rule(md.block.list_rules, "bracket_block_math", before="list")
+    md.block.insert_rule(md.block.block_quote_rules, "bracket_block_math", before="list")
+    md.inline.register(
+        "backslash_math", _BRACKET_INLINE_MATH_PATTERN,
+        _parse_bracket_inline_math, before="escape",
+    )
+    md.renderer.register("block_math", render_block_math)
+    md.renderer.register("inline_math", render_inline_math)
+
+
 _MARKDOWN = mistune.create_markdown(
     renderer=_OrionRenderer(escape=True),
     escape=True,
     hard_wrap=True,
-    plugins=("table", "strikethrough"),
+    plugins=("table", "strikethrough", _math),
 )
 _ALLOWED_TAGS = {
-    "p", "br", "hr", "blockquote", "pre", "code",
+    "p", "br", "hr", "blockquote", "pre", "code", "div", "span",
     "h1", "h2", "h3", "h4", "h5", "h6",
     "ul", "ol", "li", "strong", "em", "del", "a",
     "table", "thead", "tbody", "tr", "th", "td",
@@ -174,6 +234,8 @@ _LANGUAGE_CLASS = re.compile(r"^language-[A-Za-z0-9_+#.-]{1,48}$")
 
 
 def _attribute_filter(tag: str, name: str, value: str) -> bool:
+    if tag in {"div", "span"}:
+        return name == "class" and value == "math"
     if tag == "a":
         return name in {"href", "title"}
     if tag == "code" and name == "class":

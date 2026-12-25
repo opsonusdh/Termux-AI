@@ -19,12 +19,15 @@
     --light-primary: #2b5b84;
     --light-primary-dark: #1e4160;
     --light-secondary: #4a6b46;
+    --light-danger: #a3453d;
     --dark-primary: #639cd9;
     --dark-primary-dark: #4378b0;
     --dark-secondary: #7fa67a;
+    --dark-danger: #cf8579;
     --primary: var(--light-primary);
     --primary-dark: var(--light-primary-dark);
     --secondary: var(--light-secondary);
+    --danger: var(--light-danger);
     --light-canvas: #f1f3f4;
     --light-sidebar: #e8ebee;
     --light-surface: #f8f9fa;
@@ -101,6 +104,7 @@
       --primary: var(--dark-primary);
       --primary-dark: var(--dark-primary-dark);
       --secondary: var(--dark-secondary);
+      --danger: var(--dark-danger);
       --canvas: var(--dark-canvas);
       --sidebar-bg: var(--dark-sidebar);
       --surface: var(--dark-surface);
@@ -125,6 +129,7 @@
       --primary: light-dark(var(--light-primary), var(--dark-primary));
       --primary-dark: light-dark(var(--light-primary-dark), var(--dark-primary-dark));
       --secondary: light-dark(var(--light-secondary), var(--dark-secondary));
+      --danger: light-dark(var(--light-danger), var(--dark-danger));
       --canvas: light-dark(var(--light-canvas), var(--dark-canvas));
       --sidebar-bg: light-dark(var(--light-sidebar), var(--dark-sidebar));
       --surface: light-dark(var(--light-surface), var(--dark-surface));
@@ -146,7 +151,7 @@
 
   @supports not (color: light-dark(white, black)) {
     :root:has(> head > meta[name="color-scheme"][content="light"]) {
-      --primary: var(--light-primary); --primary-dark: var(--light-primary-dark); --secondary: var(--light-secondary);
+      --primary: var(--light-primary); --primary-dark: var(--light-primary-dark); --secondary: var(--light-secondary); --danger: var(--light-danger);
       --canvas: var(--light-canvas); --sidebar-bg: var(--light-sidebar); --surface: var(--light-surface);
       --surface-inset: var(--light-surface-inset); --ink: var(--light-ink); --text: var(--light-text);
       --muted: var(--light-muted); --faint: var(--light-faint); --line: var(--light-line);
@@ -155,7 +160,7 @@
       --secondary-text: var(--light-secondary); --shadow: var(--light-shadow);
     }
     :root:has(> head > meta[name="color-scheme"][content="dark"]) {
-      --primary: var(--dark-primary); --primary-dark: var(--dark-primary-dark); --secondary: var(--dark-secondary);
+      --primary: var(--dark-primary); --primary-dark: var(--dark-primary-dark); --secondary: var(--dark-secondary); --danger: var(--dark-danger);
       --canvas: var(--dark-canvas); --sidebar-bg: var(--dark-sidebar); --surface: var(--dark-surface);
       --surface-inset: var(--dark-surface-inset); --ink: var(--dark-ink); --text: var(--dark-text);
       --muted: var(--dark-muted); --faint: var(--dark-faint); --line: var(--dark-line);
@@ -267,11 +272,18 @@
   .library-search:focus-within { border-color: var(--focus); }
   .library-search svg { width: 17px; height: 17px; }
   .library-search input { width: min(280px, 60vw); min-width: 0; min-height: 26px; border: 0; outline: 0; background: transparent; color: var(--ink); font-size: 13px; }
+  .library-tools { display: flex; align-items: center; gap: 10px; }
+  .library-select-bar { display: flex; align-items: center; gap: 14px; color: var(--muted); font-size: 13px; }
+  .library-select-count { white-space: nowrap; }
+  .library-select-actions { display: flex; align-items: center; gap: 8px; }
+  .library-select-actions .secondary-button, .library-select-actions .danger-button { min-height: 42px; }
   .library-session-list { min-height: 0; flex: 1; overflow-y: auto; padding-top: 10px; scrollbar-width: thin; }
+  /* Native panning stays available until a hold activates selection. */
+  .library-session-list .session-open { touch-action: pan-y; }
+  .library-session-list[data-selecting="true"] .session-open { touch-action: none; user-select: none; }
   .library-session-list .session-item { min-height: 84px; padding: 8px; }
   .library-session-list .session-item-manage { grid-template-columns: minmax(0, 1fr) auto; border-color: var(--line); background: var(--surface); }
   .library-session-list .session-actions { grid-column: 2; grid-row: 1 / span 2; align-self: center; flex-direction: row; gap: 8px; padding-top: 0; padding-right: 6px; opacity: 1; pointer-events: auto; }
-  .library-session-list .session-action { width: auto; height: auto; min-height: 36px; padding: 7px 14px; font-size: 13px; }
   .session-item { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 4px 8px; min-height: 72px; margin: 2px 0; padding: 2px; border: 1px solid transparent; border-radius: var(--radius-medium); background: transparent; transition: background-color var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard); }
   .session-item:hover { border-color: var(--line); background: var(--surface); }
   .session-item:active { border-color: var(--focus); }
@@ -282,11 +294,24 @@
   .session-preview { overflow: hidden; grid-column: 1; color: var(--muted); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
   .session-spinner, .session-unread { grid-column: 2; grid-row: 1 / span 2; align-self: center; justify-self: end; }
   .session-actions { display: flex; grid-column: 2; align-items: center; gap: 2px; padding-top: 6px; padding-right: 4px; }
-  .session-action { width: 32px; height: 32px; }
+  .session-action.icon-button { width: 32px; height: 32px; }
+  .session-action.icon-button:hover { background: var(--surface-inset); }
   .session-action svg { width: 15px; height: 15px; }
-  .session-delete:hover, .session-delete:focus-visible { color: var(--warning); }
-  /* Library page rows always show their labelled Rename/Delete buttons;
-     sidebar rows have no actions at all. */
+  .session-action.session-delete { color: var(--danger); }
+  .session-action.session-delete:hover, .session-action.session-delete:focus-visible { border-color: var(--danger); color: var(--danger); }
+  /* Library rows always show their quiet pencil (rename) and semi-red
+     trash (delete) icon buttons; sidebar rows have no actions at all. */
+  .session-select-mark { display: inline-grid; flex: 0 0 auto; place-items: center; width: 20px; height: 20px; border: 1.5px solid var(--line-strong); border-radius: 50%; color: var(--on-primary); transition: background-color var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard); }
+  .session-select-mark svg { width: 12px; height: 12px; stroke-width: 2.6; opacity: 0; transition: opacity var(--motion-fast) var(--ease-standard); }
+  .session-item[data-selecting="true"] .session-actions { display: none; }
+  .session-item[data-selecting="true"] .session-open { grid-template-columns: auto minmax(0, 1fr) auto; }
+  .session-item[data-selecting="true"] .session-select-mark { grid-column: 1; grid-row: 1 / span 2; align-self: center; }
+  .session-item[data-selecting="true"] .session-title, .session-item[data-selecting="true"] .session-preview { grid-column: 2; }
+  .session-item[data-selecting="true"] .session-details { grid-column: 2 / -1; }
+  .session-item[data-selecting="true"] .session-spinner, .session-item[data-selecting="true"] .session-unread { grid-column: 3; }
+  .session-item[data-selected="true"] { border-color: var(--focus); background: var(--surface-inset); }
+  .session-item[data-selected="true"] .session-select-mark { border-color: var(--focus); background: var(--focus); }
+  .session-item[data-selected="true"] .session-select-mark svg { opacity: 1; }
   .session-spinner { width: 17px; height: 17px; border: 2px solid var(--line-strong); border-top-color: var(--secondary); border-radius: 50%; }
   .session-unread { color: var(--secondary-text); font-size: 10px; font-weight: 600; white-space: nowrap; }
   @media (prefers-reduced-motion: no-preference) {
@@ -503,8 +528,9 @@
   .secondary-button, .danger-button, .primary-button { min-height: 42px; padding: 9px 14px; border-radius: var(--radius-medium); font-size: 12px; font-weight: 600; transition: background-color var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard), transform var(--motion-fast) var(--ease-standard); }
   .secondary-button { border: 1px solid var(--line-strong); background: var(--surface-inset); color: var(--ink); }
   .secondary-button:hover { border-color: var(--focus); }
-  .danger-button { border: 1px solid var(--primary-dark); background: var(--primary-dark); color: var(--on-primary-dark); }
-  .danger-button:hover { outline: 2px solid var(--focus); }
+  .danger-button { border: 1px solid var(--danger); background: var(--danger); color: var(--on-dark); }
+  .danger-button:hover { outline: 2px solid var(--danger); outline-offset: 2px; }
+  .danger-button:disabled { opacity: .45; }
   .primary-button { border: 1px solid var(--primary); background: var(--primary); color: var(--on-primary); }
   .primary-button:hover { background: var(--primary-dark); color: var(--on-primary-dark); }
   :where(.new-chat-button, .mode-button, .send-button, .secondary-button, .danger-button, .primary-button, .auth-submit):active { transform: scale(.98); }
@@ -673,6 +699,7 @@
   .copy-code { position: absolute; top: 3px; right: 5px; display: grid; width: 32px; height: 32px; place-items: center; border-radius: var(--radius-small); background: transparent; color: var(--muted); }
   .copy-code:hover { background: var(--surface); color: var(--ink); }
   .copy-code svg { width: 15px; height: 15px; }
+  .markdown div.math { max-width: 100%; overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; }
   .table-scroll { margin: 16px 0; overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius-medium); }
   .markdown table { width: 100%; border-collapse: collapse; font-size: 13px; }
   .markdown th, .markdown td { padding: 9px 11px; border-bottom: 1px solid var(--line); text-align: left; }
@@ -725,7 +752,7 @@
   :where(button, select, input:not([type="checkbox"], [type="radio"]), [role="button"], nav a, label:has(input[type="checkbox"], input[type="radio"])) { min-block-size: var(--target-size); }
   @media (pointer: coarse) {
     :root { --target-size: 44px; }
-    .icon-button, .send-button, .mode-button, .message-actions .icon-button, .copy-code { min-width: 44px; min-height: 44px; }
+    .icon-button, .send-button, .mode-button, .message-actions .icon-button, .session-action.icon-button, .copy-code { min-width: 44px; min-height: 44px; }
   }
   @container (max-width: 620px) {
     .message[data-role="user"] { width: fit-content; max-width: 94%; }
@@ -749,6 +776,9 @@
     .settings-panel { top: 70px; right: 14px; }
   }
   @media (max-width: 640px) {
+    .library-tools { width: 100%; }
+    .library-search { flex: 1; min-width: 0; }
+    .library-search input { width: 100%; }
     .topbar { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 12px 14px; }
     .conversation-scroll { padding-top: 136px; }
     .file-picker-dialog { padding: 17px; }

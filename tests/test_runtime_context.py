@@ -77,7 +77,7 @@ def test_every_request_carries_the_runtime_context(caller, monkeypatch):
     captured = {}
 
     def _capture(prompt, history, voice, system_content, model_slots,
-                 on_delta=None):
+                 on_delta=None, failure_threshold=None, should_cancel=None):
         captured["system"] = system_content
         return "ok"
 
@@ -102,7 +102,7 @@ def test_only_agent_requests_include_the_agent_addendum(monkeypatch):
     captured = {}
 
     def _capture(prompt, history, voice, system_content, model_slots,
-                 on_delta=None):
+                 on_delta=None, failure_threshold=None, should_cancel=None):
         captured[prompt] = system_content
         return "ok"
 

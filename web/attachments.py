@@ -115,8 +115,9 @@ def multimodal_prompt(text: str, attachments):
     """Return ordinary text, or text plus the shared pipeline's image markers.
 
     The session retains paths rather than pixels. ``core.llm_client`` inlines
-    images only for a vision-capable route and asks Mirage to describe them for
-    a text-only route, preserving the existing ``ask_ai`` return contract.
+    images only for a vision-capable route and asks Moondream — the cloud
+    vision model — to describe them for a text-only route, preserving the
+    existing ``ask_ai`` return contract.
     """
     references = normalize_attachments(attachments)
     prompt = prompt_with_attachments(text, references)

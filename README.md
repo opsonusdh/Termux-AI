@@ -107,10 +107,16 @@ Open the printed loopback URL (normally `http://127.0.0.1:5000/`). The browser U
 - **Answers and thinking:** Python-rendered Markdown, code blocks, tables, copy buttons, native reasoning, and working traces render in distinct channels. Expand thinking controls the default trace state.
 - **Voice and notifications:** Listen once and Auto listen use browser speech recognition. Speak and speaker buttons use Termux-AI's configured cloud speech rotation with Edge TTS fallback, streamed to browser audio rather than MPV. Raw PCM uses Web Audio; compressed audio uses media playback. Notifications use the Notification API when the page is in the background.
 - **Shared controls:** Speak, Auto listen, Notify, Expand thinking, speech provider, and Permission mode use the same configuration as the terminal.
-- **Attachments:** On the host device, select existing files by absolute path without copying them. Remote browsers upload to private temporary storage under the shared `/uploadcap` limit. Images use a vision-capable model or the local Mirage describer; oversized-image fallback is reported explicitly.
+- **Attachments:** On the host device, select existing files by absolute path without copying them. Remote browsers upload to private temporary storage under the shared `/uploadcap` limit. Images use a vision-capable model or the cloud vision describer (Moondream); oversized-image fallback is reported explicitly.
 - **Live previews and motion:** `html-live` fences become sandboxed, network-isolated previews with adaptive height and fullscreen. The responsive composer, drawers, dialogs, toasts, and slash menu have reduced-motion fallbacks.
 
-The server binds to loopback by default. To reach it from another device on a trusted network, use `python -m web --host 0.0.0.0 --allow-remote`; the terminal prints a random token-protected launch URL. Set a non-empty `ORION_WEB_TOKEN` environment variable to use your own token instead, including on loopback. Custom tokens are never printed or added to the launch URL: open the printed URL and enter the configured token on the authentication page. Add `--trust-proxy` only behind a controlled reverse proxy that strips and rewrites forwarding headers. This is a lightweight local interface, not a public deployment server—an SSH tunnel is recommended for remote access.
+The server binds to loopback by default. To reach it from another device on a trusted network, use `python -m web --host 0.0.0.0 --allow-remote`; the terminal prints a random token-protected launch URL. To choose the token yourself and include it in that URL, run:
+
+```bash
+python -m web --host 0.0.0.0 --allow-remote --token 1234abcd
+```
+
+Token precedence is `--token` > `ORION_WEB_TOKEN` > the default behavior (a random token for remote binding, no token on loopback). A non-empty `ORION_WEB_TOKEN` also enables authentication on loopback. Environment-configured tokens are never printed or added to the launch URL: open the printed URL and enter the configured token on the authentication page. Prefer the environment variable to keep a custom token out of shell history and the printed URL. Add `--trust-proxy` only behind a controlled reverse proxy that strips and rewrites forwarding headers. This is a lightweight local interface, not a public deployment server—an SSH tunnel is recommended for remote access.
 
 Saved chats have canonical `/sessions/<id>/` links, `/sessions` opens the session library, and `/` starts an unsaved draft. Permission requests and questions wait in a per-chat FIFO; only the chat you are viewing displays its next prompt.
 
@@ -120,8 +126,11 @@ Saved chats have canonical `/sessions/<id>/` links, `/sessions` opens the sessio
 |---|---|
 | `/session list · save · resume <id> · new · delete <id> · draft` | Manage saved conversations; `new` starts a clean context |
 | `/notify true · false · toggle · status` | Push a notification when the AI waits for you |
-| `/autonomous on · off · semi · status` | Control the permission gate |
+| `/autonomous on · off · semi · full · status` | Control the permission gate; `full` selects full-trust |
 | `/uploadcap <size> · status` (or `/cap`) | Set or inspect the per-file remote-upload limit; `0` disables uploads |
+| `/changethreshold <agent\|chat> <value> · status` | Set or inspect how many consecutive identical API errors a mode tolerates before switching models (chat 2, agent 10) |
+| `/histcap <number> · status` (or `/hcap`) | Set or inspect how many entries the CLI history keeps; `0` keeps everything |
+| `/spill <days> · status` | Set spilled-output retention; `0` disables age-based cleanup (the size cap still applies) |
 | `/agent`, `/agent <request>` | Enter persistent direct agent mode, optionally with an immediate request |
 | `/agent auto` | Run the project Supervisor → Worker → Critic loop |
 | `/normal` / `/chat` | Return to ordinary conversation |
@@ -135,6 +144,8 @@ Saved chats have canonical `/sessions/<id>/` links, `/sessions` opens the sessio
 | `/plugin list · status · enable · disable · setup · disconnect` | Manage plugins |
 | `/mcp list · status · tools · add · remove · enable · disable · connect · disconnect · refresh` | Manage MCP servers |
 | `/help` / `/commands` | Show the in-app command list |
+
+`/autonomous full` (also `/autonomous full-trust`) selects **full-trust**: shell commands skip `permissions.py`, direct file gates approve without scanning, and credential output redaction is disabled. `/autonomous on` keeps the legacy full-autonomous behavior, which still refuses confidential files. The ordinary toggle cycles only through off, semi, and legacy full; full-trust must be selected explicitly. Use it only when you trust every model-generated command and tool result.
 
 Keys: `Enter` sends · `Ctrl+N` inserts a newline · `Ctrl+O` toggles expanded tool detail.
 
@@ -218,10 +229,12 @@ With `"notify": true` (the default), a system notification is pushed whenever th
 | `edge_tts_voice` | string | `"en-US-AndrewNeural"` | Voice used by the Edge fallback |
 | `use_groq` | boolean | `false` | Use Groq for speech-to-text |
 | `show_details` | boolean | `false` | Expanded tool output by default |
-| `autonomous` | `false` \| `"semi"` \| `true` | `false` | Permission-gate level (`false` = ask, `"semi"` = ask on secrets only, `true` = full) |
+| `autonomous` | `false` \| `"semi"` \| `true` \| `"full-trust"` | `false` | Permission-gate level (`false` = ask, `"semi"` = ask on secrets, `true` = legacy full with secrets refused, `"full-trust"` = all checks and output redaction off) |
 | `notify` | boolean | `true` | Notify when the AI waits for you |
 | `spill_trigger_tokens` | integer | `4000` | Tool results above this go to `data/spill/` |
 | `spill_enabled` | boolean | `true` | Set `false` to keep every result inline |
+| `spill_retention_days` | integer | `7` | Days to keep spilled output (`/spill`); `0` disables age-based cleanup |
+| `spill_max_mb` | integer | `100` | Total spill footprint cap; `0` disables size-based cleanup |
 | `browser_upload_max_bytes` | integer | `10485760` | Maximum bytes per remote browser upload (`10 MiB`); `0` disables uploads |
 | `mcp_servers` | list | `[]` | MCP servers to connect (stdio or HTTP) |
 
@@ -249,7 +262,7 @@ Prefer `/setvoice` for speech settings: it validates model and voice selections 
 - **Decision model chain** — `make_decision` and wake-word relevance use free decision models for native yes/no, choice and scale questions, with measured probabilities where the provider supplies them.
 - **Direct agent mode** — persistent engineering conversations with a dedicated prompt, plus the legacy Supervisor → Worker → Critic project runner under `/agent auto`.
 - **Tool use** — shell with per-stage and chain-wide timeouts, file editing, web browsing, image generation, device sensors, camera, WhatsApp, Google plugins and MCP servers.
-- **Permission gate** — shell commands are checked, and confidential files, credentials and credential-reading scripts remain gated in every mode.
+- **Permission gate** — shell commands and confidential files are checked in ordinary, semi, and legacy full modes; explicit full-trust disables those checks and credential output redaction.
 - **Browser interface** — Flask + native Web Components, shared JSON sessions, Python-sanitized Markdown, streamed responses and audio, authenticated WebSocket updates, attachments, sandboxed live previews, notifications, and separate reasoning/working traces; no frontend build step.
 - **Terminal rendering** — Markdown, syntax highlighting, tables, links and common LaTeX math rendered as Unicode; code and currency stay literal, and untrusted terminal control characters are neutralized.
 - **Context memory** — chunked, progressively compressed history with bounded work notes; raw archived text remains retrievable by id.

@@ -25,7 +25,7 @@ The repo provides Python-based file, shell, indexing, memory, model, rendering, 
 - **WhatsApp**: status, chats, messages, send, media, groups, contacts
 - **System diagnosis**: battery, weather, storage, memory, network, datetime
 - **Memory**: save, retrieve, list conversation chunks
-- **Image generation**: `generate_image` via Gemini
+- **Image generation**: `generate_image` via the free NVIDIA FLUX models (paid Google/Gemini image routes are intentionally excluded)
 - **Sub-agent delegation**: `delegate_subtask` for parallel reasoning
 - **Project management**: initialize, add/update subtasks
 - **Notifications**: `termux-notification`, `termux-toast`, `termux-vibrate`

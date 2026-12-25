@@ -1536,7 +1536,7 @@ class WhatsAppManager:
 
         try:
             from tools import ask_ai_simple
-            reply_text = ask_ai_simple(prompt, "gemini-2.5-flash-lite", system_prompt)
+            reply_text = ask_ai_simple(prompt, "gemini-3.5-flash", system_prompt)
 
             if reply_text and not reply_text.startswith("[EMPTY"):
                 reply_text = self._sanitize_reply(reply_text, already_introduced)

@@ -24,6 +24,10 @@ execution_history.jsonl
 # Tracked files stay tracked regardless; this keeps it committable.
 data/*
 !data/validator_schema.json
+# Long-term personal memory (memory/README.md holds the rules).  user.md
+# holds the user's profile — name, location, family, inferences — so the
+# folder must never reach the remote, exactly like the retired memories.txt.
+memory/
 memories.txt
 indexed_memory.txt
 Termux-STT*

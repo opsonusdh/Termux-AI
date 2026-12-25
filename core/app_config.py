@@ -65,12 +65,18 @@ DEFAULT_CONFIG: dict = {
     "spill_trigger_tokens": 4000,
     "spill_enabled":        True,
     # Spill directories are pruned oldest-first by age and total footprint;
-    # either zero disables the corresponding rule.
+    # either zero disables the corresponding rule.  /spill changes the age.
     "spill_retention_days": 7,
     "spill_max_mb": 100,
     # Maximum size of each file accepted from a remote browser.  The
     # /uploadcap command changes this shared setting for both interfaces.
     "browser_upload_max_bytes": 10 * 1024 * 1024,
+    # Consecutive identical API-error threshold before switching keys/models.
+    # Normal chat switches quickly (2); the direct agent keeps trying longer
+    # (10) because it is an autonomous task.  /changethreshold changes these
+    # at runtime without touching code.
+    "chat_failure_threshold": 2,
+    "agent_failure_threshold": 10,
 }
 
 
@@ -243,3 +249,39 @@ def configure_history_limit(argument: str) -> tuple[dict, str]:
     limit = parse_history_limit(word)
     stored = save_config(cli_history_max_entries=limit)
     return stored, f"CLI history limit is now {format_history_limit(limit)}."
+
+
+_MAX_SPILL_RETENTION_DAYS = 3650
+
+
+def spill_retention_days(config: dict | None = None) -> int:
+    """Return the spill age limit in days; 0 disables age-based pruning."""
+    current = load_config() if config is None else config
+    try:
+        value = int(current.get(
+            "spill_retention_days", DEFAULT_CONFIG["spill_retention_days"],
+        ))
+    except (TypeError, ValueError):
+        value = DEFAULT_CONFIG["spill_retention_days"]
+    return min(_MAX_SPILL_RETENTION_DAYS, max(0, value))
+
+
+def configure_spill_retention(argument: str) -> tuple[dict, str]:
+    """Shared /spill executor for terminal and browser."""
+    word = str(argument or "").strip().casefold()
+    if word in {"", "status"}:
+        days = spill_retention_days()
+        return load_config(), _spill_retention_message("Spill retention", days)
+    if not word.isdigit():
+        raise ValueError("Use a whole number of days, or 0 to disable age-based spill cleanup")
+    days = int(word)
+    if days > _MAX_SPILL_RETENTION_DAYS:
+        raise ValueError(f"Spill retention must be between 0 and {_MAX_SPILL_RETENTION_DAYS} days")
+    stored = save_config(spill_retention_days=days)
+    return stored, _spill_retention_message("Spill retention is now", days)
+
+
+def _spill_retention_message(prefix: str, days: int) -> str:
+    if days == 0:
+        return f"{prefix} unlimited (age-based cleanup disabled; the size cap still applies)."
+    return f"{prefix} {days} {'day' if days == 1 else 'days'}."

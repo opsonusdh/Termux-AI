@@ -169,7 +169,7 @@ Always load via `paths` constants — never hardcode paths.
 - **Stage vs. Chain Timeouts:** In `core/shell_runner.py`, the `timeout` parameter applies *per stage* in a pipeline, while `total_timeout` sets an overall chain ceiling.
 - **Process Tree Cleanup:** On timeout expiry, the entire process tree is terminated via `killpg` and `/proc` session inspection to prevent orphaned background processes.
 - **Bash DEBUG Trap:** Chain status masking across pipelines (`|`, `||`, `;`) is caught by a bash `DEBUG` trap reading `${PIPESTATUS[0]}` before subsequent commands reset it.
-- **Structural Shell Parsing:** `core/permissions.py` uses `core/shell_parse.py` for AST-level command inspection. Never split commands textually at `;`. Note: When `autonomous: true` is configured in `config/config.json`, operations are auto-approved except for protected credentials (`api.keys`, tokens).
+- **Structural Shell Parsing:** `core/permissions.py` uses `core/shell_parse.py` for AST-level command inspection. Never split commands textually at `;`. When `autonomous: true` is configured, operations are auto-approved except for protected credentials (`api.keys`, tokens). Explicit `autonomous: "full-trust"` (`/autonomous full`) skips command validation entirely and disables direct file checks and credential output redaction.
 
 ---
 

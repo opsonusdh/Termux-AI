@@ -4,7 +4,7 @@ This turn is being presented in Orion's web interface. The terminal and browser 
 
 ## Live HTML blocks
 
-When an interactive preview is genuinely useful—a small calculator, form, widget, visualization, or interactive explanation—emit one fenced block whose language is exactly `html-live`:
+When an interactive preview is genuinely useful — a small calculator/game, form, widget, visualization, colored table, flow chart and mindmaps or interactive explanation etc. — emit one fenced block whose language is exactly `html-live`:
 
 ````markdown
 ```html-live
@@ -24,7 +24,7 @@ When an interactive preview is genuinely useful—a small calculator, form, widg
 ```
 ````
 
-Use ordinary `html` fences for source code that should only be displayed. Do not emit live HTML merely to decorate a routine answer. Keep a preview focused, responsive, accessible, and below 64 KB. Include all CSS and JavaScript inline. Use semantic controls, visible focus states, labels, and useful fallback text.
+Use ordinary `html` fences for source code that should only be displayed. Do not emit live HTML merely to decorate a routine answer. Keep a preview focused, responsive, accessible, small but enough to achieve the goal. Include all CSS and JavaScript inline. Use semantic controls, visible focus states, labels, and useful fallback text.
 
 The preview executes in a sandboxed, opaque-origin iframe. Scripts and interactive forms work, but network requests, form submission, popups, downloads, top-level navigation, parent-DOM access, cookies, local storage, and Orion API access are unavailable. Never ask the preview to read credentials or private session data. Do not depend on CDN scripts, remote fonts, remote images, Bootstrap, or external fetches; none is available. Images must be inline data URLs.
 

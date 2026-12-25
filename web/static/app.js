@@ -2,11 +2,14 @@ import { api, completedSessionIds, copyText, errorMessage, fileIcon, icon, iconB
 import { ChatMessage, ChatTranscript, SessionList } from "./js/components.js";
 import { SpeechController, SpeechPlayer } from "./js/speech.js";
 import { syncLivePreviewThemes } from "./js/rich_text.js";
+import { BottomPinner } from "./js/scroll.js";
 
 const WS_CONNECTING = window.WebSocket?.CONNECTING ?? 0;
 const WS_OPEN = window.WebSocket?.OPEN ?? 1;
 const WS_CLOSING = window.WebSocket?.CLOSING ?? 2;
 const FOLLOW_LATEST_THRESHOLD = 420;
+const LIBRARY_LONG_PRESS_MS = 500;
+const LIBRARY_DRAG_THRESHOLD = 10;
 
 const DEFAULT_SETTINGS = {
   speak: false,
@@ -28,7 +31,11 @@ class OrionApp extends HTMLElement {
   #selectionRevision = 0;
   #speech = null;
   #player = null;
-  #pendingDeleteId = null;
+  #pendingDeleteIds = null;
+  #librarySelecting = false;
+  #librarySelected = new Set();
+  #libraryGesture = null;
+  #libraryClickSuppressed = false;
   #pendingRenameId = null;
   #view = "chat";
   #pendingPermission = null;
@@ -76,12 +83,14 @@ class OrionApp extends HTMLElement {
   #historyBefore = null;
   #historyLoading = false;
   #historyReady = false;
+  #pinner = null;
 
   connectedCallback() {
     if (this.#speech) return;
     const ids = [
       "session-list", "session-search", "session-count", "session-library-toggle", "new-chat-button",
       "session-library-page", "library-session-list", "library-search", "library-back-button",
+      "library-select-bar", "library-select-count", "library-delete-selected", "library-select-cancel",
       "connection-label", "conversation-title", "conversation-scroll", "transcript",
       "session-open-loading", "session-loading-label", "session-state",
       "composer", "composer-input", "composer-expand", "send-button", "listen-button", "listening-label",
@@ -122,6 +131,7 @@ class OrionApp extends HTMLElement {
 
   disconnectedCallback() {
     this.#stopLive();
+    this.#cancelLibraryGesture();
     clearTimeout(this.#noticeTimer);
     this.#player?.stop();
     this.#speech?.stop();
@@ -132,24 +142,57 @@ class OrionApp extends HTMLElement {
     el["new-chat-button"].addEventListener("click", () => this.#newConversation(true, true));
     el["session-library-toggle"].addEventListener("click", () => this.#openLibrary());
     el["library-back-button"].addEventListener("click", () => this.#backToChat());
+    el["library-select-cancel"].addEventListener("click", () => this.#exitLibrarySelect());
+    el["library-delete-selected"].addEventListener("click", () => this.#confirmDelete([...this.#librarySelected]));
     el["session-list"].addEventListener("click", (event) => {
       const control = event.target.closest("[data-action]");
       const item = event.target.closest("[data-session-id]");
       const sessionId = control?.dataset.sessionId || item?.dataset.sessionId;
       if (sessionId) this.#selectSession(sessionId);
     });
-    el["library-session-list"].addEventListener("click", (event) => {
+    const libraryList = el["library-session-list"];
+    libraryList.addEventListener("click", (event) => {
+      if (this.#libraryClickSuppressed) {
+        const suppressed = this.#libraryClickSuppressed;
+        this.#libraryClickSuppressed = false;
+        const item = event.target.closest(".session-item[data-session-id]");
+        if (!item || item.dataset.sessionId === suppressed.sessionId) {
+          event.preventDefault();
+          return;
+        }
+      }
       const control = event.target.closest("[data-action]");
       if (control) {
         const { action, sessionId } = control.dataset;
         if (!sessionId) return;
         if (action === "rename") this.#openRename(sessionId);
         else if (action === "delete") this.#confirmDelete(sessionId);
+        else if (action === "toggle") this.#toggleLibrarySelect(sessionId);
         else if (action === "open") this.#selectSession(sessionId);
         return;
       }
-      const item = event.target.closest("[data-session-id]");
-      if (item) this.#selectSession(item.dataset.sessionId);
+      const item = event.target.closest(".session-item[data-session-id]");
+      if (!item) return;
+      if (this.#librarySelecting) this.#toggleLibrarySelect(item.dataset.sessionId);
+      else this.#selectSession(item.dataset.sessionId);
+    });
+    libraryList.addEventListener("pointerdown", (event) => this.#libraryPointerDown(event));
+    libraryList.addEventListener("pointermove", (event) => this.#libraryPointerMove(event));
+    window.addEventListener("pointerup", (event) => this.#finishLibraryGesture(event));
+    window.addEventListener("pointercancel", (event) => this.#finishLibraryGesture(event));
+    libraryList.addEventListener("touchmove", (event) => {
+      if (this.#libraryGesture?.activated) event.preventDefault();
+    }, { passive: false });
+    libraryList.addEventListener("contextmenu", (event) => {
+      if (event.target.closest(".session-open")) event.preventDefault();
+    });
+    libraryList.addEventListener("keydown", (event) => {
+      if (event.key !== " " || !(event.ctrlKey || event.metaKey)) return;
+      const open = event.target.closest(".session-open[data-session-id]");
+      if (!open) return;
+      event.preventDefault();
+      if (this.#librarySelecting) this.#toggleLibrarySelect(open.dataset.sessionId);
+      else this.#enterLibrarySelect(open.dataset.sessionId);
     });
     el["session-search"].addEventListener("input", () => this.#renderSessions());
     el["library-search"].addEventListener("input", () => this.#renderLibrary());
@@ -239,10 +282,10 @@ class OrionApp extends HTMLElement {
     el["mode-button"].addEventListener("click", () => this.#toggleMode());
     el["delete-button"].addEventListener("click", () => this.#confirmDelete());
     el["delete-dialog"].addEventListener("close", () => {
-      if (el["delete-dialog"].returnValue === "delete" && this.#pendingDeleteId) {
-        this.#deleteSession(this.#pendingDeleteId);
+      if (el["delete-dialog"].returnValue === "delete" && this.#pendingDeleteIds?.length) {
+        this.#deleteSessions(this.#pendingDeleteIds);
       }
-      this.#pendingDeleteId = null;
+      this.#pendingDeleteIds = null;
     });
     el["permission-allow"].addEventListener("click", () => this.#answerPermission(true));
     el["permission-deny"].addEventListener("click", () => this.#answerPermission(false));
@@ -313,6 +356,9 @@ class OrionApp extends HTMLElement {
         this.#renderPromptHead();
       }
     });
+    // Stick-to-bottom: the pinner tracks the at-bottom state and pins any
+    // content growth to the very bottom in the same frame while it holds.
+    this.#pinner = new BottomPinner(el["conversation-scroll"], el.transcript);
     el["jump-latest"].addEventListener("click", () => this.#scrollToLatest("instant"));
     el["conversation-scroll"].addEventListener("scroll", () => this.#onConversationScroll(), { passive: true });
     document.querySelector(".topbar").addEventListener("focusin", () => this.#setHeaderHidden(false));
@@ -562,7 +608,11 @@ class OrionApp extends HTMLElement {
       // longer does (a finished turn's snapshot pass already applied the
       // reply; a stale placeholder must not linger).
       if (payload.live?.runs) this.#reconcileLiveRuns(payload.live.runs);
-      this.#renderHeader();
+      // While a saved chat is opening, active still points at the previous
+      // chat/draft. A live refresh must not reset the click-time title.
+      const sessionOpening = Boolean(this.#openingSessionId
+        && !this.#elements["session-open-loading"]?.hidden);
+      if (!sessionOpening) this.#renderHeader();
       this.#renderSessions();
       this.#syncActivityState();
       if (
@@ -1224,9 +1274,10 @@ class OrionApp extends HTMLElement {
     const element = this.#messageElement(message);
     this.#elements.transcript.append(element);
     // follow=false: a generated reply/stopped marker must not yank the
-    // view while the user is reading above the 420px stick zone (the
-    // jump-to-latest button remains).  Your own sent message uses the
-    // default, which always jumps to the bottom.
+    // view while the user is reading above the bottom (the pinner only
+    // follows while at-bottom; the jump-to-latest button remains).
+    // Your own sent message uses the default, which always jumps to
+    // the bottom.
     requestAnimationFrame(() => (follow ? this.#scrollToLatest() : this.#maybeFollowLatest()));
     return element;
   }
@@ -1264,6 +1315,7 @@ class OrionApp extends HTMLElement {
     if (!library || !main) return;
     const showLibrary = this.#view === "library";
     library.hidden = !showLibrary;
+    if (!showLibrary) this.#exitLibrarySelect();
     if (showLibrary) {
       main.hidden = true;
       this.#renderLibrary();
@@ -1316,13 +1368,147 @@ class OrionApp extends HTMLElement {
       activeIds,
       this.#unreadSessions,
       true,
+      this.#librarySelecting ? this.#librarySelected : null,
     );
+    this.#syncLibrarySelectBar();
     if (focusSessionId && list.contains(document.activeElement) === false) {
-      const selector = focusAction
-        ? `[data-action="${focusAction}"][data-session-id="${CSS.escape(focusSessionId)}"]`
-        : `[data-action="open"][data-session-id="${CSS.escape(focusSessionId)}"]`;
-      list.querySelector(selector)?.focus();
+      const escapedId = CSS.escape(focusSessionId);
+      const previousControl = focusAction
+        ? list.querySelector(`[data-action="${focusAction}"][data-session-id="${escapedId}"]`)
+        : null;
+      const rowAction = this.#librarySelecting ? "toggle" : "open";
+      const control = previousControl
+        || list.querySelector(`[data-action="${rowAction}"][data-session-id="${escapedId}"]`);
+      control?.focus();
     }
+  }
+
+  #enterLibrarySelect(sessionId = null) {
+    if (!this.#librarySelecting) {
+      this.#librarySelecting = true;
+      this.#librarySelected.clear();
+    }
+    if (sessionId) this.#librarySelected.add(sessionId);
+    this.#renderLibrary();
+  }
+
+  #exitLibrarySelect() {
+    this.#cancelLibraryGesture();
+    if (!this.#librarySelecting) return;
+    this.#librarySelecting = false;
+    this.#librarySelected.clear();
+    this.#syncLibrarySelectBar();
+    this.#renderLibrary();
+  }
+
+  #toggleLibrarySelect(sessionId) {
+    this.#setLibrarySelected(sessionId, !this.#librarySelected.has(sessionId));
+  }
+
+  #setLibrarySelected(sessionId, selected) {
+    if (!this.#librarySelecting) return;
+    if (selected) this.#librarySelected.add(sessionId);
+    else this.#librarySelected.delete(sessionId);
+    const list = this.#elements["library-session-list"];
+    const item = list.querySelector(`.session-item[data-session-id="${CSS.escape(sessionId)}"]`);
+    if (item) {
+      item.dataset.selected = String(selected);
+      const open = item.querySelector(".session-open");
+      const title = item.querySelector(".session-title")?.textContent || "conversation";
+      open?.setAttribute("aria-pressed", String(selected));
+      open?.setAttribute("aria-label", `${selected ? "Deselect" : "Select"} “${title}”`);
+    }
+    this.#syncLibrarySelectBar();
+  }
+
+  #libraryPointerDown(event) {
+    if (!event.isPrimary || event.button !== 0) return;
+    const open = event.target.closest(".session-open[data-session-id]");
+    if (!open) return;
+    this.#cancelLibraryGesture();
+    const gesture = {
+      id: event.pointerId,
+      sessionId: open.dataset.sessionId,
+      x: event.clientX,
+      y: event.clientY,
+      activated: false,
+      visited: new Set(),
+      timer: null,
+    };
+    gesture.timer = setTimeout(() => this.#beginLibraryDrag(gesture), LIBRARY_LONG_PRESS_MS);
+    this.#libraryGesture = gesture;
+  }
+
+  #beginLibraryDrag(gesture) {
+    if (this.#libraryGesture !== gesture) return;
+    clearTimeout(gesture.timer);
+    gesture.activated = true;
+    if (!this.#librarySelecting) this.#enterLibrarySelect(gesture.sessionId);
+    this.#setLibrarySelected(gesture.sessionId, true);
+    gesture.visited.add(gesture.sessionId);
+    this.#elements["library-session-list"].setPointerCapture(gesture.id);
+  }
+
+  #libraryPointerMove(event) {
+    const gesture = this.#libraryGesture;
+    if (!gesture || event.pointerId !== gesture.id) return;
+    const distance = Math.hypot(event.clientX - gesture.x, event.clientY - gesture.y);
+    if (!gesture.activated && distance >= LIBRARY_DRAG_THRESHOLD) {
+      if (!this.#librarySelecting) {
+        this.#cancelLibraryGesture();
+        return;
+      }
+      this.#beginLibraryDrag(gesture);
+    }
+    if (!gesture.activated) return;
+    event.preventDefault();
+    this.#selectLibraryAt(gesture, event.clientX, event.clientY);
+  }
+
+  #selectLibraryAt(gesture, x, y) {
+    const list = this.#elements["library-session-list"];
+    const item = document.elementFromPoint(x, y)?.closest(".session-item[data-session-id]");
+    if (!item || !list.contains(item) || gesture.visited.has(item.dataset.sessionId)) return;
+    gesture.visited.add(item.dataset.sessionId);
+    this.#setLibrarySelected(item.dataset.sessionId, true);
+  }
+
+  #finishLibraryGesture(event) {
+    const gesture = this.#libraryGesture;
+    if (!gesture || event.pointerId !== gesture.id) return;
+    clearTimeout(gesture.timer);
+    // A fast final movement can be coalesced into pointerup, especially for touch.
+    if (gesture.activated) this.#selectLibraryAt(gesture, event.clientX, event.clientY);
+    this.#libraryGesture = null;
+    const list = this.#elements["library-session-list"];
+    if (list.hasPointerCapture(gesture.id)) list.releasePointerCapture(gesture.id);
+    if (!gesture.activated || event.type !== "pointerup") return;
+    const suppression = { sessionId: gesture.sessionId };
+    this.#libraryClickSuppressed = suppression;
+    // Touch compatibility clicks can arrive a task later than mouse clicks.
+    setTimeout(() => {
+      if (this.#libraryClickSuppressed === suppression) this.#libraryClickSuppressed = false;
+    }, 500);
+  }
+
+  #cancelLibraryGesture() {
+    const gesture = this.#libraryGesture;
+    if (!gesture) return;
+    clearTimeout(gesture.timer);
+    this.#libraryGesture = null;
+    const list = this.#elements["library-session-list"];
+    if (list?.hasPointerCapture(gesture.id)) list.releasePointerCapture(gesture.id);
+  }
+
+  #syncLibrarySelectBar() {
+    const selecting = this.#librarySelecting;
+    this.#elements["library-search"].closest(".library-search").hidden = selecting;
+    this.#elements["library-select-bar"].hidden = !selecting;
+    this.#elements["library-session-list"].dataset.selecting = String(selecting);
+    if (!selecting) return;
+    const count = this.#librarySelected.size;
+    this.#elements["library-select-count"].textContent = `${count} selected`;
+    this.#elements["library-delete-selected"].disabled = count === 0;
   }
 
   #renderSessions() {
@@ -1346,6 +1532,11 @@ class OrionApp extends HTMLElement {
       activeIds,
       this.#unreadSessions,
     );
+    // Rebuilding rows drops the click-time spinner/aria-busy marker. Restore
+    // it after every render while the session detail fetch is still open.
+    if (this.#openingSessionId && !this.#elements["session-open-loading"]?.hidden) {
+      this.#renderOpeningSessionRow(this.#openingSessionId);
+    }
     this.#syncSessionLibrary();
     if (this.#view === "library") this.#renderLibrary();
     if (focusSessionId && list.contains(document.activeElement) === false) {
@@ -2072,7 +2263,7 @@ class OrionApp extends HTMLElement {
       this.#showStopped(sessionId, payload.message);
       run?.controller.abort();
       if (this.#state.active?.id === sessionId) {
-        this.#commandNotice("Stopped at once, like Ctrl+C. No late reply will be saved.");
+        this.#commandNotice("Stopped. No late reply will be saved.");
       }
     } catch (error) {
       this.#stoppingSessions.delete(sessionId);
@@ -2636,33 +2827,28 @@ class OrionApp extends HTMLElement {
     this.#resizeComposer();
   }
 
-  #distanceFromBottom() {
-    const scroller = this.#elements["conversation-scroll"];
-    return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-  }
-
   #scrollToLatest(behavior = "smooth") {
-    const scroller = this.#elements["conversation-scroll"];
     const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
-    scroller.scrollTo({ top: scroller.scrollHeight, behavior: reduced ? "auto" : behavior });
+    this.#pinner.scrollToBottom({ behavior, reducedMotion: reduced });
     this.#elements["jump-latest"].hidden = true;
   }
 
   #maybeFollowLatest() {
-    // Streaming follow with a release threshold (420px, the same value
-    // #updateJumpButton uses): while the user is inside that zone the
-    // view stays pinned to the bottom so new text/tool calls are seen;
-    // once they scroll up beyond it, generation must NOT move the page —
-    // the jump-to-latest button (which re-pins) is the way back.
-    if (this.#distanceFromBottom() > FOLLOW_LATEST_THRESHOLD) {
-      this.#updateJumpButton();
-      return;
-    }
-    this.#scrollToLatest();
+    // The bottom pinner owns the follow: while its at-bottom state is
+    // true, any content growth is pinned to the very bottom in the same
+    // frame (no animation to fight, so streaming never jiggles), and once
+    // the user scrolls away nothing moves the view at all. Only the jump
+    // affordance needs refreshing here.
+    this.#updateJumpButton();
   }
 
   #updateJumpButton() {
-    this.#elements["jump-latest"].hidden = this.#distanceFromBottom() < FOLLOW_LATEST_THRESHOLD;
+    // One tap away from the latest while a reply streams: show the jump
+    // button immediately so returning is one click. Idle: show it only
+    // when far from the bottom, as before.
+    const show = !this.#pinner.atBottom
+      && (this.#state.generating || this.#pinner.distanceFromBottom >= FOLLOW_LATEST_THRESHOLD);
+    this.#elements["jump-latest"].hidden = !show;
   }
 
   #setHeaderHidden(hidden) {
@@ -2672,6 +2858,7 @@ class OrionApp extends HTMLElement {
 
   #onConversationScroll() {
     const scroller = this.#elements["conversation-scroll"];
+    this.#pinner.handleScroll();
     if (this.#historyReady && scroller.scrollTop <= 80) this.#loadOlderMessages();
     this.#updateJumpButton();
     if (this.#headerFrame) return;
@@ -2904,46 +3091,62 @@ class OrionApp extends HTMLElement {
     }
   }
 
-  #confirmDelete(sessionId = null) {
+  #confirmDelete(target = null) {
     if (!this.#guardIdle()) return;
-    const targetId = sessionId || this.#state.active?.id;
-    if (!targetId) return;
-    const target = this.#state.sessions.find((session) => session.id === targetId)
-      || (this.#state.active?.id === targetId ? this.#state.active : null);
-    if (!target) return;
+    const ids = (Array.isArray(target) ? target : [target || this.#state.active?.id]).filter(Boolean);
+    const targets = ids.map((id) => this.#state.sessions.find((session) => session.id === id)
+      || (this.#state.active?.id === id ? this.#state.active : null)).filter(Boolean);
+    if (!targets.length) return;
+    const single = targets.length === 1;
+    const dialog = this.#elements["delete-dialog"];
+    dialog.querySelector("#delete-title").textContent = single
+      ? "Delete this conversation?"
+      : `Delete ${targets.length} conversations?`;
+    dialog.querySelector('button[value="delete"]').textContent = single
+      ? "Delete chat"
+      : `Delete ${targets.length} chats`;
     if (this.#elements["delete-description"]) {
-      this.#elements["delete-description"].textContent =
-        `Delete “${target.title}”? This removes the conversation from the shared session folder on this device. It cannot be undone.`;
+      this.#elements["delete-description"].textContent = single
+        ? `Delete “${targets[0].title}”? This removes the conversation from the shared session folder on this device. It cannot be undone.`
+        : `Delete ${targets.length} conversations? This removes them from the shared session folder on this device. It cannot be undone.`;
     }
-    this.#pendingDeleteId = targetId;
-    this.#elements["delete-dialog"].showModal();
+    this.#pendingDeleteIds = ids;
+    dialog.showModal();
   }
 
-  async #deleteSession(sessionId) {
-    try {
-      await api(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
-      const wasActive = this.#state.active?.id === sessionId;
-      this.#state.sessions = this.#state.sessions.filter((session) => session.id !== sessionId);
+  async #deleteSessions(ids) {
+    const results = await Promise.allSettled(ids.map((sessionId) =>
+      api(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" })));
+    const deleted = ids.filter((_, index) => results[index].status === "fulfilled");
+    const failed = ids.length - deleted.length;
+    if (failed) {
+      this.#toast(failed === 1
+        ? "One conversation could not be deleted"
+        : `${failed} conversations could not be deleted`, "error");
+    }
+    if (!deleted.length) return;
+    const deletedSet = new Set(deleted);
+    const wasActive = deletedSet.has(this.#state.active?.id);
+    this.#state.sessions = this.#state.sessions.filter((session) => !deletedSet.has(session.id));
+    for (const sessionId of deleted) {
       this.#unreadSessions.delete(sessionId);
       this.#freshReplies.delete(sessionId);
       this.#serverActive.delete(sessionId);
-      if (!wasActive) {
-        // Deleted a background session from the library: the chat on
-        // screen is untouched — just refresh the list in place.
-        this.#renderSessions();
-        this.#renderLibrary();
-        this.#toast("Conversation deleted");
-        return;
-      }
+    }
+    this.#exitLibrarySelect();
+    // Deleted a background session from the library: the chat on
+    // screen is untouched — just refresh the list in place.
+    if (!wasActive) {
+      this.#renderSessions();
+      this.#renderLibrary();
+    } else {
       this.#state.active = null;
       this.#player.stop();
       this.#showChatView(false);
       if (this.#state.sessions.length) await this.#selectSession(this.#state.sessions[0].id);
       else this.#newConversation(true, true);
-      this.#toast("Conversation deleted");
-    } catch (error) {
-      this.#toast(errorMessage(error), "error");
     }
+    this.#toast(deleted.length === 1 ? "Conversation deleted" : `${deleted.length} conversations deleted`);
   }
 
   #openRename(sessionId = null) {

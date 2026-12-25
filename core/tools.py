@@ -41,6 +41,7 @@ if _ROOT_DIR not in sys.path:
 # for the very same permission rules.
 from core.permissions import validate_command, request_file_permission
 from core import confidential
+from core import vision as _vision
 from renderer import RED, GRAY, YELLOW, RESET, render_for_voice, render_markdown_terminal
 from core.models import (
     PROVIDERS,
@@ -277,70 +278,49 @@ TOOLS_DESCRIPTION = [
     {
         "type": "function",
         "function": {
-            "name": "save_memory",
+            "name": "memory",
             "description": (
-                "Persist a stable fact, preference, or instruction to long-term memory "
-                "(memories.txt). Use when you learn something the user will want remembered "
-                "across sessions. Do NOT use for raw code, logs, or temporary information — "
-                "use index_files for bulk content."
+                "Long-term memory about the user and the project, stored as "
+                "Markdown files in the memory/ folder. With no arguments, lists "
+                "the available memory files. With a name, returns that file "
+                "(memory('user') -> memory/user.md). With a name and text, "
+                "appends the text to that file (creating it if needed); pass "
+                "mode='overwrite' to replace the whole file — append is the "
+                "default so existing memories are never lost. Use it for stable "
+                "facts: the user's preferences, style, projects, and personal "
+                "facts implied by what they ask (save those as unconfirmed "
+                "inferences in user.md and ask one natural follow-up to "
+                "confirm). Never store credentials, tokens or secrets. The "
+                "rules live in memory/README.md."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": (
+                            "Memory name without .md (e.g. 'user', 'projects', "
+                            "'repo_structure', 'workflows', 'environment'). "
+                            "Omit to list the available names."
+                        ),
+                    },
                     "text": {
                         "type": "string",
-                        "description": "The fact or preference to remember (one clear sentence).",
-                    },
-                    "type_": {
-                        "type": "string",
-                        "enum": ["preference", "instruction", "project", "fact", "workflow"],
                         "description": (
-                            "'preference' for user habits/style, "
-                            "'instruction' for behavioral rules, "
-                            "'project' for structure/paths, "
-                            "'fact' for environment details, "
-                            "'workflow' for recurring task patterns."
+                            "Content to append (or to overwrite with). Omit to "
+                            "read the file."
                         ),
                     },
-                    "tags": {
+                    "mode": {
                         "type": "string",
-                        "description": "Comma-separated lowercase keywords (e.g. 'shell,help,flag').",
-                    },
-                    "priority": {
-                        "type": "integer",
+                        "enum": ["append", "overwrite"],
                         "description": (
-                            "Importance 1-10. Use 10 for critical behavioral rules, "
-                            "7-9 for strong preferences, 5-6 for useful facts."
+                            "'append' (default) adds the text below the existing "
+                            "content; 'overwrite' replaces the whole file."
                         ),
                     },
                 },
-                "required": ["text", "type_", "tags", "priority"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "retrieve_memory",
-            "description": (
-                "Search long-term memory for relevant stored facts, preferences, "
-                "instructions, workflows, or project details. Also searches indexed "
-                "code/doc chunks when relevant. Use before starting any non-trivial task."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": "Natural language description of what to recall.",
-                    },
-                    "top_k": {
-                        "type": "integer",
-                        "description": "Maximum number of results to return.",
-                        "default": 5,
-                    },
-                },
-                "required": ["query"],
+                "required": [],
             },
         },
     },
@@ -503,7 +483,7 @@ TOOLS_DESCRIPTION = [
             "description": (
                 "Scan a directory (or single file) and index its contents into "
                 "indexed_memory.txt for RAG retrieval. Use to learn about a codebase "
-                "or set of documents. Never pollutes memories.txt."
+                "or set of documents. Never pollutes the memory/ folder."
             ),
             "parameters": {
                 "type": "object",
@@ -933,7 +913,8 @@ TOOLS_DESCRIPTION = [
                 "check determines whether the speaker is actually addressing "
                 "the assistant.  The check uses the free decision chain: "
                 "OpenRouter's pplx-decider on the Decisions API, with "
-                "respan/span-01-lite:free and gemini-2.5-flash as the "
+                "respan/span-01-lite:free, pplx-decider-flash, NVIDIA's "
+                "nemotron-3.5-bolt-e4b and gemini-3.5-flash as the "
                 "fallbacks."
             ),
             "parameters": {
@@ -1923,8 +1904,8 @@ TOOLS_DESCRIPTION = [
                 "M3.1 Flash, Qwen3.8-27B, Nemotron 3.5 Super VL, Nemotron 3 Ultra, "
                 "ERNIE 5.5 Flash, Kimi K3.1 Pro, Mistral Large 4), 'medium' to a step down "
                 "(GPT-OSS 120B, Nemotron 3 Super, Gemma 4 31B), and "
-                "'low' to the cheap and fast end (Gemini 2.5 Flash, Gemini Flash-Lite, Gemma 4, "
-                "Cohere North Mini Code). Every route is free — no paid model is ever "
+                "'low' to the cheap and fast end (Gemini 3.1 Flash Lite, Gemini Flash-Lite, Gemma 4, "
+                "Nemotron 3.5 Lightning 30B, Cohere North Mini Code). Every route is free — no paid model is ever "
                 "used — and only tool-calling capable models are in the pool. "
                 "The sub-AI can use tools provided by the parent agent to gather information "
                 "and perform actions during task execution."
@@ -1958,7 +1939,7 @@ TOOLS_DESCRIPTION = [
                             "List of tool names the sub-AI is allowed to use. "
                             "If omitted, the sub-AI gets the core delegation toolkit "
                             "(shell, read_file, write_file, find_replace, index_files, browse_web, "
-                            "http_request, get_datetime, skill). Pass an explicit list to "
+                            "skill, memory etc). Pass an explicit list to "
                             "widen or narrow it. A name that no delegated worker can run is "
                             "reported back in the report instead of being dropped "
                             "silently."
@@ -1986,11 +1967,10 @@ TOOLS_DESCRIPTION = [
         "function": {
             "name": "generate_image",
             "description": (
-                "Generate an image from a text prompt. "
-                "Provider 'google' uses Gemini native image generation "
-                "(Nano Banana); provider 'nvidia' uses NVIDIA's free FLUX "
-                "endpoints; provider 'auto' tries Google first and falls back "
-                "to NVIDIA. The finished picture is attached to the reply so "
+                "Generate an image from a text prompt using NVIDIA's free "
+                "FLUX endpoints. Provider 'nvidia' is the only backend; "
+                "'auto' is an alias for it (the paid Google image route was "
+                "removed). The finished picture is attached to the reply so "
                 "a multimodal model can look at it. "
                 "NVIDIA models available on the hosted free API: "
                 "black-forest-labs/flux-3-image-klein, "
@@ -2026,10 +2006,10 @@ TOOLS_DESCRIPTION = [
                     },
                     "provider": {
                         "type": "string",
-                        "enum": ["auto", "google", "nvidia"],
+                        "enum": ["auto", "nvidia"],
                         "description": (
-                            "Which image backend to use. "
-                            "'auto' tries Google then NVIDIA. Default 'auto'."
+                            "Which image backend to use. Both values select "
+                            "the free NVIDIA FLUX endpoints. Default 'auto'."
                         ),
                         "default": "auto",
                     },
@@ -2037,7 +2017,6 @@ TOOLS_DESCRIPTION = [
                         "type": "string",
                         "description": (
                             "Pin an exact image model id, e.g. "
-                            "'gemini-3.1-flash-image-preview' or "
                             "'black-forest-labs/flux.2-klein-4b'. "
                             "Overrides provider/quality selection."
                         ),
@@ -2111,58 +2090,33 @@ TOOLS_DESCRIPTION = [
     {
         "type": "function",
         "function": {
-            "name": "http_request",
+            "name": "analyze_image",
             "description": (
-                "Make an HTTP/HTTPS request and return the response. "
-                "Supports GET, POST, PUT, PATCH, DELETE methods. "
-                "Use for API calls, webhooks, or fetching raw data."
+                "Analyze a local existing image with the cloud vision model "
+                "(Moondream). Returns scene_summary, objects, relationships, "
+                "ocr_text, and bounding-box locations (normalized 0-1 "
+                "scale), or a direct answer to a custom question."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "url": {
+                    "image_path": {
                         "type": "string",
-                        "description": "The URL to request.",
+                        "description": "Existing local image path; URLs and data URIs are rejected.",
                     },
-                    "method": {
-                        "type": "string",
-                        "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"],
-                        "description": "HTTP method. Default GET.",
-                        "default": "GET",
-                    },
-                    "headers": {
-                        "type": "string",
-                        "description": "Headers as JSON string or comma-separated 'Key: Value' pairs.",
-                    },
-                    "body": {
-                        "type": "string",
-                        "description": "Request body (typically JSON string for POST/PUT).",
-                    },
-                    "timeout": {
-                        "type": "integer",
-                        "description": "Request timeout in seconds. Default 15.",
-                        "default": 15,
+                    "options": {
+                        "type": "object",
+                        "description": (
+                            "Optional settings. 'question' asks a custom "
+                            "question about the image; 'boxes' (bool, "
+                            "default true) includes bounding-box locations."
+                        ),
                     },
                 },
-                "required": ["url"],
+                "required": ["image_path"],
             },
         },
     },
-    {
-        "type": "function",
-        "function": {
-            "name": "get_datetime",
-            "description": (
-                "Get the current date, time, day of week, UTC time, "
-                "and timezone offset. Use when you need to know the current time."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {},
-            },
-        },
-    },
-
     {
         "type": "function",
         "function": {
@@ -2619,7 +2573,123 @@ def runtime_context_block() -> str:
     return "\n".join(lines)
 
 
+# ── Long-term memory: the memory/ folder ────────────────────────────────────
+#
+# One Markdown file per topic, read and written through `memory()`.  The
+# retired flat store (paths.MEMORY_FILE) is kept as a readable backup and as
+# a retrieval fallback; `memory/README.md` holds the rules the model follows.
+
+_MEMORY_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+
+
+def _memory_file_for(name: str) -> str | None:
+    """Resolve a memory name to a safe path inside memory/, or None if invalid.
+
+    Names are lower-cased and restricted to letters, digits, '_' and '-' so a
+    memory call can never escape the folder: no dots, no separators, no
+    traversal.
+    """
+    normalized = (name or "").strip().lower()
+    if not normalized or not _MEMORY_NAME_RE.match(normalized):
+        return None
+    return os.path.join(paths.MEMORY_DIR, normalized + ".md")
+
+
+def _memory_listing() -> str:
+    """One line per memory file — name and size, sorted by name."""
+    entries: list[str] = []
+    if os.path.isdir(paths.MEMORY_DIR):
+        for fname in sorted(os.listdir(paths.MEMORY_DIR)):
+            if fname.endswith(".md"):
+                try:
+                    size = os.path.getsize(os.path.join(paths.MEMORY_DIR, fname))
+                except OSError:
+                    size = 0
+                entries.append(f"- {fname[:-3]} ({size} bytes)")
+    return "\n".join(entries) if entries else "- (no memory files yet)"
+
+
+def memory(name: str = "", text: str = "", mode: str = "append") -> str:
+    """Long-term memory in the memory/ folder — the single memory tool.
+
+    No name: list the available memory files.  Name without text: read that
+    file.  Name with text: append the text (creating the file if needed);
+    mode='overwrite' replaces the whole file instead.  Existing content is
+    never silently destroyed — append is the default.
+    """
+    bare = (name or "").strip().lower()
+
+    if not bare:
+        return (
+            "Memory files in memory/:\n"
+            f"{_memory_listing()}\n"
+            "Call memory('name') to read one, memory('name', text) to append "
+            "(creates new topics), memory('name', text, 'overwrite') to replace."
+        )
+
+    path = _memory_file_for(name)
+    if path is None:
+        return (
+            f"[ERROR] Invalid memory name '{(name or '').strip()}'. Use "
+            f"letters, digits, '_' or '-' only (no dots, no paths). Available:\n"
+            f"{_memory_listing()}"
+        )
+
+    display = os.path.relpath(path, paths.ROOT)
+
+    if not (text or "").strip():
+        if not os.path.exists(path):
+            return (
+                f"[ERROR] No memory named '{bare}'. Available:\n"
+                f"{_memory_listing()}\n"
+                f"Call memory('{bare}', text) to create it."
+            )
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return f.read()
+        except OSError as e:
+            return f"[ERROR] Failed to read {display}: {e}"
+
+    if mode not in ("append", "overwrite"):
+        return (
+            f"[ERROR] Unknown mode '{mode}'. Use 'append' (default; adds the "
+            "text below existing content) or 'overwrite' (replaces the file)."
+        )
+
+    body = text.strip() + "\n"
+    try:
+        os.makedirs(paths.MEMORY_DIR, exist_ok=True)
+        if mode == "overwrite":
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(body)
+            return (
+                f"Overwrote {display} ({len(body)} bytes). Previous content "
+                f"replaced — call memory('{bare}') to read it."
+            )
+        prefix = ""
+        created = not os.path.exists(path)
+        if not created and os.path.getsize(path):
+            with open(path, "rb") as f:
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b"\n":
+                    prefix = "\n"
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(prefix + body)
+        verb = "Created" if created else "Appended to"
+        return (
+            f"{verb} {display} ({len(body)} bytes). "
+            f"Call memory('{bare}') to read it."
+        )
+    except OSError as e:
+        return f"[ERROR] Failed to write {display}: {e}"
+
+
 def save_memory(text: str, type_: str = "fact", tags: str = "", priority: int = 7) -> str:
+    """Legacy flat-store writer, kept for external callers.
+
+    No longer advertised to models: they use `memory()`.  Entries land in
+    memories.txt, which retrieval still reads as a fallback.
+    """
     entry = f"[{type_}][{tags}][{priority}] {text.strip()}\n"
     mem_file = paths.MEMORY_FILE
     os.makedirs(os.path.dirname(mem_file), exist_ok=True)
@@ -2628,19 +2698,42 @@ def save_memory(text: str, type_: str = "fact", tags: str = "", priority: int = 
     return f"Saved memory: {entry.strip()}"
 
 
+def _memory_candidate_lines() -> list[str]:
+    """Content lines from the memory/ folder (README excluded).
+
+    Falls back to the legacy memories.txt only when the folder holds nothing,
+    so migrated memories are never injected twice.
+    """
+    lines: list[str] = []
+    if os.path.isdir(paths.MEMORY_DIR):
+        for fname in sorted(os.listdir(paths.MEMORY_DIR)):
+            if not fname.endswith(".md") or fname == "README.md":
+                continue
+            try:
+                with open(os.path.join(paths.MEMORY_DIR, fname), "r", encoding="utf-8") as f:
+                    lines.extend(
+                        ln.strip() for ln in f
+                        if ln.strip() and not ln.strip().startswith("#")
+                    )
+            except OSError:
+                continue
+    if not lines and os.path.exists(paths.MEMORY_FILE):
+        try:
+            with open(paths.MEMORY_FILE, "r", encoding="utf-8") as f:
+                lines = [ln.strip() for ln in f if ln.strip()]
+        except OSError:
+            lines = []
+    return lines
+
+
 def retrieve_memory(query: str, top_k: int = 5) -> str:
-    mem_file = paths.MEMORY_FILE
-    if not os.path.exists(mem_file):
-        return "No relevant memory found."
-
-    with open(mem_file, "r", encoding="utf-8") as f:
-        lines = [line.strip() for line in f if line.strip()]
-
+    lines = _memory_candidate_lines()
     if not lines:
         return "No relevant memory found."
 
     q_words = set(re.findall(r"\w+", query.lower())) - _STOP_WORDS
     results = []
+    seen: set[str] = set()
 
     for line in lines:
         m = _STRUCT_RE.match(line)
@@ -2650,6 +2743,11 @@ def retrieve_memory(query: str, top_k: int = 5) -> str:
         else:
             text = line
             priority = 5
+
+        key = text.lower()
+        if key in seen:
+            continue
+        seen.add(key)
 
         t_words = set(re.findall(r"\w+", text.lower())) - _STOP_WORDS
         overlap = len(q_words & t_words)
@@ -5609,7 +5707,7 @@ _SUBAGENT_MAX_TOOL_RESULT = 10000     # characters of a tool result kept in cont
 # available_tools.
 _SUBAGENT_DEFAULT_TOOLS: list[str] = [
     "shell", "read_file", "write_file", "find_replace", "index_files",
-    "browse_web", "http_request", "get_datetime", "skill",
+    "browse_web", "skill",
 ]
 
 
@@ -6332,27 +6430,11 @@ def delegate_subtask(
 
 
 # ── GENERATE IMAGE ─────────────────────────────────────────────────────────────
-
-# Model IDs verified against the live /v1beta/openai/ model list. The old
-# imagen-*-generate-* ids are not served by this API version (404) and used to
-# hide the real error behind a bogus "model not found" message.
-_NANO_BANANA_MODELS = [
-    "gemini-3.1-flash-image-preview",
-    "gemini-3-pro-image-preview",
-    "gemini-3.1-flash-image",
-    "gemini-3-pro-image",
-    "gemini-3.1-flash-lite-image",
-    "gemini-2.5-flash-image",
-]
-
-_NANO_BANANA_QUALITY_ALIAS = {
-    "flash": "gemini-3.1-flash-image-preview",
-    "pro":   "gemini-3-pro-image-preview",
-}
-
-_NANO_BANANA_BASE_URL = PROVIDERS["google"]["base_url"]
-
-_DATA_URI_RE = re.compile(r"data:image/\w+;base64,([A-Za-z0-9+/=]+)")
+#
+# Free-only: the paid Google "Nano Banana" route (gemini-*-image* via the
+# OpenAI-compatible chat endpoint) was removed — from this tool and from
+# IMAGE_MODEL_SLOTS in core/models.py.  The only image backend is NVIDIA's
+# free FLUX API below; "auto" is kept as an alias for it.
 
 
 # ── NVIDIA IMAGE GENERATION (Visual Design endpoints) ──────────────────────────
@@ -6799,88 +6881,45 @@ def _nvidia_generate_image(
     return None, errors
 
 
-def _extract_image_bytes(response) -> bytes | None:
-    """Pull inline image bytes out of an OpenAI-compatible image response.
+def analyze_image(image_path: str, options: dict | None = None) -> dict | str:
+    """Analyze a local existing image with the cloud vision model (Moondream).
 
-    Gemini's OpenAI-compatible endpoint returns image-model output either as a
-    data URI inside the text content or in ``message.images[].image_url.url``.
-    Both shapes are handled here.
+    The perception itself lives in :mod:`core.vision` — this wrapper keeps
+    the tool contract: local paths only, a permission-gated read, and a
+    ``[ERROR]`` string instead of an exception.
     """
+    if not isinstance(image_path, str) or not image_path.strip():
+        return "[ERROR] image_path must be a non-empty local file path."
+
+    raw_path = image_path.strip()
+    lower_path = raw_path.lower()
+    if lower_path.startswith(("http://", "https://", "data:", "file://")) or "://" in raw_path:
+        return "[ERROR] analyze_image accepts local image paths only (URLs and data URIs are not supported)."
+
+    if options is not None and not isinstance(options, dict):
+        return "[ERROR] options must be a JSON object/dictionary."
+
+    expanded = os.path.expanduser(raw_path)
+    resolved = os.path.abspath(expanded) if os.path.isabs(expanded) else os.path.abspath(os.path.join(paths.ROOT, expanded))
+
+    if not os.path.isfile(resolved):
+        return f"[ERROR] Local image file not found: {image_path}"
+
+    approved, reason = request_file_permission("read", resolved)
+    if not approved:
+        return reason
+
+    if not _vision.available():
+        return "[ERROR] Cloud vision model is unavailable (no moondream API key is configured)."
+
     try:
-        message = response.choices[0].message
-    except Exception:
-        return None
+        result = _vision.analyze_image(resolved, options=options)
+    except Exception as exc:
+        return f"[ERROR] Cloud vision analysis failed: {exc}"
 
-    content = getattr(message, "content", None) or ""
-    match = _DATA_URI_RE.search(content)
-    if match:
-        try:
-            return base64.b64decode(match.group(1))
-        except Exception:
-            return None
-
-    images = getattr(message, "images", None)
-    if images is None:
-        extra = getattr(message, "model_extra", None) or {}
-        if isinstance(extra, dict):
-            images = extra.get("images")
-    for image in (images or []):
-        url = getattr(getattr(image, "image_url", None), "url", "") or ""
-        match = _DATA_URI_RE.search(url)
-        if match:
-            try:
-                return base64.b64decode(match.group(1))
-            except Exception:
-                return None
-    return None
-
-
-def _google_generate_image(
-    prompt: str,
-    model_order: list[str],
-    out_base: str,
-) -> tuple[str | None, list[str]]:
-    """Try the Google Nano Banana models in order.
-
-    Returns ``(success_message, errors)`` — exactly one of the two is set.
-    """
-    from llm_client import API_KEYS
-
-    google_keys = API_KEYS.get("google", [])
-    if not google_keys:
-        return None, ["google: no Google API key found in api.keys."]
-
-    # Base URLs come from core/models.py PROVIDERS — the single source of
-    # truth.  Resolved at call time so an endpoint fix in the provider table
-    # propagates without a restart.
-    base_url = PROVIDERS["google"]["base_url"]
-
-    errors: list[str] = []
-    for model_name in model_order:
-        for key in google_keys:
-            client = OpenAI(api_key=key, base_url=base_url)
-            try:
-                response = client.chat.completions.create(
-                    model=model_name,
-                    messages=[{"role": "user", "content": prompt}],
-                )
-
-                img_bytes = _extract_image_bytes(response)
-                if img_bytes:
-                    out_path = _write_image_file(out_base, img_bytes)
-                    return (
-                        f"Successfully generated image and saved to {out_path} "
-                        f"[google/{model_name}]",
-                        errors,
-                    )
-
-                errors.append(
-                    f"{model_name}: response contained no inline image data"
-                )
-            except Exception as e:
-                errors.append(f"{model_name}: {str(e)[:200]}")
-
-    return None, errors
+    if isinstance(result, dict):
+        return result
+    return {"analysis": result}
 
 
 def _attach_generated_image(message: str) -> str:
@@ -6914,12 +6953,11 @@ def generate_image(
 ) -> str:
     """Generate an image from a text prompt.
 
-    Providers:
-      * ``google`` — Gemini native image generation ("Nano Banana").  The image
-        comes back inline in the OpenAI-compatible chat response.
+    Provider:
       * ``nvidia`` — NVIDIA's free FLUX endpoints on the Visual Design API.
         The image comes back as ``artifacts[].base64`` (JPEG).
-      * ``auto``   — Google first, NVIDIA as a fallback.
+      * ``auto``   — alias for ``nvidia`` (the paid Google image route was
+        removed; every image model in the registry is a free NVIDIA one).
 
     An explicit ``model`` pins the call to a single image model and implies
     its provider, e.g. ``black-forest-labs/flux.2-klein-4b``.
@@ -6941,9 +6979,9 @@ def generate_image(
     if not prompt:
         return "[generate_image ERROR] Prompt must not be empty."
 
-    if provider not in ("auto", "google", "nvidia"):
+    if provider not in ("auto", "nvidia"):
         return (f"[generate_image ERROR] Unknown provider '{provider}'. "
-                "Use 'google', 'nvidia' or 'auto'.")
+                "Use 'nvidia' or 'auto' (free NVIDIA FLUX endpoints only).")
 
     images_dir = os.path.join(paths.WORKSPACE_DIR, "images")
     os.makedirs(images_dir, exist_ok=True)
@@ -6956,7 +6994,6 @@ def generate_image(
     out_base = os.path.join(images_dir, filename)
 
     # ── Resolve which model(s) to try ──────────────────────────────────────
-    google_order: list[str] = []
     nvidia_slots: list[dict] = []
     pinned_slot = _image_slot_by_name(model) if model else None
 
@@ -6964,18 +7001,14 @@ def generate_image(
         if pinned_slot.get("api") == "nvidia-genai":
             nvidia_slots = [pinned_slot]
         else:
-            google_order = [pinned_slot["name"]]
+            return (f"[generate_image ERROR] Image model '{model}' is not "
+                    "served by the free NVIDIA backend. Known models: "
+                    + ", ".join(s["name"] for s in IMAGE_MODEL_SLOTS))
     else:
         if model:
             return (f"[generate_image ERROR] Unknown image model '{model}'. "
                     "Known models: "
                     + ", ".join(s["name"] for s in IMAGE_MODEL_SLOTS))
-
-        preferred = _NANO_BANANA_QUALITY_ALIAS.get(quality)
-        google_order = _NANO_BANANA_MODELS.copy()
-        if preferred and preferred in google_order:
-            google_order.remove(preferred)
-            google_order.insert(0, preferred)
 
         nvidia_slots = _nvidia_image_slots()
         nvidia_preferred = _NVIDIA_IMAGE_QUALITY_ALIAS.get(quality)
@@ -6985,22 +7018,12 @@ def generate_image(
 
     # ── Run the rotation ───────────────────────────────────────────────────
     # An explicitly pinned model overrides the provider filter — asking for
-    # "flux.2-klein-4b" with provider="google" is a contradiction, and the
-    # pinned model is the more specific instruction.
-    run_google = bool(google_order) and (pinned_slot is not None or provider in ("auto", "google"))
+    # "flux.2-klein-4b" with provider="nvidia" and quality="pro" would pick a
+    # different model, and the pinned model is the more specific instruction.
     run_nvidia = bool(nvidia_slots) and (pinned_slot is not None or provider in ("auto", "nvidia"))
 
     errors: list[str] = []
     attempted = False
-
-    if run_google:
-        attempted = True
-        message, google_errors = _google_generate_image(
-            prompt, google_order, out_base)
-        errors.extend(google_errors)
-        if message:
-            _attach_generated_image(message)
-            return message
 
     if run_nvidia:
         attempted = True
@@ -7205,96 +7228,6 @@ def delete_file(path: str, force: bool = False) -> str:
     except Exception as e:
         return f"[ERROR] Failed to delete: {e}"
 
-
-def http_request(
-    url: str,
-    method: str = "GET",
-    headers: str | None = None,
-    body: str | None = None,
-    timeout: int = 15,
-) -> str:
-    """Make an HTTP/HTTPS request and return the response."""
-    log_write(f"[http_request] {method} {url}")
-    print(f"{GRAY}[HTTP] {method} {url[:80]}{'...' if len(url) > 80 else ''}{RESET}")
-
-    parsed_headers = {}
-    if headers:
-        try:
-            parsed_headers = json.loads(headers)
-        except (json.JSONDecodeError, TypeError):
-            for line in headers.split(","):
-                if ":" in line:
-                    k, v = line.split(":", 1)
-                    parsed_headers[k.strip()] = v.strip()
-
-    try:
-        kwargs = {
-            "method": method.upper(),
-            "url": url,
-            "headers": parsed_headers or None,
-            "timeout": min(max(1, timeout), 60),
-        }
-
-        if body and method.upper() in ("POST", "PUT", "PATCH"):
-            if "Content-Type" not in parsed_headers and "content-type" not in parsed_headers:
-                try:
-                    json.loads(body)
-                    parsed_headers["Content-Type"] = "application/json"
-                    kwargs["headers"] = parsed_headers
-                except (json.JSONDecodeError, TypeError):
-                    pass
-            kwargs["data"] = body.encode("utf-8") if isinstance(body, str) else body
-
-        resp = requests.request(**kwargs)
-
-        important_headers = {k: v for k, v in resp.headers.items()
-                            if k.lower() in ("content-type", "content-length", "server",
-                                             "date", "location", "x-ratelimit-remaining")}
-
-        resp_body = resp.text[:10000]
-        if len(resp.text) > 10000:
-            resp_body += f"\n... (truncated, total {len(resp.text)} chars)"
-
-        parts = [
-            f"Status: {resp.status_code} {resp.reason}",
-            f"Headers: {json.dumps(important_headers, indent=2)}",
-            f"Body:\n{resp_body}",
-        ]
-        return "\n".join(parts)
-    except requests.exceptions.Timeout:
-        return f"[ERROR] Request timed out after {timeout}s."
-    except requests.exceptions.ConnectionError as e:
-        return f"[ERROR] Connection failed: {e}"
-    except Exception as e:
-        return f"[ERROR] HTTP request failed: {e}"
-
-
-def get_datetime() -> str:
-    """Get the current date, time, timezone, and related info."""
-    log_write("[get_datetime]")
-    now = datetime.now()
-    try:
-        from datetime import timezone as _tz
-        utc_now = datetime.now(_tz.utc)
-        offset = now.astimezone().strftime("%z")
-        tz_name = time.tzname[time.daylight] if time.daylight else time.tzname[0]
-    except Exception:
-        utc_now = None
-        offset = "unknown"
-        tz_name = "unknown"
-
-    lines = [
-        f"Local Time : {now.strftime('%Y-%m-%d %H:%M:%S')}",
-        f"Day of Week: {now.strftime('%A')}",
-        f"Date       : {now.strftime('%B %d, %Y')}",
-    ]
-    if utc_now:
-        lines.append(f"UTC Time   : {utc_now.strftime('%Y-%m-%d %H:%M:%S')}")
-    lines.extend([
-        f"Timezone   : {tz_name} (UTC{offset[:3]}:{offset[3:]})",
-        f"Unix Epoch : {int(now.timestamp())}",
-    ])
-    return "\n".join(lines)
 
 def search_in_files(
     path: str,
@@ -7505,9 +7438,13 @@ def shell(bash: str, timeout: int = 30, total_timeout: int | None = None,
     """
     log_write(f"[shell] timeout:{timeout} total:{total_timeout} cmd:{bash}")
 
-    allowed, reason = validate_command(bash)
-    if not allowed:
-        return f"[PERMISSION DENIED] Action blocked by security policy. Reason: {reason}"
+    # Full-trust is the only mode that skips the validator call itself.  The
+    # other modes retain their existing validation and credential behavior.
+    from core import permissions
+    if not permissions.is_full_trust():
+        allowed, reason = validate_command(bash)
+        if not allowed:
+            return f"[PERMISSION DENIED] Action blocked by security policy. Reason: {reason}"
 
     try:
         result = shell_runner.run(
@@ -8995,7 +8932,7 @@ def _decision_call_chat(slot: dict, messages: list[dict], max_tokens: int,
         extra["extra_body"] = {
             "chat_template_kwargs": {"enable_thinking": thinking}}
 
-    # The token budget has a floor.  Gemini 2.5 Flash spends part of the
+    # The token budget has a floor.  Gemini 3.5 Flash spends part of the
     # budget on internal thinking: a ceiling below 64 tokens comes back with
     # no content at all (finish_reason "length"), so a caller asking for
     # fewer tokens than that gets a *failed* decision, not a short answer.
@@ -9450,8 +9387,8 @@ def _wake_relevance(text: str) -> tuple[bool, float | None, str]:
     """Decide whether an utterance after the wake word addresses Orion.
 
     Returns ``(relevant, probability, model)``.  ``probability`` is None when
-    no route answered.  The chain is the decision model first and the Gemini
-    fallback second.
+    no route answered.  The chain is the typed decision models first and the
+    gemini-3.5-flash chat route as the final fallback.
     """
     from core.models import DECISION_MODEL_SLOTS
 
@@ -9498,8 +9435,8 @@ def is_wake_relevant(text: str) -> bool:
 
     The check uses the free decision model chain: OpenRouter's
     ``perplexity/pplx-decider-v1.3:free`` on the Decisions API first, the
-    noul-only ``respan/span-01-lite:free`` second, then the Gemini 2.5 Flash
-    fallback.  When every route fails the function fails closed — Orion keeps
+    noul-only ``respan/span-01-lite:free`` second, then the
+    ``gemini-3.5-flash`` chat fallback.  When every route fails the function fails closed — Orion keeps
     sleeping, which is the safe reading of "I said the name but did not mean
     you".
     """
@@ -9512,7 +9449,7 @@ def _decision_choice_via_chat(state: str, question: str,
     """Pick one of ``labels`` with the chat routes.
 
     The chat routes answer in words: NVIDIA's nemotron-3.5-bolt-e4b first,
-    gemini-2.5-flash as the fallback.  They are the choice and scale
+    gemini-3.5-flash as the fallback.  They are the choice and scale
     *fallback*: the typed pplx-decider models answer both natively and are
     preferred, so this runs only when no typed model could answer.  The
     confidence is reported only when the route itself stated one — a route
@@ -10414,13 +10351,10 @@ _SUB_TOOL_FUNCS: dict = {
     "write_file":                 write_file,
     "find_replace":               find_replace,
     "index_files":                index_files,
-    "http_request":               http_request,
-    "get_datetime":               get_datetime,
     # Operational manuals — a worker can load the same standards the parent does
     "skill":                      skill,
     # Memory / delegation helpers
-    "save_memory":                save_memory,
-    "retrieve_memory":            retrieve_memory,
+    "memory":                     memory,
     # Compressed context (read-only: a worker can check what was already done)
     "retrieve_archive":           _sub_retrieve_archive,
     "list_archives":              _sub_list_archives,
@@ -10434,6 +10368,7 @@ _SUB_TOOL_FUNCS: dict = {
     "browse_web":                 browse_web,
     "browser":                    browser,
     "generate_image":             generate_image,
+    "analyze_image":              analyze_image,
     # WhatsApp
     "send_whatsapp_message":      send_whatsapp_message,
     "get_whatsapp_status":        get_whatsapp_status,

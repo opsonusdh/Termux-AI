@@ -245,7 +245,7 @@ def test_dispatch_logs_the_call_before_and_the_result_after(log_file):
 
     result = llm_client._dispatch_tool({
         "function": {
-            "name": "get_datetime",
+            "name": "memory",
             "arguments": "{}",
         }
     })
@@ -254,9 +254,9 @@ def test_dispatch_logs_the_call_before_and_the_result_after(log_file):
     with open(log_file, "r", encoding="utf-8") as fh:
         text = fh.read()
 
-    assert "[tool:call] get_datetime" in text
-    assert "[tool:result] get_datetime" in text
+    assert "[tool:call] memory" in text
+    assert "[tool:result] memory" in text
     # The call is recorded before the result.
-    assert text.index("[tool:call] get_datetime") < text.index(
-        "[tool:result] get_datetime"
+    assert text.index("[tool:call] memory") < text.index(
+        "[tool:result] memory"
     )

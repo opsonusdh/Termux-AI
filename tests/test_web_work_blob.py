@@ -647,12 +647,22 @@ def test_work_blob_frontend_contract(blob_app):
     assert 'localStorage.setItem("orion-resume-reply", sessionId)' in app_js
     assert 'localStorage.getItem("orion-resume-reply")' in app_js
     assert 'await this.#selectSession(pendingReplySession, null, "replace");' in app_js
-    # Sticky scroll: generation pins to the bottom only inside the 420px
-    # zone; scrolling up beyond it releases the follow (jump button shows).
+    # Stick-to-bottom: an explicit at-bottom state drives the follow —
+    # while the user is at the bottom every content growth lands pinned
+    # on the very bottom in the same frame (BottomPinner + ResizeObserver,
+    # no smooth-scroll restarts, so streaming never jiggles); once they
+    # scroll away the DOM stays exactly where they are until they return
+    # or use jump-to-latest.
     assert "#maybeFollowLatest()" in app_js
     assert "const FOLLOW_LATEST_THRESHOLD = 420;" in app_js
-    assert "this.#distanceFromBottom() > FOLLOW_LATEST_THRESHOLD" in app_js
-    assert "this.#distanceFromBottom() < FOLLOW_LATEST_THRESHOLD" in app_js
+    assert 'import { BottomPinner } from "./js/scroll.js";' in app_js
+    assert 'new BottomPinner(el["conversation-scroll"], el.transcript)' in app_js
+    assert "this.#pinner.handleScroll();" in app_js
+    assert "this.#pinner.scrollToBottom({ behavior, reducedMotion: reduced })" in app_js
+    assert "this.#pinner.distanceFromBottom >= FOLLOW_LATEST_THRESHOLD" in app_js
+    assert "this.#distanceFromBottom() > FOLLOW_LATEST_THRESHOLD" not in app_js
+    assert "this.#distanceFromBottom() < FOLLOW_LATEST_THRESHOLD" not in app_js
+    assert "scroller.scrollTo({ top: scroller.scrollHeight, behavior: reduced ? \"auto\" : behavior })" not in app_js
     assert "forEach((details) => {\n      details.open = Boolean(open);" not in app_js
     # The old grouped live accumulators are gone.
     assert "liveReasoning" not in app_js

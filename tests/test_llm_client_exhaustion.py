@@ -335,3 +335,87 @@ def test_full_nvidia_reasoning_flow_no_duplicate():
     body = _json.dumps(clean)
     assert "reasoning" not in body or "reasoning_content" not in body or \
         not (body.count('"reasoning"') > 0 and body.count('"reasoning_content"') > 0)
+
+
+# --- Per-mode failure threshold tests ---
+
+def test_ask_ai_uses_chat_threshold_from_config(monkeypatch):
+    """ask_ai() must pass the chat failure threshold (default 2) to _ask_with_slots."""
+    import core.llm_client as lc
+
+    captured = {}
+
+    def _capture(prompt, history, voice, system_content, model_slots,
+                 on_delta=None, should_cancel=None, failure_threshold=None):
+        captured["failure_threshold"] = failure_threshold
+        captured["model_slots"] = model_slots
+        return "captured"
+
+    monkeypatch.setattr(lc, "_ask_with_slots", _capture)
+
+    # Default config has chat_failure_threshold = 2
+    lc.ask_ai("hello")
+    assert captured["failure_threshold"] == 2, \
+        f"ask_ai should use chat threshold 2, got {captured['failure_threshold']}"
+    assert captured["model_slots"] is lc.MODEL_SLOTS
+
+
+def test_ask_agent_uses_agent_threshold_from_config(monkeypatch):
+    """ask_agent() must pass the agent failure threshold (default 10) to _ask_with_slots."""
+    import core.llm_client as lc
+
+    captured = {}
+
+    def _capture(prompt, history, voice, system_content, model_slots,
+                 on_delta=None, should_cancel=None, failure_threshold=None):
+        captured["failure_threshold"] = failure_threshold
+        captured["model_slots"] = model_slots
+        return "captured"
+
+    monkeypatch.setattr(lc, "_ask_with_slots", _capture)
+
+    # Default config has agent_failure_threshold = 10
+    lc.ask_agent("hello")
+    assert captured["failure_threshold"] == 10, \
+        f"ask_agent should use agent threshold 10, got {captured['failure_threshold']}"
+    assert captured["model_slots"] is lc.AGENT_MODEL_SLOTS
+
+
+def test_ask_threshold_changes_with_config(monkeypatch):
+    """Changing config values must be reflected in ask_ai / ask_agent thresholds."""
+    import core.llm_client as lc
+    from core import app_config
+
+    captured = {}
+
+    def _capture(prompt, history, voice, system_content, model_slots,
+                 on_delta=None, should_cancel=None, failure_threshold=None):
+        captured["failure_threshold"] = failure_threshold
+        return "captured"
+
+    monkeypatch.setattr(lc, "_ask_with_slots", _capture)
+
+    # Override config to unusual values
+    app_config.save_config(chat_failure_threshold=7, agent_failure_threshold=3)
+    try:
+        lc.ask_ai("hello")
+        assert captured["failure_threshold"] == 7, \
+            f"ask_ai should use configured 7, got {captured['failure_threshold']}"
+
+        lc.ask_agent("hello")
+        assert captured["failure_threshold"] == 3, \
+            f"ask_agent should use configured 3, got {captured['failure_threshold']}"
+    finally:
+        # Restore defaults
+        app_config.save_config(chat_failure_threshold=2, agent_failure_threshold=10)
+
+
+def test_ask_with_slots_defaults_to_module_constant():
+    """_ask_with_slots' failure_threshold parameter defaults to _SAME_STATUS_THRESHOLD (10)."""
+    import core.llm_client as lc
+    import inspect
+
+    sig = inspect.signature(lc._ask_with_slots)
+    default = sig.parameters["failure_threshold"].default
+    assert default == lc._SAME_STATUS_THRESHOLD, \
+        f"Default should be module constant {lc._SAME_STATUS_THRESHOLD}, got {default!r}"

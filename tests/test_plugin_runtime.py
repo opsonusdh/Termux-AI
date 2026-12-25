@@ -672,6 +672,7 @@ def test_startup_reports_a_runtime_that_does_not_start(capsys, monkeypatch):
 
 
 def test_startup_skips_a_disabled_plugin(capsys, monkeypatch):
+    """A disabled plugin is normal — it starts nothing and prints nothing."""
     import core.interface as iface
 
     class _StubManager:
@@ -689,7 +690,7 @@ def test_startup_skips_a_disabled_plugin(capsys, monkeypatch):
     out = capsys.readouterr().out
 
     assert ok is False
-    assert "WhatsApp plugin disabled" in out
+    assert out == ""
 
 
 # ── a second session would answer every message twice ────────────────────────

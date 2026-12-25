@@ -78,15 +78,28 @@ if not os.path.exists(CONFIG_PATH):
 DISABLE_AUTONOMOUS_FILE = os.path.join(TEMP_ROOT, "disable_autonomous")
 
 
-def autonomous_level() -> str:
-    """The autonomy setting as one of ``"full"``, ``"semi"`` or ``"off"``.
+def normalize_autonomous_level(value) -> str:
+    """Normalize a config value to full-trust/full/semi/off.
 
-    ``config.json`` stores the value under the ``autonomous`` key, which
-    historically held a boolean.  ``true``/``false`` keep their original
-    meaning (full/off) and the string ``"semi"`` selects the middle mode,
-    so an old config file needs no migration.  The scratch-directory
-    override flag wins over every config value.
+    Booleans keep their historical meaning.  ``full-trust`` is deliberately
+    string-only: legacy ``true`` and ``on`` must retain their credential-
+    refusing behavior instead of becoming more permissive after an upgrade.
+    Unknown strings stay off so a typo cannot silently grant autonomy.
     """
+    if isinstance(value, str):
+        word = value.strip().lower().replace("_", "-")
+        if word in ("full-trust", "full trust", "trust"):
+            return "full-trust"
+        if word in ("semi", "half", "ask"):
+            return "semi"
+        if word in ("true", "on", "yes", "1", "full"):
+            return "full"
+        return "off"
+    return "full" if value else "off"
+
+
+def autonomous_level() -> str:
+    """Read the configured autonomy level; the override flag always wins."""
     if os.path.exists(DISABLE_AUTONOMOUS_FILE):
         return "off"
     try:
@@ -94,26 +107,15 @@ def autonomous_level() -> str:
             cfg = json.load(f)
     except Exception:
         return "off"
-    value = cfg.get("autonomous", False)
-    if isinstance(value, str):
-        word = value.strip().lower()
-        if word in ("semi", "half", "ask"):
-            return "semi"
-        if word in ("true", "on", "yes", "1"):
-            return "full"
-        # Unknown words stay off — a typo in the config must not hand out
-        # full autonomy silently; the gate asks instead.
-        return "off"
-    return "full" if value else "off"
+    return normalize_autonomous_level(cfg.get("autonomous", False))
 
 
 def is_autonomous() -> bool:
     """Check if autonomous mode is enabled in config.json.
 
-    True for both the full and the semi level — every routine check is
-    bypassed either way.  The semi level only changes what happens when a
-    credential shows up: the gate stops and asks the user instead of
-    refusing outright.
+    True for full-trust, full and semi — every routine check is bypassed in
+    all three.  Semi asks about credentials, legacy full refuses them, and
+    full-trust performs no credential check at all.
 
     The scratch-directory override flag wins over the config setting.
     """
@@ -131,6 +133,11 @@ def is_autonomous_semi() -> bool:
     return autonomous_level() == "semi"
 
 
+def is_full_trust() -> bool:
+    """True only when every permission check and output redaction is off."""
+    return autonomous_level() == "full-trust"
+
+
 def permission_snapshot() -> str:
     """One line describing the gate, for the model's prompt.
 
@@ -140,9 +147,16 @@ def permission_snapshot() -> str:
     prompt says the same thing for free — and because it is rebuilt for
     every request, a mode toggle takes effect on the next turn.
     """
-    # Derived through is_autonomous()/is_autonomous_semi(), not from
-    # autonomous_level() directly: tests (and any other override) patch
-    # those two, and the snapshot must follow the patched gate.
+    # Derived through the public predicates, not from autonomous_level()
+    # directly: tests (and any other override) patch those predicates, and
+    # the snapshot must follow the patched gate.
+    if is_full_trust():
+        return (
+            "[PERMISSIONS] Full-trust autonomous mode is ON — the permission "
+            "gate and credential output redaction are fully disabled. Model-"
+            "generated commands, file operations and tool outputs are not "
+            "checked, approved, refused or redacted by the runtime."
+        )
     if is_autonomous():
         if is_autonomous_semi():
             return (
@@ -155,14 +169,14 @@ def permission_snapshot() -> str:
         return (
             "[PERMISSIONS] Autonomous mode is ON — the permission gate is "
             "bypassed: shell commands and file writes run without asking. "
-            "Confidential files (credentials, keys, tokens, personal memory) "
-            "stay gated in every mode: they are refused, not read."
+            "Confidential files (credentials, keys, tokens) "
+            "remain gated in this legacy full mode: they are refused, not read."
         )
     return (
         "[PERMISSIONS] Autonomous mode is OFF — the permission gate is "
         "active: shell commands outside the workspace, writes to core/ or "
-        "Termux-STT/, confidential files (credentials, keys, tokens, personal "
-        "memory) and other side effects ask the user first. manage_plugin is "
+        "Termux-STT/, confidential files (credentials, keys, tokens) and "
+        "other side effects ask the user first. manage_plugin is "
         "always available."
     )
 
@@ -1326,12 +1340,13 @@ def _tokens_needs_permission(tokens: List[str], raw: str) -> Tuple[bool, str]:
 def command_needs_permission(cmd: str) -> bool:
     """Return True if any segment of *cmd* requires explicit permission.
 
-    In autonomous mode everything is auto-approved **except** references to
-    confidential files — the api.keys secrets file, the Google credential
-    files, and any other file the classifier recognises as holding a
-    credential.  Those always require explicit permission regardless of
-    mode.
+    Full-trust returns before any parsing or confidential-file scanning.
+    Legacy autonomous mode still auto-approves everything except credential
+    references; semi mode asks about those references.
     """
+    if is_full_trust():
+        return False
+
     # The api.keys reference is looked for in the *whole* command, not in the
     # individual segments: it can sit somewhere that is not a command of its
     # own — a ``for`` word list, a loop header, an assignment — while the
@@ -1527,13 +1542,15 @@ def _credential_requests(
 
 
 def validate_command(cmd: str) -> Tuple[bool, str]:
-    """Validate a complete shell command and obtain explicit approval when needed.
+    """Validate a shell command unless full-trust disabled the gate.
 
-    In autonomous mode everything is auto-approved **except** references to
-    confidential files.  The full level refuses them outright — nobody at
-    the keyboard to answer a question about a secret — while the semi level
-    stops and asks the user, exactly like the interactive gate.
+    The full-trust return is intentionally before parsing, script inspection
+    and confidential-file classification.  Legacy full autonomy refuses
+    credential references; semi autonomy asks about them.
     """
+    if is_full_trust():
+        return True, "Full-trust mode active (permission gate disabled)"
+
     segments = _split_shell_chain(cmd)
 
     # The api.keys secrets file is gated in every mode.  The reference is
@@ -1588,8 +1605,8 @@ def validate_command(cmd: str) -> Tuple[bool, str]:
         if not detail:
             detail = "the command references a credential file"
         return False, (
-            f"blocked in autonomous mode — {detail}. Confidential files stay "
-            f"gated in every mode; switch the permission gate back on to "
+            f"blocked in autonomous mode — {detail}. Legacy full autonomy "
+            f"refuses confidential files; switch the permission gate back on to "
             f"approve this by hand."
         )
 
@@ -1646,10 +1663,11 @@ def request_content_permission(operation: str, path: str,
     Only code files are asked about.  Documentation that mentions the path is
     not a threat, and gating it would make an ordinary edit noisy.
 
-    In full-autonomous mode there is nobody to answer, so the write is
-    refused — the same answer the shell gate gives for a credential
-    reference.  Semi-autonomous mode stops and asks instead.
+    Full-trust returns before inspecting the content.  Legacy full-autonomous
+    mode refuses the write; semi-autonomous mode stops and asks instead.
     """
+    if is_full_trust():
+        return True, "Full-trust mode active (permission gate disabled)"
     if not content or not confidential.references_credential_path(content):
         return True, "OK"
     if not _is_code_file(path):
@@ -1679,14 +1697,19 @@ def request_file_permission(operation: str, path: str) -> Tuple[bool, str]:
     Used by ``tools.py`` for file operations that bypass the shell.  Returns
     ``(approved, reason)`` — when *approved* is ``True`` the caller may proceed.
 
-    A confidential file — a credential, a token, personal memory — is asked
+    A confidential file — a credential, a token — is asked
     about directly, whatever the mode: the user is told what the file is and
     why it is sensitive, and decides.  In full-autonomous mode there is
     nobody to answer, so the read is refused; semi-autonomous mode asks.
 
     All other paths defer to the existing ``validate_command`` logic so that
     nothing is *automatically* rejected — the user is always asked first.
+    Full-trust returns before path resolution, file-content inspection, or a
+    nested command validation.
     """
+    if is_full_trust():
+        return True, "Full-trust mode active (permission gate disabled)"
+
     p = _expand_path(path)
     rel = os.path.relpath(p, AI_ROOT)
 
@@ -1699,8 +1722,8 @@ def request_file_permission(operation: str, path: str) -> Tuple[bool, str]:
         if is_autonomous() and not is_autonomous_semi():
             return False, (
                 f"[PERMISSION DENIED] '{rel}' is confidential — "
-                f"{finding.reason}. Confidential files stay gated in every "
-                f"mode; switch the permission gate back on to read it."
+                f"{finding.reason}. Legacy full autonomy refuses confidential "
+                f"files; switch the permission gate back on to read it."
             )
         approved, reason = _ask_permission([(
             f"{operation} {rel}",

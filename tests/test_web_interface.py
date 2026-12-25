@@ -1351,31 +1351,70 @@ def test_session_library_page_contract(client):
 
     components = client.get("/static/js/components.js").get_data(as_text=True)
     assert 'session-open' in components
-    # Manageable rows (library page only) carry labelled Rename/Delete
-    # buttons next to the open button — nothing nested.
+    # Manageable rows (library page only) carry quiet icon actions — pencil
+    # rename, semi-red trash delete — next to the open button, with the
+    # labels in aria-label. Nothing nested.
     assert 'manageable' in components
-    assert '"Rename"' in components
-    assert '"Delete"' in components
+    assert 'iconButton("edit"' in components
+    assert 'iconButton("trash"' in components
+    assert 'session-action session-rename' in components
+    assert 'session-action session-delete' in components
     assert 'dataset.action = "rename"' in components
     assert 'dataset.action = "delete"' in components
     assert 'node("button", "session-item")' not in components
+
+    # Multi-select starts with a long press, not a visible Select button;
+    # every row then exposes a check mark and body-click toggle.
+    assert 'id="library-select-button"' not in html
+    assert 'id="library-select-bar"' in html
+    assert 'id="library-select-count"' in html
+    assert 'id="library-delete-selected"' in html
+    assert 'id="library-select-cancel"' in html
+    assert 'session-select-mark' in components
+    assert 'dataset.selecting' in components
+    assert 'aria-pressed' in components
+    assert 'selectionIds' in components
 
     app_js = client.get("/static/app.js").get_data(as_text=True)
     assert "#openLibrary" in app_js
     assert "#renderLibrary" in app_js
     assert '"/sessions"' in app_js
     assert "#openRename(sessionId" in app_js
-    assert "#confirmDelete(sessionId" in app_js
+    assert "#confirmDelete(target" in app_js
     assert "#pendingRenameId" in app_js
+    # Bulk delete goes through one path, single or many.
+    assert "#deleteSessions(" in app_js
+    assert "Promise.allSettled" in app_js
+    assert "#enterLibrarySelect" in app_js
+    assert "#exitLibrarySelect" in app_js
+    assert "#toggleLibrarySelect" in app_js
+    assert 'action === "toggle"' in app_js
+    assert "LIBRARY_LONG_PRESS_MS = 500" in app_js
+    assert "LIBRARY_DRAG_THRESHOLD" in app_js
+    assert '#libraryPointerDown(event)' in app_js
+    assert '#libraryPointerMove(event)' in app_js
+    assert '#selectLibraryAt(gesture, event.clientX, event.clientY)' in app_js
+    assert 'document.elementFromPoint(x, y)' in app_js
+    assert 'this.#libraryClickSuppressed' in app_js
+    assert 'event.key !== " " || !(event.ctrlKey || event.metaKey)' in app_js
     # Sidebar click handler must NOT route rename/delete anymore.
     sidebar_block = app_js.split('el["session-list"]', 1)[1].split("});", 1)[0]
     assert "rename" not in sidebar_block
     assert "delete" not in sidebar_block
+    assert "toggle" not in sidebar_block
 
     styles = client.get("/static/styles.css").get_data(as_text=True)
     assert ".session-open" in styles
     assert ".session-library-page" in styles
     assert ".library-session-list" in styles
+    assert "--danger" in styles
+    assert ".session-select-mark" in styles
+    assert '.session-item[data-selecting="true"] .session-open' in styles
+    assert ".library-select-bar" in styles
+    assert ".session-action.session-delete" in styles
+    assert '.library-session-list[data-selecting="true"] .session-open' in styles
+    assert ".danger-button { border: 1px solid var(--danger); background: var(--danger);" in styles
+    assert ".library-select-button" not in styles
 
 
 def test_session_open_loading_state_contract(client):
@@ -1402,6 +1441,21 @@ def test_session_open_loading_state_contract(client):
     hide_at = app_js.index("this.#hideSessionLoading(loadingRevision);", await_at)
     assert show_at < await_at < hide_at
     assert "finally {" in app_js[await_at:hide_at + 60]
+    # A WebSocket activity pass can arrive while the detail fetch is gated.
+    # It must neither render the previous chat's title over the loading title
+    # nor rebuild the sidebar without its opening spinner/aria-busy state.
+    activity = app_js.split("async #applyActivity", 1)[1].split(
+        "async #refreshSessionAfterActivity", 1,
+    )[0]
+    assert "const sessionOpening = Boolean(this.#openingSessionId" in activity
+    assert "if (!sessionOpening) this.#renderHeader();" in activity
+    render_sessions = app_js.split("  #renderSessions() {", 1)[1].split(
+        "  #updateSession(", 1,
+    )[0]
+    assert (
+        'if (this.#openingSessionId && !this.#elements["session-open-loading"]?.hidden) {\n'
+        "      this.#renderOpeningSessionRow(this.#openingSessionId);"
+    ) in render_sessions
 
     styles = client.get("/static/styles.css").get_data(as_text=True)
     assert ".session-open-loading" in styles
@@ -1431,7 +1485,7 @@ def test_draft_commands_do_not_create_a_session_record(client, app):
     assert store.list_sessions() == []
 
 
-def test_image_attachments_use_shared_vision_and_mirage_paths(client, app, monkeypatch):
+def test_image_attachments_use_shared_vision_and_cloud_eye_paths(client, app, monkeypatch):
     from core import llm_client
 
     image = Path(app.config["DEVICE_ROOT"]) / "pixel.png"
@@ -1461,15 +1515,16 @@ def test_image_attachments_use_shared_vision_and_mirage_paths(client, app, monke
     image_part = next(part for part in wire[0]["content"] if part.get("type") == "image_url")
     assert image_part["image_url"]["url"].startswith("data:image/png;base64,")
 
-    monkeypatch.setattr(llm_client, "_get_mirage", lambda: SimpleNamespace(
-        describe=lambda path: {"description": "a small test image"},
+    monkeypatch.setattr(llm_client, "_vision", SimpleNamespace(
+        available=lambda: True,
+        describe_image=lambda image: "a small test image",
     ))
     text_only = llm_client._sanitize_multimodal_content(
         history_content, "groq", "openai/gpt-oss-120b",
     )
     assert isinstance(text_only, str)
     assert "a small test image" in text_only
-    assert "Mirage" in text_only
+    assert "Moondream" in text_only
     assert "What is in this picture?" in text_only
 
 
@@ -1564,18 +1619,22 @@ def test_oversized_vision_image_uses_eye_or_reports_explicit_reason(app, monkeyp
         {"type": "text", "text": "Inspect this"},
         {"type": "orion_image", "path": str(image), "label": "large.png"},
     ]
-    monkeypatch.setattr(llm_client, "_get_mirage", lambda: SimpleNamespace(
-        describe=lambda path: {"description": "large-image-description"},
+    monkeypatch.setattr(llm_client, "_vision", SimpleNamespace(
+        available=lambda: True,
+        describe_image=lambda image: "large-image-description",
     ))
     wire = llm_client._prepare_messages_for_wire(
         [{"role": "user", "content": content}], "google", "gemini-3.5-flash",
     )
     fallback = wire[0]["content"][1]["text"]
     assert "large-image-description" in fallback
-    assert "local eye" in fallback
+    assert "cloud vision model was used instead" in fallback
     assert "exceeds the 900000-byte inline limit" in fallback
 
-    monkeypatch.setattr(llm_client, "_get_mirage", lambda: None)
+    monkeypatch.setattr(llm_client, "_vision", SimpleNamespace(
+        available=lambda: False,
+        describe_image=lambda image: "",
+    ))
     wire = llm_client._prepare_messages_for_wire(
         [{"role": "user", "content": content}], "google", "gemini-3.5-flash",
     )

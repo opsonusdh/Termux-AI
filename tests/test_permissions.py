@@ -283,10 +283,12 @@ def test_clean_text_for_speech_strips_ansi_boxes_and_truncates():
 
 def test_inline_opening_non_code_confidential_file_is_confidential_ref_not_script_finding():
     from core import permissions
-    cmd = 'python3 -c "with open(\'memories.txt\') as f: print(f.read())"'
+    # `memories.txt` used to be the example here, but the memory store is no
+    # longer policy-protected; `api.keys` is confidential by name instead.
+    cmd = 'python3 -c "with open(\'config/api.keys\') as f: print(f.read())"'
     assert permissions._command_script_paths(cmd) == []
     script_finds = permissions._script_credential_findings(cmd)
     assert script_finds == []
     conf_refs = permissions._confidential_references(cmd)
     assert len(conf_refs) >= 1
-    assert any("memories.txt" in token for token, _ in conf_refs)
+    assert any("api.keys" in token for token, _ in conf_refs)

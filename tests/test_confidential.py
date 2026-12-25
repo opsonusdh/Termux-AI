@@ -25,6 +25,8 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
+import paths  # noqa: E402
+
 from core import confidential  # noqa: E402
 from core import permissions  # noqa: E402
 
@@ -142,8 +144,19 @@ def test_a_credential_directory_makes_its_contents_confidential(tmp_path):
     assert ".ssh" in finding.reason
 
 
-def test_the_policy_protects_personal_memory():
-    assert confidential.classify(os.path.join(REPO_ROOT, "memories.txt")).confidential
+def test_the_policy_still_protects_state_and_chunks():
+    assert confidential.classify(paths.STATE_FILE).confidential
+    assert confidential.classify(paths.CHUNKS_FILE).confidential
+
+
+def test_personal_memory_is_not_policy_protected():
+    # `memory/` (and the retired `memories.txt`) is the agent's own working
+    # store: the gate must not ask before reading it.  content=False keeps
+    # the assertion about the policy signal, not about today's file contents.
+    assert not confidential.classify(paths.MEMORY_FILE, content=False).confidential
+    assert not confidential.classify(
+        os.path.join(paths.MEMORY_DIR, "user.md"), content=False
+    ).confidential
 
 
 # ── the content signal ────────────────────────────────────────────────────────

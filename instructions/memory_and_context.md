@@ -54,7 +54,7 @@ Do not retrieve chunks just to satisfy curiosity. Each retrieval should answer a
 
 ## 3. Persistent Memory
 
-`memories.txt` is long-lived and user-facing in effect. Use it for stable facts that should influence future sessions.
+Long-term memory lives in the `memory/` folder — one Markdown file per topic (`user.md`, `projects.md`, `repo_structure.md`, `workflows.md`, `environment.md`), read and written through the `memory` tool; `memory/README.md` holds the rules. The flat `memories.txt` is a retired legacy backup. Use memory for stable facts that should influence future sessions.
 
 Good memories:
 
@@ -119,7 +119,7 @@ targeted change / bulk transformation / diagnosis / investigation
 - Question that cannot be resolved yet
 ```
 
-Do not use persistent memory for task checkpoints. Scratch state belongs in `workspace/`; durable user preferences belong in `memories.txt`.
+Do not use persistent memory for task checkpoints. Scratch state belongs in `workspace/`; durable user preferences belong in the `memory/` folder.
 
 ---
 

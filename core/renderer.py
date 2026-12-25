@@ -2,6 +2,7 @@ import os
 import re
 import shutil
 import textwrap
+import unicodedata
 from typing import List, Sequence, Tuple
 
 # -----------------------------
@@ -304,7 +305,7 @@ class _LatexParser:
                 continue
             if char in "^_":
                 self.pos += 1
-                output.append(_format_script(self._argument(), char == "^"))
+                output.append(self._script(self._argument(), char == "^"))
                 continue
             if char == "&":
                 output.append(" ")
@@ -317,6 +318,10 @@ class _LatexParser:
             output.append(char)
             self.pos += 1
         return "".join(output)
+
+    def _script(self, value: str, superscript: bool) -> str:
+        """Format a script; speech rendering overrides this without changing display math."""
+        return _format_script(value, superscript)
 
     def _braced_group(self) -> str:
         """Consume a braced group, degrading to raw text at the depth limit."""
@@ -1979,6 +1984,314 @@ render_for_printing = render_markdown_terminal
 # Voice / TTS sanitiser
 # ============================================================
 
+# Spoken math deliberately uses English words instead of relying on a speech
+# provider's inconsistent pronunciation of Greek letters, scripts and symbols.
+_SPOKEN_FUNCTION_NAMES = {
+    "sin": "sine",
+    "cos": "cosine",
+    "tan": "tangent",
+    "cot": "cotangent",
+    "sec": "secant",
+    "csc": "cosecant",
+}
+
+_SPOKEN_COMMAND_WORDS = {
+    "log": "log",
+    "ln": "natural logarithm",
+    "exp": "exponential",
+    "max": "maximum",
+    "min": "minimum",
+    "sup": "supremum",
+    "inf": "infimum",
+    "det": "determinant",
+    "deg": "degree",
+}
+
+_SPOKEN_LIMIT_OPERATORS = {
+    "sum": "sum",
+    "prod": "product",
+    "coprod": "coproduct",
+    "int": "integral",
+    "oint": "contour integral",
+    "iint": "double integral",
+    "iiint": "triple integral",
+    "lim": "limit",
+    "limsup": "limit superior",
+    "liminf": "limit inferior",
+}
+
+# A trigonometric command followed by one of these is being named on its own,
+# not applied to an argument: ``\cos = ...`` is "cosine equals", while
+# ``\cos\theta`` is intentionally "cos theta".
+_SPOKEN_NON_ARGUMENT_COMMANDS = {
+    "right", "end", "pm", "mp", "times", "div", "cdot", "ast",
+    "le", "leq", "ge", "geq", "neq", "ne", "approx", "equiv",
+    "to", "rightarrow", "implies", "impliedby", "iff", "in", "notin",
+    "subset", "subseteq", "supset", "supseteq", "cap", "cup",
+    "wedge", "vee", "land", "lor", "mid", "parallel", "perp",
+    "propto", "sim", "simeq", "cong", "because", "therefore",
+}
+
+_SPOKEN_MATH_SYMBOLS = {
+    # Greek letters.
+    "α": "alpha", "β": "beta", "γ": "gamma", "δ": "delta",
+    "ε": "epsilon", "ζ": "zeta", "η": "eta", "θ": "theta",
+    "ϑ": "theta", "ι": "iota", "κ": "kappa", "λ": "lambda",
+    "μ": "mu", "ν": "nu", "ξ": "xi", "ο": "omicron",
+    "π": "pi", "ϖ": "pi", "ρ": "rho", "ϱ": "rho",
+    "σ": "sigma", "ς": "sigma", "τ": "tau", "υ": "upsilon",
+    "φ": "phi", "χ": "chi", "ψ": "psi", "ω": "omega",
+    "Γ": "gamma", "Δ": "delta", "Θ": "theta", "Λ": "lambda",
+    "Ξ": "xi", "Π": "pi", "Σ": "sigma", "Υ": "upsilon",
+    "Φ": "phi", "Ψ": "psi", "Ω": "omega",
+    # Arithmetic, relations and arrows.
+    "+": "plus", "-": "minus", "−": "minus", "=": "equals",
+    "/": "divided by", "*": "times", "×": "times", "÷": "divided by",
+    "·": "times", "∗": "times", "±": "plus or minus",
+    "∓": "minus or plus", "<": "less than", ">": "greater than",
+    "≤": "less than or equal to", "≥": "greater than or equal to",
+    "≠": "not equal to", "≈": "approximately equal to",
+    "≃": "approximately equal to", "≅": "congruent to",
+    "≡": "equivalent to", "∝": "proportional to", "→": "approaches",
+    "←": "approaches from", "⇒": "implies", "⇐": "is implied by",
+    "⇔": "if and only if", "↦": "maps to", "∞": "infinity",
+    "°": "degrees", "∘": "composed with", "%": "percent",
+    # Sets and logic.
+    "∈": "is an element of", "∉": "is not an element of", "∋": "contains",
+    "⊂": "is a subset of", "⊆": "is a subset of or equal to",
+    "⊃": "is a superset of", "⊇": "is a superset of or equal to",
+    "∅": "the empty set", "∀": "for all", "∃": "there exists",
+    "∄": "there does not exist", "¬": "not", "∧": "and", "∨": "or",
+    "∩": "intersection", "∪": "union", "⊕": "circled plus",
+    "⊗": "tensor product", "⊥": "is perpendicular to", "∥": "is parallel to",
+    "∴": "therefore", "∵": "because",
+    # Calculus and large operators (also covers literal Unicode math input).
+    "∂": "partial", "∇": "nabla", "√": "square root of",
+    "∛": "cube root of", "∜": "fourth root of", "∫": "integral",
+    "∮": "contour integral", "∬": "double integral", "∭": "triple integral",
+    "∑": "sum", "∏": "product", "…": "and so on", "⋯": "and so on",
+    "⋮": "and so on", "⋱": "and so on",
+    # Last-resort cleanup for malformed or depth-limited TeX. Valid scripts
+    # have already been handled semantically by _SpokenLatexParser.
+    "_": "subscript", "^": "to the power of", "\\": "", "{": "", "}": "",
+}
+
+
+class _SpokenLatexParser(_LatexParser):
+    """Reuse the balanced TeX parser, changing only its spoken presentation."""
+
+    def _peek_command_name(self) -> str:
+        match = re.match(r"\\([A-Za-z]+)", self.source[self.pos:])
+        return match.group(1) if match else ""
+
+    def _consume_command_name(self, name: str) -> None:
+        self.pos += len(name) + 1
+
+    def _script(self, value: str, superscript: bool) -> str:
+        value = value.strip()
+        if superscript:
+            if value in {"°", "∘"}:
+                return " degrees"
+            if value == "2":
+                return " squared"
+            if value == "3":
+                return " cubed"
+            return f" to the power of {value}" if value else ""
+        if not value:
+            return ""
+        if re.search(r"[+\-*/=<>(),;:\[\]{}]|\s", value):
+            return f" subscript {value}"
+        return f" {value}"
+
+    def _consume_scripts(self) -> dict[str, str]:
+        """Consume operator/function limits without eating following whitespace."""
+        scripts: dict[str, str] = {}
+        while True:
+            start = self.pos
+            self._skip_spaces()
+            if self.pos >= len(self.source) or self.source[self.pos] not in "^_":
+                self.pos = start
+                break
+            marker = self.source[self.pos]
+            self.pos += 1
+            scripts[marker] = self._argument().strip()
+        return scripts
+
+    def _has_function_argument(self) -> bool:
+        """Look ahead without consuming the argument that the main parse will read."""
+        position = self.pos
+        while position < len(self.source):
+            while position < len(self.source) and (
+                self.source[position].isspace() or self.source[position] == "~"
+            ):
+                position += 1
+            if any(self.source.startswith(mark, position) for mark in (r"\,", r"\;", r"\:", r"\!")):
+                position += 2
+                continue
+            break
+        if position >= len(self.source):
+            return False
+
+        char = self.source[position]
+        if char == "\\":
+            if self.source.startswith("\\\\", position):
+                return False
+            match = re.match(r"\\([A-Za-z]+)", self.source[position:])
+            if match:
+                return match.group(1) not in _SPOKEN_NON_ARGUMENT_COMMANDS
+            return True
+        if char == ".":
+            return position + 1 < len(self.source) and self.source[position + 1].isdigit()
+        return char not in "}-+=*/<>,;:!?)]}&"
+
+    def _limit_operator(self, name: str) -> str:
+        scripts = self._consume_scripts()
+        lower = scripts.get("_", "").strip()
+        upper = scripts.get("^", "").strip()
+        result = _SPOKEN_LIMIT_OPERATORS[name]
+        if name in {"lim", "limsup", "liminf"}:
+            if lower:
+                result += f" as {lower}"
+            if upper:
+                result += f" to {upper}"
+        else:
+            if lower:
+                result += f" from {lower}"
+            if upper:
+                result += f" to {upper}"
+        return result + " "
+
+    def _parse_command(self) -> str:
+        name = self._peek_command_name()
+        if name in _SPOKEN_FUNCTION_NAMES:
+            self._consume_command_name(name)
+            scripts = self._consume_scripts()
+            has_argument = self._has_function_argument()
+            spoken_name = name if has_argument else _SPOKEN_FUNCTION_NAMES[name]
+            result = f" {spoken_name}"
+            if "_" in scripts:
+                result += self._script(scripts["_"], superscript=False)
+            if "^" in scripts:
+                result += self._script(scripts["^"], superscript=True)
+            return result + (" " if has_argument else "")
+
+        if name in _SPOKEN_LIMIT_OPERATORS:
+            self._consume_command_name(name)
+            return " " + self._limit_operator(name)
+
+        if name in _SPOKEN_COMMAND_WORDS:
+            self._consume_command_name(name)
+            return f" {_SPOKEN_COMMAND_WORDS[name]} "
+
+        if name in {"frac", "dfrac", "tfrac", "nicefrac"}:
+            self._consume_command_name(name)
+            numerator = self._argument().strip()
+            denominator = self._argument().strip()
+            if re.search(r"[+\-*/=<>≤≥]", denominator):
+                denominator = f"the quantity {denominator}"
+            return f" {numerator} divided by {denominator} "
+
+        if name == "sqrt":
+            self._consume_command_name(name)
+            index = self._optional_index()
+            argument = self._argument().strip()
+            if index is None:
+                label = "square root"
+            elif index.strip() == "3":
+                label = "cube root"
+            elif index.strip() == "4":
+                label = "fourth root"
+            else:
+                label = f"{index.strip()}th root"
+            return f" {label} of {argument} "
+
+        if name == "binom":
+            self._consume_command_name(name)
+            top = self._argument().strip()
+            bottom = self._argument().strip()
+            return f" {top} choose {bottom} "
+
+        return super()._parse_command()
+
+
+def _latex_to_speech(latex_str: str) -> str:
+    """Return deterministic English speech for common presentation LaTeX."""
+    source = _sanitize_terminal_text(latex_str).strip()
+    if not source:
+        return ""
+    try:
+        rendered = _SpokenLatexParser(source).parse()
+    except RecursionError:
+        # Keep adversarial nesting legible without allowing it to crash speech.
+        rendered = source
+    rendered = unicodedata.normalize("NFKC", rendered)
+    output: list[str] = []
+    for char in rendered:
+        replacement = _SPOKEN_MATH_SYMBOLS.get(char)
+        output.append(char if replacement is None else f" {replacement} ")
+    text = "".join(output)
+    text = re.sub(r"\s*\n\s*", "; ", text)
+    text = re.sub(r"[ \t\r\f\v]+", " ", text)
+    text = re.sub(r"\s+([,.;:!?])", r"\1", text)
+    text = re.sub(r"\(\s+", "(", text)
+    text = re.sub(r"\s+\)", ")", text)
+    text = re.sub(r"\[\s+", "[", text)
+    text = re.sub(r"\s+\]", "]", text)
+    return text.strip()
+
+
+def _voice_equation_sentence(value: str) -> str:
+    value = value.strip()
+    return value + "." if value and value[-1] not in ".!?" else value
+
+
+def _convert_voice_math(text: str) -> str:
+    """Convert valid math spans while preserving escaped dollars and plain text."""
+    output: list[str] = []
+    index = 0
+    while index < len(text):
+        span = _math_span_at(text, index)
+        if span is None:
+            output.append(text[index])
+            index += 1
+            continue
+        end, content, display = span
+        spoken = _latex_to_speech(content)
+        output.append(_voice_equation_sentence(spoken) if display else spoken)
+        index = end
+    return "".join(output)
+
+
+def _preprocess_voice_display_math(text: str) -> str:
+    """Convert standalone/multiline display equations, skipping fenced code."""
+    lines = text.splitlines()
+    output: list[str] = []
+    in_code = False
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if FENCE_RE.match(line):
+            output.append(line)
+            in_code = not in_code
+            index += 1
+            continue
+        if in_code:
+            output.append(line)
+            index += 1
+            continue
+        stripped = line.strip()
+        if stripped.startswith("$$") or stripped.startswith(r"\["):
+            block = _display_math_block(lines, index)
+            if block is not None:
+                content, next_index = block
+                output.append(_voice_equation_sentence(_latex_to_speech(content)))
+                index = next_index
+                continue
+        output.append(line)
+        index += 1
+    return "\n".join(output)
+
+
 def _is_short_content(lines: List[str]) -> bool:
     joined = " ".join(lines).strip()
     return len(lines) <= _VOICE_SHORT_LINES and len(joined) <= _VOICE_SHORT_CHARS
@@ -1994,18 +2307,19 @@ def _shorten_url(url: str) -> str:
 
 
 def _strip_inline(text: str) -> str:
-    """
-    Strip markdown markers into speakable text.
-    """
+    """Strip Markdown and convert math without rewriting inline code."""
+    text, code_stash = _stash(
+        INLINE_CODE_RE, text, lambda match: match.group(1), prefix="V"
+    )
     text = _IMAGE_RE_VOICE.sub(lambda m: m.group(1) or "image", text)
     text = _LINK_RE_VOICE.sub(r"\1", text)
     text = _BARE_URL_RE.sub(lambda m: _shorten_url(m.group(0)), text)
+    text = _convert_voice_math(text)
     text = _STRIKE_RE_VOICE.sub(r"\1", text)
-    text = INLINE_CODE_RE.sub(r"\1", text)
     text = BOLD_RE.sub(r"\1", text)
     text = ITALIC_RE.sub(r"\1", text)
     text = ESCAPED_MD_RE.sub(r"\1", text)
-    return text
+    return _restore_stash(text, code_stash, prefix="V")
 
 
 def _is_table_row(line: str) -> bool:
@@ -2044,8 +2358,10 @@ def _preprocess_tables(text: str) -> str:
 
 
 def render_for_voice(text: str) -> str:
-    """Sanitise markdown for voice / TTS output."""
+    """Sanitise Markdown and speak LaTeX math instead of passing TeX to TTS."""
+    text = _sanitize_terminal_text(text)
     text = _preprocess_tables(text)
+    text = _preprocess_voice_display_math(text)
 
     # Leading emoji / symbol clusters often appear in generated headings.
     # Remove them only at the start of heading content, not everywhere.

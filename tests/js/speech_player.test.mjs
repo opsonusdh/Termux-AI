@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 
 const audioBlob = new Blob(["complete-audio"], { type: "audio/wav" });
 const fetchCalls = [];
+const REPORTED_MATH_FOR_CACHE_TEST = String.raw`$$0°$$ $$n_1 \sin \theta = n_2 \sin\theta_2$$`;
 
 class FakeAudio extends EventTarget {
   static instances = [];
@@ -105,7 +107,7 @@ globalThis.fetch = async (url) => {
   throw new Error(`Unexpected fetch: ${url}`);
 };
 
-const { SpeechPlayer } = await import("../../web/static/js/speech.js");
+const { SpeechPlayer, SPEECH_RENDER_REVISION } = await import("../../web/static/js/speech.js");
 const settle = async () => {
   await new Promise((resolve) => setTimeout(resolve, 0));
   for (let index = 0; index < 20; index += 1) await Promise.resolve();
@@ -272,5 +274,60 @@ test("a timeout-closed capsule ignores stale animation callbacks after reopening
     assert.deepEqual(errors, []);
   } finally {
     player.stop();
+  }
+});
+
+
+test("renderer revision bypasses legacy cached LaTeX audio", async () => {
+  const digest = async (value) => {
+    if (globalThis.crypto?.subtle) {
+      return createHash("sha256").update(value).digest("hex");
+    }
+    const bytes = new TextEncoder().encode(value);
+    let hash = 2166136261;
+    for (const byte of bytes) {
+      hash ^= byte;
+      hash = Math.imul(hash, 16777619);
+    }
+    return `${(hash >>> 0).toString(16)}-${bytes.length}`;
+  };
+
+  const previousCaches = globalThis.caches;
+  const errors = [];
+  const requests = [];
+  const controls = new FakeGroup();
+  const message = { id: 41, content: REPORTED_MATH_FOR_CACHE_TEST };
+  const legacySuffix = await digest(String(message.content));
+  const revisedSuffix = await digest(`${SPEECH_RENDER_REVISION}\n${message.content}`);
+  const fetchStart = fetchCalls.length;
+  globalThis.caches = {
+    open: async (name) => {
+      assert.equal(name, "orion-speech-v2");
+      return {
+        match: async (request) => {
+          requests.push(request.url);
+          if (request.url.endsWith(legacySuffix)) return new Response(audioBlob);
+          return null;
+        },
+        put: async () => {},
+      };
+    },
+  };
+
+  const player = new SpeechPlayer((message) => errors.push(message));
+  try {
+    player.speak(message, controls.trigger);
+    await waitFor(() => errors.length || controls.trigger.dataset.speechState === "playing");
+    assert.deepEqual(errors, []);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].endsWith(revisedSuffix), true);
+    assert.equal(requests[0].endsWith(legacySuffix), false);
+    assert.deepEqual(fetchCalls.slice(fetchStart, fetchStart + 2), [
+      "/api/speech", "http://orion.test/audio-ticket",
+    ]);
+  } finally {
+    player.stop();
+    if (previousCaches === undefined) delete globalThis.caches;
+    else globalThis.caches = previousCaches;
   }
 });

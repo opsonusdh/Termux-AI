@@ -25,6 +25,7 @@ DOCS_DIR   = os.path.join(ROOT, "docs")
 
 # ── Specific files ────────────────────────────────────────────────────────
 STATE_FILE            = os.path.join(DATA_DIR,   "state.json")
+# Installation-local chat route health, latency and provider-reported quota.
 VALIDATOR_SCHEMA_FILE = os.path.join(DATA_DIR,   "validator_schema.json")
 CONFIG_FILE           = os.path.join(CONFIG_DIR, "config.json")
 API_KEYS_FILE         = os.path.join(CONFIG_DIR, "api.keys")
@@ -51,7 +52,14 @@ TEMP_DIR              = os.path.join(DATA_DIR,   "tmp")
 BROWSER_UPLOAD_DIR    = os.path.join(TEMP_DIR,   "uploads")
 SPEECH_ASSET_DIR      = os.path.join(TEMP_DIR,   "speech")
 CAPABILITY_REGISTRY   = os.path.join(CONFIG_DIR, "capability_registry.json")
+# The retired one-line-per-fact store.  Superseded by the memory/ folder
+# below; kept as a readable legacy backup and retrieval fallback.
 MEMORY_FILE           = os.path.join(ROOT,       "memories.txt")
+# Long-term memory as one Markdown file per topic, read and written through
+# the `memory` tool.  README.md holds the rules; the other files hold the
+# actual memories (user.md carries the user profile and open inferences).
+MEMORY_DIR            = os.path.join(ROOT,       "memory")
+MEMORY_README_FILE    = os.path.join(MEMORY_DIR, "README.md")
 INDEXED_MEMORY_FILE   = os.path.join(ROOT,       "indexed_memory.txt")
 PROMPT_FILE           = os.path.join(CORE_DIR,   "PROMPT.md")
 AGENT_PROMPT_FILE     = os.path.join(CORE_DIR,   "AGENT_PROMPT.md")
@@ -85,25 +93,12 @@ CONTEXT_SESSION_FILE  = os.path.join(DATA_DIR,   "context_session.json")
 CONTEXT_ARCHIVE_FILE  = os.path.join(LOGS_DIR,   "context_archive.jsonl")
 
 # ── Local model store (predownloaded on-device engines and weights) ──────
-# Mirage — the on-device vision-to-text model — lives here with the engine
-# that runs it.  The official Cactus 4.1.4 wasm engine (cactus.js + cactus.wasm)
-# executes under Node and exposes the full cactus_* C ABI, including
-# cactus_describe; mirage.cact is the pinned 21.6 MB vision model.  On desktop
-# platforms the cactus-compute package manages its own engine instead and this
-# store only supplies the weights (see core/mirage_server.py).
+# The on-device Mirage vision engine is retired: seeing is a cloud call to
+# Moondream served by core/vision.py.  The directory is kept for any weights
+# already downloaded (data/models/), but nothing in the runtime reads it.
 MODELS_DIR        = os.path.join(DATA_DIR, "models")
-MIRAGE_DIR        = os.path.join(MODELS_DIR, "mirage")
-MIRAGE_MODEL      = os.path.join(MIRAGE_DIR, "mirage.cact")
-MIRAGE_WASM_JS    = os.path.join(MIRAGE_DIR, "cactus.js")
-MIRAGE_WASM       = os.path.join(MIRAGE_DIR, "cactus.wasm")
-# Node bridge written next to the engine at first start (generated code, not
-# hand-maintained state, hence not under data/ state management).
-MIRAGE_BRIDGE     = os.path.join(MIRAGE_DIR, "mirage_bridge.js")
-MIRAGE_LOG        = os.path.join(LOGS_DIR, "mirage_server.log")
 # MCP (Model Context Protocol) client.  Server definitions live in
 # config/config.json under the "mcp_servers" key; this log holds the
 # stderr of stdio servers and the client-side transport errors, so a
 # server that fails to start can be diagnosed from one file.
 MCP_LOG           = os.path.join(LOGS_DIR, "mcp.log")
-# The OpenAI-compatible endpoint the engine serves on (loopback only).
-MIRAGE_PORT       = 8471

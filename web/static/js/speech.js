@@ -1,5 +1,8 @@
 const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
 
+// Changing the server-side spoken renderer must not replay legacy cached audio.
+export const SPEECH_RENDER_REVISION = "voice-math-v1";
+
 export class SpeechController {
   #recognition = null;
   #mode = "once";
@@ -150,7 +153,9 @@ class SpeechAssetCache {
 
   async key(message) {
     const identity = encodeURIComponent(String(message.id ?? "reply"));
-    const bytes = new TextEncoder().encode(String(message.content || ""));
+    const bytes = new TextEncoder().encode(
+      `${SPEECH_RENDER_REVISION}\n${String(message.content || "")}`,
+    );
     if (globalThis.crypto?.subtle) {
       const digest = await globalThis.crypto.subtle.digest("SHA-256", bytes);
       const hex = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");

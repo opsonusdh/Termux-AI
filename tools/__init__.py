@@ -36,6 +36,7 @@ _tools_spec.loader.exec_module(_core_tools)
 log_write = _core_tools.log_write
 wa_log_write = _core_tools.wa_log_write
 build_memory_block = _core_tools.build_memory_block
+memory = _core_tools.memory
 save_memory = _core_tools.save_memory
 retrieve_memory = _core_tools.retrieve_memory
 read_file = _core_tools.read_file
@@ -71,8 +72,6 @@ list_directory = _core_tools.list_directory
 search_files = _core_tools.search_files
 rename_file = _core_tools.rename_file
 delete_file = _core_tools.delete_file
-http_request = _core_tools.http_request
-get_datetime = _core_tools.get_datetime
 run_diagnosis = _core_tools.run_diagnosis
 ask_ai_simple = _core_tools.ask_ai_simple
 search_in_files = _core_tools.search_in_files
@@ -121,6 +120,7 @@ __all__ = [
     'log_write',
     'wa_log_write',
     'build_memory_block',
+    'memory',
     'save_memory',
     'retrieve_memory',
     'read_file',
@@ -152,8 +152,6 @@ __all__ = [
     'search_files',
     'rename_file',
     'delete_file',
-    'http_request',
-    'get_datetime',
     'run_diagnosis',
     'ask_ai_simple',
     'search_in_files',

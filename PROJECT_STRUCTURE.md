@@ -50,8 +50,8 @@ Termux-AI/
 │   ├── mcp_client.py           ← MCP client: stdio + Streamable HTTP transports,
 │   │                            server registry (config.json "mcp_servers"),
 │   │                            tools/list → model schemas, tools/call dispatch
-│   ├── mirage_server.py        ← On-device Mirage vision endpoint: Cactus wasm engine
-│   │                            under Node, OpenAI-compatible loopback API
+│   ├── vision.py               ← Cloud vision (Moondream): describe_image/detect,
+│   │                            multi-key rotation, OCR_MODEL_SLOTS in models.py
 │   ├── tool_pipeline.py        ← Shared tool-call vocabulary (error kinds, call signature)
 │   ├── session_memory/         ← Session save/resume artifacts
 │   │   ├── README.md

@@ -4,6 +4,7 @@ PROVIDERS: dict[str, dict] = {
     "nvidia": {"base_url": "https://integrate.api.nvidia.com/v1"},
     "nvidia-images": {"base_url": "https://ai.api.nvidia.com/v1"},
     "groq": {"base_url": "https://api.groq.com/openai/v1"},
+    "moondream": {"base_url": "https://api.moondream.ai/v1"},
 }
 
 # Ordered text-to-speech rotation.  New OpenAI-compatible speech models only
@@ -69,33 +70,25 @@ def _slot(provider_id: str, name: str, max_tokens: int | None = None) -> dict:
 
 
 MODEL_SLOTS: list[dict] = [
-    _slot("google", "gemini-4-hydrogen"),
-    _slot("google", "gemini-flash-latest"),
+    _slot("nvidia", "nvidia/nemotron-3-ultra-550b-a55b", 16384),
+    _slot("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b", 16384),
+    _slot("nvidia", "nvidia/nemotron-3.5-lightning-30b-a3b", 16384),
     _slot("openrouter", "~recursive/flint-latest:free"),
-    _slot("google", "gemini-3.8-flash"),
-    _slot("google", "gemini-3.7-flash"),
-    _slot("google", "gemini-3.6-flash"),
-    _slot("google", "gemini-3.5-flash"),
-    _slot("google", "gemini-3.1-flash-lite"),
-    _slot("google", "gemini-3-flash-preview"),
     _slot("google", "gemini-flash-lite-latest"),
-    _slot("google", "gemini-2.5-flash"),
-    _slot("google", "gemini-2.5-flash-lite"),
     _slot("google", "gemma-4-31b-it"),
     _slot("google", "gemma-4-26b-a4b-it"),
     _slot("groq", "openai/gpt-oss-120b", 4096),
-    _slot("nvidia", "nvidia/nemotron-3-ultra-550b-a55b", 16384),
     _slot("nvidia", "minimaxai/minimax-m3.1-flash", 16384),
-    _slot("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b", 16384),
-    _slot("nvidia", "nvidia/nemotron-3.5-lightning-30b-a3b", 16384),
     _slot("openrouter", "particle-ai/particle-1:free")
 ]
 
 AGENT_MODEL_SLOTS: list[dict] = [
-    _slot("nvidia", "moonshotai/kimi-k3.1-pro", 65536),
-    _slot("nvidia", "minimaxai/minimax-m3.1-flash", 65536),
-    _slot("nvidia", "z-ai/glm-5.3-flash", 131072),
+    _slot("openrouter", "~z-ai/glm-latest:free"),
     _slot("google", "gemini-4-hydrogen"),
+#    _slot("nvidia", "moonshotai/kimi-k3.1-pro", 65536),
+    _slot("google", "gemini-flash-latest"),
+#    _slot("nvidia", "minimaxai/minimax-m3.1-flash", 65536),
+    _slot("nvidia", "z-ai/glm-5.3-flash", 131072),
     _slot("nvidia", "mistralai/mistral-large-4-1t-a52b", 262144),
     _slot("nvidia", "nvidia/nemotron-3-ultra-550b-a55b", 32768),
     _slot("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b", 131072),
@@ -136,9 +129,26 @@ DECISION_MODEL_SLOTS: list[dict] = [
         "max_tokens": 128, "timeout": 12.0, "enable_thinking": False,
     },
     {
-        "provider_id": "google", "name": "gemini-2.5-flash",
+        # The retired Google chat fallback, ported to its current
+        # successor after Google deprecated the Gemini 2.x family.
+        "provider_id": "google", "name": "gemini-3.5-flash",
         "api": "chat", "question": ("noul", "choice", "text"),
         "max_tokens": 256, "timeout": 15.0,
+    },
+]
+
+# Ordered rotation of vision-to-text ("eye") models.  core/vision.py serves
+# these slots through one function — describe_image() — both for the
+# analyze_image tool and as the eyes of a model that cannot see images.
+# A new cloud vision model only needs an entry here plus its request path
+# in core/vision.py.
+OCR_MODEL_SLOTS: list[dict] = [
+    {
+        "provider_id": "moondream",
+        "name": "moondream3.1-9B-A2B",
+        "label": "Moondream 3.1 9B",
+        "api": "moondream",
+        "timeout": 30.0,
     },
 ]
 
@@ -155,6 +165,7 @@ SUBAGENT_FALLBACK_LADDER: dict[str, tuple[str, ...]] = {
 # Live-probed tool-calling evidence. Unknown models fail closed.
 TOOL_CALLING_MODELS: dict[str, set[str]] = {
     "openrouter": {
+        "~z-ai/glm-latest:free",
         "~recursive/flint-latest:free",
         "nvidia/nemotron-3-ultra-550b-a55b:free",
         "nvidia/nemotron-3.5-super-vl:free",
@@ -169,6 +180,8 @@ TOOL_CALLING_MODELS: dict[str, set[str]] = {
         "xingchen-agi/xing4.0-29b-a4b:free",
     },
     "nvidia": {
+        "qwen/qwen4-35b-a3b",
+        "thinkingmachines/inkling-2-mini",
         "nvidia/nemotron-3-ultra-550b-a55b",
         "nvidia/nemotron-3.5-super-vl-120b-a12b",
         "nvidia/nemotron-3.5-lightning-30b-a3b",
@@ -186,39 +199,38 @@ TOOL_CALLING_MODELS: dict[str, set[str]] = {
     "google": {
         "gemini-4-hydrogen",
         "gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash",
-        "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite",
+        "gemini-3.5-flash", "gemini-3.1-flash-lite",
         "gemini-3-flash-preview", "gemini-flash-latest", "gemini-flash-lite-latest",
-        "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemma-4-31b-it",
+        "gemma-4-31b-it",
         "gemma-4-26b-a4b-it",
     },
 }
 
 # The editable registry: [provider, model, capability].
 SUBAGENT_MODELS: list[list[str]] = [
+    ["nvidia", "nvidia/nemotron-3-ultra-550b-a55b", "high"],
+    ["nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b", "high"],
+    ["openrouter", "~z-ai/glm-latest:free", "high"],
     ["google", "gemini-4-hydrogen", "high"],
     ["google", "gemini-3.8-flash", "high"],
+    ["nvidia", "moonshotai/kimi-k3.1-pro", "high"],
     ["nvidia", "minimaxai/minimax-m3.1-flash", "high"],
-    ["groq", "qwen/qwen3.8-27b", "high"],
-    ["nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b", "high"],
+    ["nvidia", "thinkingmachines/inkling-2-mini", "high"],
+    ["nvidia", "qwen/qwen4-35b-a3b", "high"],
     ["openrouter", "nvidia/nemotron-3.5-super-vl:free", "high"],
-    ["nvidia", "nvidia/nemotron-3-ultra-550b-a55b", "high"],
     ["openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free", "high"],
     ["nvidia", "stepfun-ai/step-5-preview", "high"],
     ["nvidia", "mistralai/mistral-large-4-1t-a52b", "high"],
     ["google", "gemini-3.7-flash", "high"],
     ["nvidia", "moonshotai/kimi-k3.1-pro", "high"],
     ["nvidia", "z-ai/glm-5.3-flash", "high"],
-    ["groq", "openai/gpt-oss-120b", "medium"],
     ["google", "gemini-3.6-flash", "medium"],
     ["google", "gemini-3.5-flash", "medium"],
     ["google", "gemma-4-31b-it", "medium"],
     ["openrouter", "google/gemma-4-31b-it:free", "medium"],
     ["openrouter", "dots-studio/dots-3-note-preview:free", "medium"],
     ["nvidia", "google/gemma-4-31b-it", "medium"],
-    ["google", "gemini-2.5-flash", "low"],
-    ["google", "gemini-2.5-flash-lite", "low"],
     ["google", "gemini-3.1-flash-lite", "low"],
-    ["google", "gemini-3.5-flash-lite", "low"],
     ["google", "gemini-flash-lite-latest", "low"],
     ["google", "gemini-flash-latest", "low"],
     ["google", "gemini-3-flash-preview", "low"],
@@ -228,7 +240,6 @@ SUBAGENT_MODELS: list[list[str]] = [
     ["nvidia", "nvidia/nemotron-3.5-lightning-30b-a3b", "low"],
     ["nvidia", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning", "low"],
     ["openrouter", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", "low"],
-    ["groq", "openai/gpt-oss-20b", "low"],
     ["nvidia", "openai/gpt-oss-20b", "low"],
     ["openrouter", "cohere/north-mini-code:free", "low"],
     ["openrouter", "liquid/lfm-2.5-2.6b:free", "low"],
@@ -346,9 +357,12 @@ VISION_CAPABLE_MODELS: dict[str, set[str]] = {
         "moonshotai/kimi-k3.1-pro",
         "nvidia/nemotron-3.5-super-vl-120b-a12b",
         "minimaxai/minimax-m3.1-flash",
+        "qwen/qwen4-35b-a3b",
+        "thinkingmachines/inkling-2-mini"
     },
     "google": {
-        "gemini-4-hydrogen", "gemini-flash-latest", "gemini-3.8-flash",
+        "gemini-4-hydrogen",
+        "gemini-flash-latest", "gemini-3.8-flash",
         "gemini-3.5-flash", "gemini-3.6-flash", "gemini-3-flash-preview",
         "gemini-3.1-flash-lite", "gemini-3.1-flash-lite-preview",
         "gemini-flash-lite-latest", "gemma-4-31b-it", "gemma-4-26b-a4b-it",
@@ -371,26 +385,10 @@ def model_supports_tools(provider_id: str, model_name: str | None) -> bool:
     return bool(model_name) and model_name in TOOL_CALLING_MODELS.get(provider_id, set())
 
 
+# Free-only image registry: NVIDIA's hosted FLUX endpoints.  The paid Google
+# "Nano Banana" slots (gemini-*-image*) were removed from this registry, and
+# the google image path was removed from the generate_image tool with them.
 IMAGE_MODEL_SLOTS: list[dict] = [
-    {"provider_id": "google", "api": "google-image",
-     "name": "gemini-3.1-flash-image-preview", "label": "Gemini 3.1 Flash Image",
-     "free": False},
-    {"provider_id": "google", "api": "google-image",
-     "name": "gemini-3-pro-image-preview", "label": "Gemini 3 Pro Image",
-     "free": False},
-    {"provider_id": "google", "api": "google-image",
-     "name": "gemini-3.1-flash-image", "label": "Gemini 3.1 Flash Image (GA)",
-     "free": False},
-    {"provider_id": "google", "api": "google-image",
-     "name": "gemini-3-pro-image", "label": "Gemini 3 Pro Image (GA)",
-     "free": False},
-    {"provider_id": "google", "api": "google-image",
-     "name": "gemini-3.1-flash-lite-image", "label": "Gemini 3.1 Flash Lite Image",
-     "free": False},
-    {"provider_id": "google", "api": "google-image",
-     "name": "gemini-2.5-flash-image", "label": "Gemini 2.5 Flash Image",
-     "free": False},
-
     {
         "provider_id": "nvidia-images",
         "api": "nvidia-genai",

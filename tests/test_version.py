@@ -3,9 +3,9 @@
 Three properties are pinned here:
 
 * there is exactly **one** place the version is written down
-  (``VERSION`` in ``core/__main__.py``), and it says 3.7.0;
-* the startup banner shows that version, between the name and the
-  status line — so the user can tell which build they are talking to;
+  (``VERSION`` in ``core/__main__.py``), and it says 3.7.1;
+* the startup banner shows that version next to the name — so the user
+  can tell which build they are talking to;
 * the newest release heading in ``CHANGELOG.md`` is on the same
   major/minor line as the constant; patch-only bumps need no release notes.
 """
@@ -37,7 +37,7 @@ def test_the_version_constant_lives_in_the_entry_point():
     """``VERSION`` is defined in core/__main__.py — the entry point."""
     from core import __main__ as entry
 
-    assert entry.VERSION == "3.7.0"
+    assert entry.VERSION == "3.7.1"
 
 
 def test_the_version_is_a_plain_dotted_string():
@@ -70,18 +70,17 @@ def test_the_unreleased_section_is_still_there():
 
 # ── The banner ───────────────────────────────────────────────────────────────
 
-def test_the_banner_shows_the_version_between_the_name_and_the_status():
-    """The header reads: name, version, status — in that order."""
+def test_the_startup_banner_reads_orion_over_termux_ai_version():
+    """The startup header reads: ▌ ORION, then ▌ Termux-AI v3.7.1."""
     from core import __main__ as entry
     from core import ui
 
-    banner = plain(ui.banner("Termux-AI", "Terminal AI ready.",
-                              version=entry.VERSION))
+    banner = plain(ui.banner("ORION", f"Termux-AI v{entry.VERSION}"))
     lines = [line for line in banner.splitlines() if line.strip()]
 
-    assert lines[0].strip() == "▌ Termux-AI"
-    assert lines[1].strip() == f"v{entry.VERSION}"
-    assert lines[2].strip() == "Terminal AI ready."
+    assert lines[0].strip() == "▌ ORION"
+    assert lines[1].strip() == f"▌ Termux-AI v{entry.VERSION}"
+    assert len(lines) == 2
 
 
 def test_the_banner_without_a_version_still_works():
@@ -95,7 +94,7 @@ def test_the_banner_without_a_version_still_works():
 
 
 def test_the_banner_does_not_double_the_v():
-    """``v3.7.0`` and ``3.7.0`` both render as ``v3.7.0``."""
+    """``v3.7.1`` and ``3.7.1`` both render as ``v3.7.1``."""
     from core import __main__ as entry
     from core import ui
 
@@ -120,7 +119,7 @@ def test_importing_the_entry_point_starts_nothing():
     )
 
     assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == "3.7.0"
+    assert result.stdout.strip() == "3.7.1"
     # Nothing was printed by the import itself — no banner, no chat loop.
     assert "Terminal AI ready" not in result.stdout
 
@@ -167,11 +166,11 @@ def test_the_startup_header_shows_the_version(capsys, tmp_path, monkeypatch):
     finally:
         runtime_log.reset_state()
 
-    out = capsys.readouterr().out
-    assert f"v{entry.VERSION}" in out
+    # plain() strips the ANSI codes so the ▌-prefixed strings are contiguous.
+    out = plain(capsys.readouterr().out)
 
-    # The version sits between the name and the status line.
-    name_at = out.index("Termux-AI")
-    version_at = out.index(f"v{entry.VERSION}")
+    # The header keeps the readiness line below the ORION/version banner.
+    name_at = out.index("▌ ORION")
+    version_at = out.index(f"▌ Termux-AI v{entry.VERSION}")
     ready_at = out.index("Terminal AI ready.")
     assert name_at < version_at < ready_at

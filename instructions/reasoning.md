@@ -98,7 +98,7 @@ Termux-AI routes these tasks through a dedicated chain in
    lower-cost sibling with the same typed contract; the third fallback.
 4. **NVIDIA `nvidia/nemotron-3.5-bolt-e4b`** (4B, thinking off) — a fast free
    text model used as the *choice* fallback.
-5. **Google `gemini-2.5-flash`** — the free-tier fallback for every question
+5. **Google `gemini-3.5-flash`** — the free-tier fallback for every question
    type.
 **There is no NVIDIA decision model.**  NVIDIA exposes no decisions endpoint
 (`/v1/decisions`, `/v1/alpha/decisions` and `/v1/decision` all answer HTTP

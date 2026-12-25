@@ -34,6 +34,7 @@ import context_compressor as _cc
 import core.display_state as display_state
 from core.models import (PROVIDERS, MODEL_SLOTS, AGENT_MODEL_SLOTS,
                        model_supports_vision, reasoning_request_kwargs)
+from core import vision as _vision
 
 with open(paths.PROMPT_FILE, encoding="utf-8") as file:
     SYSTEM_PROMPT = file.read()
@@ -71,6 +72,7 @@ def _load_api_keys() -> dict[str, list[str]]:
         "google":     ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
         "groq":       ["GROQ_API_KEY"],
         "nvidia":     ["NVIDIA_API_KEY"],
+        "moondream":  ["MOONDREAM_API_KEY"],
     }
     for provider, env_vars in env_map.items():
         existing = res.get(provider, [])
@@ -133,6 +135,10 @@ _key_cursor: dict[tuple[str, str], int] = {}
 # _SAME_STATUS_THRESHOLD times in a row the current API key is exhausted and
 # the next key is tried. Any successful response resets the counter to 0.
 _SAME_STATUS_THRESHOLD = 10
+# Internal finish reason for a connection that dies after streaming output.
+# Two resumes make progress possible without letting a dead stream loop forever.
+_STREAM_INTERRUPTED = "stream_interrupted"
+_MAX_STREAM_RECOVERIES = 2
 _consecutive_error_status: dict[tuple[str, str], int | None] = {}
 _consecutive_error_count: dict[tuple[str, str], int] = {}
 _persistent_exhausted_keys: dict[tuple[str, str], set[str]] = {}
@@ -652,8 +658,8 @@ def _wants_vision_switch(attachments: list[dict], pid: str,
     would silently stop being the one the user chose, and for a picture
     that was never requested in the first place.
 
-    When Mirage is available the switch is not wanted either: the on-device
-    model describes the picture and the text-only model the user chose
+    When Moondream is available the switch is not wanted either: the cloud
+    vision model describes the picture and the text-only model the user chose
     keeps the turn.
     """
     if already_switched:
@@ -663,7 +669,7 @@ def _wants_vision_switch(attachments: list[dict], pid: str,
         return False
     if model_supports_vision(pid, model_name):
         return False
-    return _get_mirage() is None
+    return not _moondream_available()
 
 
 def _append_image_message(messages: list[dict], attachments: list[dict]) -> None:
@@ -699,71 +705,30 @@ def _append_image_message(messages: list[dict], attachments: list[dict]) -> None
     messages.append({"role": "user", "content": parts})
 
 
-# ── MIRAGE (on-device eyes for a text-only model) ────────────────────────────
-# Mirage (the ``cactus-compute`` package: ``pip install cactus-compute``,
-# a ~22 MB model) is a vision-to-text model that runs on-device.  When
-# the model serving a turn cannot see images, Mirage describes the picture
-# and the description travels as plain text — the language-only model keeps
-# the turn instead of the conversation being moved to a vision-capable
-# model.  The package is optional.  Where its import fails — notably
-# Termux/Android, which has no Bionic engine wheel — the same model still
-# runs locally through the OpenAI-compatible endpoint in
-# ``core/mirage_server.py`` (the official wasm engine under Node, weights
-# predownloaded under ``data/models/mirage/``); only when that cannot start
-# either does the pipeline fall back to the existing text notes and the
-# vision-model switch.
-
-_mirage_model: object | None = None
-_mirage_state: str = "untried"   # untried | ready | unavailable
-_MIRAGE_DESC_BUDGET = 4000
+# ── MOONDREAM (cloud eyes for a text-only model) ────────────────────────────
+# When the model serving a turn cannot see images, the cloud vision model
+# (Moondream, served by :mod:`core.vision` from the ``moondream`` keys in
+# api.keys) describes the picture and the description travels as plain
+# text — the language-only model the user chose keeps the turn instead of
+# the conversation being moved to a vision-capable model.  Only when no key
+# is configured (or the call fails) does the pipeline fall back to the
+# text notes and the vision-model switch.
 
 
-def _get_mirage() -> object | None:
-    """The shared Mirage instance, or ``None`` when it cannot be used.
-
-    Loading is lazy and cached: nothing is started until a picture actually
-    needs describing, and a failure is remembered so a broken setup does
-    not retry on every request.  The instance is either the ``cactus``
-    package's Mirage (desktop) or a client for the local OpenAI-compatible
-    endpoint (:mod:`mirage_server`) — both answer ``describe(image)``.
-    """
-    global _mirage_model, _mirage_state
-    if _mirage_state == "ready":
-        return _mirage_model
-    if _mirage_state == "unavailable":
-        return None
-    try:
-        from cactus import Mirage  # optional: pip install cactus-compute
-        _mirage_model = Mirage()
-        _mirage_state = "ready"
-    except Exception as error:
-        # No cactus package (Termux/Android has no Bionic engine): serve the
-        # same model through the local OpenAI-compatible endpoint.  The
-        # predownloaded weights and the wasm engine live under
-        # data/models/mirage/; the endpoint is loopback-only.
-        from mirage_server import ensure_endpoint
-        _mirage_model = ensure_endpoint()
-        if _mirage_model is not None:
-            _mirage_state = "ready"
-            return _mirage_model
-        _mirage_state = "unavailable"
-        print(f"{GRAY}[mirage] on-device vision unavailable ({error}); "
-              f"images fall back to notes{RESET}")
-    return _mirage_model
+def _moondream_available() -> bool:
+    """Whether the cloud vision model can serve a describe call."""
+    return _vision.available()
 
 
-def _mirage_describe(part: dict) -> str | None:
-    """Describe one image part with Mirage. ``None`` = Mirage cannot help.
+def _vision_describe(part: dict) -> str | None:
+    """Return one image's description, or ``None`` on failure.
 
     Handles the two shapes an image part takes internally: an
     ``orion_image`` marker carrying a local path, and an ``image_url`` /
     ``input_image`` part carrying a data URI.  Remote URLs are left to the
-    vision-model switch — Mirage runs on-device and fetches nothing.
+    vision-model switch — the cloud model receives base64 pixels and never
+    fetches a URL itself.
     """
-    model = _get_mirage()
-    if model is None:
-        return None
-
     image: str | bytes | None = None
     ptype = part.get("type")
     try:
@@ -783,30 +748,25 @@ def _mirage_describe(part: dict) -> str | None:
         return None
 
     try:
-        result = model.describe(image)
+        text = _vision.describe_image(image)
     except Exception:  # noqa: BLE001 — a failed description falls back to a note
         return None
 
-    if isinstance(result, str):
-        text = result
-    elif isinstance(result, dict):
-        # ``describe`` returns the parsed JSON with descriptions, OCR text
-        # and geometry mixed in; the common keys carry the prose the model
-        # needs, and anything else is serialised rather than lost.
-        prose = [str(result[k]) for k in ("description", "text", "caption")
-                 if result.get(k)]
-        text = "\n".join(prose) if prose else json.dumps(
-            result, ensure_ascii=False)
-    else:
-        text = str(result)
+    if not isinstance(text, str):
+        return None
     text = text.strip()
     if not text:
         return None
-    if len(text) > _MIRAGE_DESC_BUDGET:
-        text = text[:_MIRAGE_DESC_BUDGET] + " …"
     label = str(part.get("label") or "image")
-    return (f"[Image: {label} — described by Mirage, the on-device "
-            f"vision model]\n{text}")
+    reuse_note = ""
+    if ptype == "orion_image" and isinstance(image, str):
+        reuse_note = (
+            f" To re-analyze with a custom question or bounding-box "
+            f"locations, call analyze_image(image_path={json.dumps(image)})."
+        )
+    return (f"[Image: {label} — described by Moondream, the cloud vision "
+            f"model.{reuse_note}]\n"
+            f"{text}")
 
 
 def _sanitize_multimodal_content(content: list, pid: str,
@@ -814,8 +774,8 @@ def _sanitize_multimodal_content(content: list, pid: str,
     """Prepare a multimodal content list for the target model.
 
     Image parts are kept when the model can see images.  When it cannot,
-    Mirage — the on-device vision model — describes each picture and the
-    description travels as text; only when Mirage is unavailable or the
+    Moondream — the cloud vision model — describes each picture and the
+    description travels as text; only when Moondream is unavailable or the
     picture undescribable does the part become a short text note.  The
     pixels are *not* inlined here: that happens once per request in
     :func:`_prepare_messages_for_wire`.
@@ -834,7 +794,7 @@ def _sanitize_multimodal_content(content: list, pid: str,
             if vision:
                 kept.append(part)
                 continue
-            described = _mirage_describe(part)
+            described = _vision_describe(part)
             if described:
                 texts.append(described)
             else:
@@ -950,17 +910,17 @@ def _prepare_messages_for_wire(messages: list[dict], pid: str,
                 )
             except OSError:
                 problem = "the host image file is missing or inaccessible"
-            described = _mirage_describe(part)
+            described = _vision_describe(part)
             if described:
                 note = (
-                    f"[Image could not be inlined: {problem}. The local eye "
-                    f"was used instead.]\n"
+                    f"[Image could not be inlined: {problem}. The cloud "
+                    f"vision model was used instead.]\n"
                     f"{described}"
                 )
             else:
                 note = (
-                    f"[image not sent: {label} — {problem}; the local eye "
-                    "is unavailable]"
+                    f"[image not sent: {label} — {problem}; the cloud "
+                    "vision model is unavailable]"
                 )
         else:
             note = (f"[image omitted: {part.get('label', 'image')} — this "
@@ -1119,12 +1079,12 @@ def _split_assistant_turns(messages: list[dict], last_chunk: str) -> tuple[str, 
         if m.get("tool_calls"):
             trace_parts.append(content.strip())
         else:
-            answer_parts.append(content.strip())
+            answer_parts.append(content)
     if isinstance(last_chunk, str) and last_chunk.strip():
-        answer_parts.append(last_chunk.strip())
-    # Answer fragments are glued, not separated: they are continuations of
-    # one answer (a length-truncated reply plus its continuation), and a
-    # paragraph break in the middle of a sentence would be wrong.
+        answer_parts.append(last_chunk)
+    # Answer fragments are glued exactly as streamed: stripping each fragment
+    # would turn "partial" + " answer" into "partialanswer".  Only the outer
+    # edges of the completed answer are trimmed.
     answer = "".join(answer_parts).strip()
     trace = "\n\n".join(trace_parts).strip()
     return answer, trace
@@ -1770,15 +1730,10 @@ def _dispatch_tool(tool_call: dict, voice: bool = False, should_cancel=None) -> 
                                 total_timeout = _safe_int(g("total_timeout"), 0) if "total_timeout" in args else None,
                                 **({"should_cancel": should_cancel} if should_cancel is not None else {}),
                            ),
-        "save_memory":     lambda: save_memory(
-                                text     = g("text", ""),
-                                type_    = g("type_", "fact"),
-                                tags     = g("tags", ""),
-                                priority = int(g("priority", 7)),
-                           ),
-        "retrieve_memory": lambda: retrieve_memory(
-                                query = g("query", ""),
-                                top_k = int(g("top_k", 5)),
+        "memory":          lambda: memory(
+                                name = g("name", ""),
+                                text = g("text", ""),
+                                mode = g("mode", "append"),
                            ),
         "skill":            lambda: skill(
                                 name = g("name", ""),
@@ -2041,14 +1996,10 @@ def _dispatch_tool(tool_call: dict, voice: bool = False, should_cancel=None) -> 
                                  cfg_scale = g("cfg_scale", None),
                                  negative_prompt = g("negative_prompt", None),
                               ),
-        "http_request":      lambda: http_request(
-                                url     = g("url", ""),
-                                method  = g("method", "GET"),
-                                headers = g("headers", None),
-                                body    = g("body", None),
-                                timeout = int(g("timeout", 15)),
-                             ),
-        "get_datetime":      lambda: get_datetime(),
+        "analyze_image":     lambda: analyze_image(
+                                 image_path = g("image_path", ""),
+                                 options    = g("options", None),
+                              ),
         "get_contacts":      lambda: get_contacts(),
         "get_contact_by_id": lambda: get_contact_by_id(
                                 contact_id = g("contact_id", ""),
@@ -2370,7 +2321,22 @@ def _consume_completion_stream(stream, on_delta=None, should_cancel=None):
         if on_delta is not None and text:
             on_delta(kind, text)
 
-    for chunk in _cancelable_stream(stream, _cancel_predicate(should_cancel)):
+    chunks = iter(_cancelable_stream(stream, _cancel_predicate(should_cancel)))
+    while True:
+        try:
+            chunk = next(chunks)
+        except StopIteration:
+            break
+        except TurnCancelled:
+            raise
+        except Exception:
+            # Before any live output, _create_completion can still use its
+            # ordinary buffered fallback.  Afterwards, return the partial
+            # message so the slot loop resumes it instead of starting over.
+            if not (content_parts or reasoning_parts or detail_acc):
+                raise
+            finish_reason = _STREAM_INTERRUPTED
+            break
         choices = _field(chunk, "choices") or []
         if not choices:
             continue
@@ -2611,6 +2577,7 @@ def _ask_with_slots(
     model_slots: list[dict],
     on_delta=None,
     should_cancel=None,
+    failure_threshold: int = _SAME_STATUS_THRESHOLD,
 ) -> str:
     _set_response_metadata({})
     should_cancel = _cancel_predicate(should_cancel)
@@ -2624,7 +2591,7 @@ def _ask_with_slots(
     messages: list[dict] = []
     base_len = len(base_messages)
     # Generic API-error policy for this request:
-    # same status code -> retry up to _SAME_STATUS_THRESHOLD (10) times;
+    # same status code -> retry up to failure_threshold times;
     # then change key and continue. The same-status-code streak is tracked
     # persistently across calls so a steadily-failing provider/model
     # accumulates the counter even across separate ask_ai() invocations.
@@ -2650,6 +2617,7 @@ def _ask_with_slots(
     # and the third identical attempt ends the turn instead of burning the context.
     tool_failure_counts: dict[str, int] = {}
     reasoning_exhaustion_retries: dict[tuple[str, str, str], int] = {}
+    stream_recovery_attempts: dict[tuple[str, str, str], int] = {}
 
     # Invalid request recovery is scoped to provider+model, not individual keys.
     # A malformed request will fail the same way for every key in an account.
@@ -2947,10 +2915,12 @@ def _ask_with_slots(
                     )
 
                 if msg_dict.get("tool_calls"):
-                    if finish_reason == "length":
+                    if finish_reason in {"length", _STREAM_INTERRUPTED}:
+                        cutoff = ("the token limit" if finish_reason == "length"
+                                  else "a stream interruption")
                         print(
-                            f"{RED}[{pid}/{model_name}] Tool call truncated. "
-                            f"Injecting error and retrying.{RESET}"
+                            f"{RED}[{pid}/{model_name}] Tool call cut off by "
+                            f"{cutoff}. Injecting error and retrying.{RESET}"
                         )
                         messages.append(msg_dict)
                         for tc in msg_dict["tool_calls"]:
@@ -2958,7 +2928,7 @@ def _ask_with_slots(
                                 "role": "tool",
                                 "tool_call_id": tc["id"],
                                 "content": (
-                                    "[ERROR] Tool call was cut off by the token limit. "
+                                    f"[ERROR] Tool call was cut off by {cutoff}. "
                                     "Please retry with smaller or fewer arguments."
                                 ),
                             })
@@ -3156,14 +3126,31 @@ def _ask_with_slots(
                         })
                     slot += 1
                     last_slot = -1
-                    continue
+                    # Leave the inner request loop so the outer slot loop
+                    # validates and selects the new model.
+                    break
 
-                if finish_reason == "length":
+                if finish_reason in {"length", _STREAM_INTERRUPTED}:
+                    interrupted = finish_reason == _STREAM_INTERRUPTED
+                    recovery = 0
+                    recovery_key = (pid, model_name, api_key)
+                    if interrupted:
+                        recovery = stream_recovery_attempts.get(recovery_key, 0) + 1
+                        stream_recovery_attempts[recovery_key] = recovery
                     anchor = partial[-80:].strip() if partial else ""
-                    print(
-                        f"{RED}[{pid}/{model_name}] Token limit hit. "
-                        f"Continuing from: '...{anchor}'{RESET}"
-                    )
+                    if interrupted:
+                        source = "partial answer" if anchor else "reasoning block"
+                        print(
+                            f"{YELLOW}[{pid}/{model_name}] Stream interrupted. "
+                            f"Resuming from the {source} (attempt "
+                            f"{min(recovery, _MAX_STREAM_RECOVERIES)}/"
+                            f"{_MAX_STREAM_RECOVERIES}).{RESET}"
+                        )
+                    else:
+                        print(
+                            f"{RED}[{pid}/{model_name}] Token limit hit. "
+                            f"Continuing from: '...{anchor}'{RESET}"
+                        )
                     carry = {"role": "assistant", "content": partial}
                     if reasoning or reasoning_details:
                         carry["_reasoning_provider"] = pid
@@ -3173,13 +3160,27 @@ def _ask_with_slots(
                         if reasoning_details:
                             carry["reasoning_details"] = reasoning_details
                     messages.append(carry)
-                    messages.append({
-                        "role": "user",
-                        "content": (
+                    if interrupted and not anchor:
+                        instruction = (
+                            "The response stream was interrupted during your "
+                            "reasoning. Continue from that reasoning block and "
+                            "provide the complete final answer. Do not repeat it."
+                        )
+                    else:
+                        instruction = (
                             "Continue exactly from where you left off. "
                             f"Do not repeat anything. Last words: '...{anchor}'"
-                        ),
-                    })
+                        )
+                    messages.append({"role": "user", "content": instruction})
+                    if interrupted and recovery > _MAX_STREAM_RECOVERIES:
+                        print(
+                            f"{YELLOW}[{pid}/{model_name}] Stream kept "
+                            f"interrupting; trying the next model with the "
+                            f"partial work preserved.{RESET}"
+                        )
+                        slot += 1
+                        last_slot = -1
+                        break
                     continue
 
                 _mutable_response_metadata()["state"] = "complete"
@@ -3220,6 +3221,9 @@ def _ask_with_slots(
                         answer = trace
                 return answer or "[EMPTY RESPONSE]"
 
+        except TurnCancelled:
+            # A user stop is not an API failure and must not enter key retry.
+            raise
         except Exception as exc:
             status = _error_status(exc)
             message = str(exc)
@@ -3347,7 +3351,7 @@ def _ask_with_slots(
 
             # Track consecutive same-status-code errors persistently across
             # all API calls. A success resets the counter to 0. When the same
-            # status code is seen _SAME_STATUS_THRESHOLD (10) times in a row
+            # status code is seen failure_threshold times in a row
             # the current API key is exhausted and the next key is tried.
             _pkey = (pid, model_name)
             error_count = _record_error_status(pid, model_name, status)
@@ -3355,13 +3359,13 @@ def _ask_with_slots(
             print(
                 f"{RED}[{pid}/{model_name}] API error "
                 f"(status {status or 'unknown'}), attempt "
-                f"{error_count}/{_SAME_STATUS_THRESHOLD} on current key.{RESET}"
+                f"{error_count}/{failure_threshold} on current key.{RESET}"
             )
 
             # Log every API error to workspace/error.log for diagnostics.
             _log_api_error_log(
                 pid, model_name, status, error_count,
-                _SAME_STATUS_THRESHOLD, message=message,
+                failure_threshold, message=message,
             )
 
             # A provider that rejects the *image payload* can usually
@@ -3398,7 +3402,7 @@ def _ask_with_slots(
                 slot += 1
                 continue
 
-            if error_count < _SAME_STATUS_THRESHOLD:
+            if error_count < failure_threshold:
                 # Retry the exact same key quickly before switching.
                 forced_retry_key = (pid, model_name, api_key)
                 time.sleep(1)
@@ -3413,13 +3417,13 @@ def _ask_with_slots(
             )
             print(
                 f"{RED}[{pid}/{model_name}] Same status code reached "
-                f"{_SAME_STATUS_THRESHOLD} consecutive times. "
+                f"{failure_threshold} consecutive times. "
                 f"Switching API key; {max(remaining, 0)} key(s) remain "
                 f"for this model.{RESET}"
             )
             _log_api_error_log(
                 pid, model_name, status, error_count,
-                _SAME_STATUS_THRESHOLD, key_switched=True, message=message,
+                failure_threshold, key_switched=True, message=message,
             )
 
             # Reset the same-status streak for this slot; the next key
@@ -3467,9 +3471,12 @@ def ask_ai(
     # rebuilt for every request, so a mode toggle takes effect on the next
     # turn instead of the next restart.
     system_content = system_content + "\n\n" + runtime_context_block()
+    config = app_config.load_config()
+    threshold = int(config.get("chat_failure_threshold", _SAME_STATUS_THRESHOLD))
     return _ask_with_slots(
         prompt, history, voice, system_content, MODEL_SLOTS,
         on_delta=on_delta,
+        failure_threshold=threshold,
         **({"should_cancel": should_cancel} if should_cancel is not None else {}),
     )
 
@@ -3487,9 +3494,12 @@ def ask_agent(
     if memory_block:
         system_content = memory_block + "\n\n" + system_content
     system_content = system_content + "\n\n" + runtime_context_block()
+    config = app_config.load_config()
+    threshold = int(config.get("agent_failure_threshold", _SAME_STATUS_THRESHOLD))
     return _ask_with_slots(
         prompt, history, voice, system_content, AGENT_MODEL_SLOTS,
         on_delta=on_delta,
+        failure_threshold=threshold,
         **({"should_cancel": should_cancel} if should_cancel is not None else {}),
     )
 
@@ -3532,7 +3542,7 @@ def run_agent_step(voice: bool = False) -> str:
                 f"Execute Subtask {task_id}: {desc}\n\n"
                 "Complete the task using available tools. Be precise and thorough."
             )
-            return ask_ai(prompt, voice=voice)
+            return ask_agent(prompt, voice=voice)
 
         def _critic_call(worker_reply: str) -> str:
             prompt = (
@@ -3540,7 +3550,7 @@ def run_agent_step(voice: bool = False) -> str:
                 "Verify if the task was completed correctly. "
                 "Reply with exactly 'VERIFIED' or 'FAILED: <reason>'."
             )
-            return ask_ai(prompt, voice=voice)
+            return ask_agent(prompt, voice=voice)
 
         state_manager.update_subtask(task_id, status="active",
                                      notes=f"Execution attempt {retry_count + 1} started.")

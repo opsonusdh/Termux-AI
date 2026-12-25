@@ -13,6 +13,8 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=Sofia+Sans+Condensed:wght@500;600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='vendor/katex/katex.min.css') }}">
+  <script nonce="{{ csp_nonce }}" src="{{ url_for('static', filename='vendor/katex/katex.min.js') }}"></script>
   <script type="module" nonce="{{ csp_nonce }}" data-orion-csp src="{{ url_for('static', filename='app.js') }}"></script>
 </head>
 <body>
@@ -105,11 +107,20 @@
             <h1 id="session-library-title">Session library</h1>
           </div>
         </div>
-        <label class="library-search" for="library-search">
-          <svg aria-hidden="true"><use href="#i-search"/></svg>
-          <span class="visually-hidden">Find a conversation</span>
-          <input id="library-search" name="library-search" type="search" placeholder="Find a conversation" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
-        </label>
+        <div class="library-tools">
+          <label class="library-search" for="library-search">
+            <svg aria-hidden="true"><use href="#i-search"/></svg>
+            <span class="visually-hidden">Find a conversation</span>
+            <input id="library-search" name="library-search" type="search" placeholder="Find a conversation" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
+          </label>
+          <div class="library-select-bar" id="library-select-bar" hidden>
+            <span class="library-select-count" id="library-select-count" role="status">0 selected</span>
+            <div class="library-select-actions">
+              <button type="button" class="secondary-button" id="library-select-cancel">Cancel</button>
+              <button type="button" class="danger-button" id="library-delete-selected" disabled>Delete</button>
+            </div>
+          </div>
+        </div>
       </header>
       <session-list id="library-session-list" class="library-session-list" aria-label="Saved conversations to rename or delete">
         <div class="session-loading" aria-label="Loading chats"><span></span><span></span><span></span></div>
@@ -239,7 +250,7 @@
         <select id="theme-setting" name="theme"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select>
       </label>
       <label class="select-setting" for="autonomy-setting"><span><strong>Permission mode</strong><small>Same gate as the terminal</small></span>
-        <select id="autonomy-setting" name="autonomous"><option value="off">Ask for actions</option><option value="semi">Semi-autonomous</option><option value="full">Fully autonomous</option></select>
+        <select id="autonomy-setting" name="autonomous"><option value="off">Ask for actions</option><option value="semi">Semi-autonomous</option><option value="full">Fully autonomous (credentials refused)</option><option value="full-trust">Full-trust (all checks off)</option></select>
       </label>
       <label class="select-setting" for="speech-model-setting"><span><strong>Speech model</strong><small>Shared cloud fallback or Edge-only output</small></span>
         <select id="speech-model-setting"><option>Loading…</option></select>

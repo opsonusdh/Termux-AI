@@ -167,7 +167,7 @@ If any, **MUST** fix errors that are found.
 - **Type Hints & Docstrings:** All public functions must have explicit type hints and descriptive docstrings (enforced by CI).
 - **Centralized Provider Endpoints:** Provider base URLs live only in `core/models.py` (`PROVIDERS`). Tools and agents must look up `PROVIDERS[pid]["base_url"]` rather than hardcoding endpoints.
 - **Immutable Model Registries:** Never mutate global model registries (`MODEL_SLOTS`, `AGENT_MODEL_SLOTS`) at runtime. Per-request parameter overrides must be stored in request-local dictionaries.
-- **Key Exhaustion & Cooldown:** Persistent error tracking in `llm_client.py` rotates keys after 10 consecutive same-status failures (e.g. 429 rate limits) and applies a timed cooldown before retrying exhausted keys.
+- **Key Exhaustion & Cooldown:** Persistent error tracking in `llm_client.py` rotates keys after consecutive same-status failures (e.g. 429 rate limits) and applies a timed cooldown before retrying exhausted keys. The failure count is per mode — chat uses `chat_failure_threshold` (default 2), the agent uses `agent_failure_threshold` (default 10), both live-settable via `/changethreshold <agent|chat> <value>`.
 - **Working Trace Decoupling:** Model replies must never leak internal tool-call narration into the final response. `core/llm_client.py` separates working traces from final answers into a collapsable `[Working trace]` section.
 
 ---
@@ -196,7 +196,7 @@ Termux-AI routes these tasks through a dedicated chain in
    lower-cost sibling with the same typed contract; the third fallback.
 4. **NVIDIA `nvidia/nemotron-3.5-bolt-e4b`** (4B, thinking off) — a fast free
    text model used as the *choice* fallback.
-5. **Google `gemini-2.5-flash`** — the free-tier fallback for every question
+5. **Google `gemini-3.5-flash`** — the free-tier fallback for every question
    type.
 **There is no NVIDIA decision model.**  NVIDIA exposes no decisions endpoint
 (`/v1/decisions`, `/v1/alpha/decisions` and `/v1/decision` all answer HTTP

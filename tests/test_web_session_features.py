@@ -298,6 +298,19 @@ def test_custom_remote_token_is_not_added_to_launch_url(monkeypatch, capsys):
     assert "token-protected" in output
 
 
+def test_cli_token_overrides_environment_and_is_added_to_launch_url(monkeypatch, capsys):
+    captured, output = _capture_main(
+        monkeypatch, capsys,
+        ["--host", "0.0.0.0", "--allow-remote", "--token", "1234abcd"],
+        "environment-secret",
+    )
+    assert captured["access_token"] == "1234abcd"
+    assert "Orion browser interface: http://127.0.0.1:5000/?token=1234abcd" in output
+    assert "environment-secret" not in output
+    assert "generated-token" not in output
+    assert "ORION_WEB_TOKEN value" not in output
+
+
 def test_generated_remote_token_fallback_is_preserved(monkeypatch, capsys):
     captured, output = _capture_main(
         monkeypatch, capsys, ["--host", "0.0.0.0", "--allow-remote"], None,

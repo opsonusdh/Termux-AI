@@ -274,10 +274,11 @@ def test_terminal_streamer_keeps_working_trace_and_renders_markdown(capsys):
     streamer("tool_call", "save_memory")
     streamer("content", "**Saved.**")
     streamer("content", "\n\n- Ready")
-    interface._finish_streamed_reply(
+    narration_only = interface._finish_streamed_reply(
         streamer, "AI >", "**Saved.**\n\n- Ready")
 
     out = capsys.readouterr().out
+    assert narration_only is False
     # The reasoning header carries the provider/model route, exactly like the
     # buffered display ([Reasoning | provider/model]).
     assert "[Reasoning | openrouter/meta/muse-ember-1.1:free]" in out
@@ -293,6 +294,30 @@ def test_terminal_streamer_keeps_working_trace_and_renders_markdown(capsys):
     assert out.count("AI >") == 1
     assert "[calling" not in out
     assert streamer.streamed is True
+
+
+def test_terminal_working_trace_matches_intermediate_print_and_voice(
+        capsys, monkeypatch):
+    """Live narration uses the tool's exact Markdown/output/speech path."""
+    import core.interface as interface
+    from core import tools
+
+    spoken = []
+    monkeypatch.setattr(tools, "speak", lambda text: spoken.append(text))
+    narration = "**Inspecting** the parser next."
+    streamer = interface._TerminalStreamer("AI >", voice=True)
+    streamer("content", narration)
+    streamer("tool_call", "read_file")
+    actual = capsys.readouterr().out
+
+    interface.intermediate_print(narration, voice=True)
+    expected = capsys.readouterr().out
+
+    assert actual == expected
+    assert actual.startswith("AI (Intermediate) >\n")
+    assert "**Inspecting**" not in actual
+    assert "\x1b[1mInspecting\x1b[22m" in actual
+    assert spoken == [tools.render_for_voice(narration)] * 2
 
 
 def test_terminal_streamer_without_route_keeps_bare_header(capsys):
@@ -576,10 +601,11 @@ def test_narration_only_reply_is_not_printed_twice(capsys):
     streamer = interface._TerminalStreamer("AI >")
     streamer("content", "Only working narration.")
     streamer("tool_call", "read_file")
-    interface._finish_streamed_reply(
+    narration_only = interface._finish_streamed_reply(
         streamer, "AI >", "Only working narration.")
 
     out = capsys.readouterr().out
+    assert narration_only is True
     assert out.count("Only working narration.") == 1
     assert "AI >" not in out
 

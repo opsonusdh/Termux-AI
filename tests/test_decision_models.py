@@ -39,6 +39,34 @@ from core import models as models_mod  # noqa: E402
 from core import tools as tools_mod  # noqa: E402
 
 
+def _typed_slot(*types, name="fake/typed-decision-model"):
+    """A decisions route that implements the given question types."""
+    return {
+        "provider_id": "openrouter",
+        "name": name,
+        "api": "decisions",
+        "question": tuple(types),
+        "timeout": 5.0,
+    }
+
+
+def _chat_slot(provider_id, name, *question):
+    """A provider-specific chat route for behavior tests."""
+    return {
+        "provider_id": provider_id,
+        "name": name,
+        "api": "chat",
+        "question": tuple(question) or ("noul", "choice", "text"),
+        "max_tokens": 256,
+        "timeout": 5.0,
+    }
+
+
+def _use_decision_routes(monkeypatch, *slots):
+    """Isolate behavior from additions/removals in the production registry."""
+    monkeypatch.setattr(models_mod, "DECISION_MODEL_SLOTS", list(slots))
+
+
 # ── 1. the Decisions API contract ────────────────────────────────────────────
 
 def test_decisions_payload_matches_the_live_contract(monkeypatch):
@@ -70,8 +98,7 @@ def test_decisions_payload_matches_the_live_contract(monkeypatch):
     import llm_client
     monkeypatch.setattr(llm_client, "API_KEYS", {"openrouter": ["k"]})
 
-    slot = next(s for s in models_mod.DECISION_MODEL_SLOTS
-                if s.get("api") == "decisions")
+    slot = _typed_slot("noul")
     probability, served = tools_mod._decision_call_decisions(
         slot, "the state", "the instructions",
         {"true": "yes means yes", "false": "no means no"}, 10.0)
@@ -129,15 +156,14 @@ def test_gemini_route_sends_no_nvidia_thinking_switch(monkeypatch):
     import llm_client
     monkeypatch.setattr(llm_client, "API_KEYS", {"google": ["k"]})
 
-    google_slot = next(s for s in models_mod.DECISION_MODEL_SLOTS
-                       if s["provider_id"] == "google")
+    google_slot = _chat_slot("google", "gemini-test-flash")
     assert "enable_thinking" not in google_slot
 
     content, served = tools_mod._decision_call_chat(
         google_slot, [{"role": "user", "content": "x"}], 128, 10.0)
 
     assert content == "YES"
-    assert served == "gemini-2.5-flash"
+    assert served == google_slot["name"]
     assert "extra_body" not in captured
     assert captured["max_tokens"] == 128
 
@@ -148,8 +174,9 @@ def test_nvidia_route_may_send_the_thinking_switch(monkeypatch):
     import llm_client
     monkeypatch.setattr(llm_client, "API_KEYS", {"nvidia": ["k"]})
 
-    nvidia_slot = next(s for s in models_mod.DECISION_MODEL_SLOTS
-                       if s["provider_id"] == "nvidia")
+    nvidia_slot = _chat_slot(
+        "nvidia", "nvidia/test-decision", "choice", "text")
+    nvidia_slot["enable_thinking"] = False
     tools_mod._decision_call_chat(
         nvidia_slot, [{"role": "user", "content": "x"}], 128, 10.0)
 
@@ -164,8 +191,7 @@ def test_gemini_budget_is_never_below_the_thinking_floor(monkeypatch):
     import llm_client
     monkeypatch.setattr(llm_client, "API_KEYS", {"google": ["k"]})
 
-    google_slot = next(s for s in models_mod.DECISION_MODEL_SLOTS
-                       if s["provider_id"] == "google")
+    google_slot = _chat_slot("google", "gemini-test-flash")
     tools_mod._decision_call_chat(
         google_slot, [{"role": "user", "content": "x"}], 4, 10.0)
 
@@ -179,13 +205,12 @@ def test_empty_content_is_a_failure_not_a_no(monkeypatch):
     import llm_client
     monkeypatch.setattr(llm_client, "API_KEYS", {"google": ["k"]})
 
-    google_slot = next(s for s in models_mod.DECISION_MODEL_SLOTS
-                       if s["provider_id"] == "google")
+    google_slot = _chat_slot("google", "gemini-test-flash")
     content, served = tools_mod._decision_call_chat(
         google_slot, [{"role": "user", "content": "x"}], 128, 10.0)
 
     assert content is None
-    assert served == "gemini-2.5-flash"
+    assert served == google_slot["name"]
 
 
 # ── 3. the wake check fails closed ───────────────────────────────────────────
@@ -197,6 +222,9 @@ def test_is_wake_relevant_fails_closed(monkeypatch):
 
 def test_is_wake_relevant_uses_the_decision_model_first(monkeypatch):
     """The decision model answers the wake question; Gemini is the fallback."""
+    typed = _typed_slot("noul", name="test/wake-decider")
+    chat = _chat_slot("google", "gemini-test-flash", "noul")
+    _use_decision_routes(monkeypatch, typed, chat)
     order = []
 
     def fake_decisions(slot, state, instructions, criteria, timeout):
@@ -212,10 +240,13 @@ def test_is_wake_relevant_uses_the_decision_model_first(monkeypatch):
 
     assert tools_mod.is_wake_relevant("orion, what is the weather?") is True
     assert order[0][0] == "decisions"
-    assert order[0][1] == "perplexity/pplx-decider-v1.3:free"
+    assert order[0][1] == typed["name"]
 
 
 def test_wake_falls_back_to_gemini_when_the_decision_model_fails(monkeypatch):
+    chat = _chat_slot("google", "gemini-test-flash", "noul")
+    _use_decision_routes(monkeypatch, _typed_slot("noul"), chat)
+
     def fake_decisions(slot, state, instructions, criteria, timeout):
         return None, "respan/span-01-lite:free"
 
@@ -227,12 +258,14 @@ def test_wake_falls_back_to_gemini_when_the_decision_model_fails(monkeypatch):
 
     relevant, probability, model = tools_mod._wake_relevance("the weather is nice")
     assert relevant is False
-    assert model == "gemini-2.5-flash"
+    assert model == chat["name"]
 
 
 # ── 4. make_decision ─────────────────────────────────────────────────────────
 
 def test_make_decision_yes_no_reports_the_real_probability(monkeypatch):
+    _use_decision_routes(monkeypatch, _typed_slot("noul"))
+
     def fake_decisions(slot, state, instructions, criteria, timeout):
         return 0.82, "perplexity/pplx-decider-v1.3-20261112"
 
@@ -246,6 +279,8 @@ def test_make_decision_yes_no_reports_the_real_probability(monkeypatch):
 
 def test_make_decision_choice_uses_the_typed_route_not_the_noul_only_one(monkeypatch):
     """A choice goes to the typed slot natively; Respan never sees it."""
+    typed = _typed_slot("noul", "choice", "score", name="test/native-choice")
+    _use_decision_routes(monkeypatch, typed)
     seen = {"questions": [], "slots": []}
 
     def fake_questions(slot, state, questions, timeout):
@@ -269,12 +304,17 @@ def test_make_decision_choice_uses_the_typed_route_not_the_noul_only_one(monkeyp
     assert result["confidence"] == pytest.approx(0.75)
     assert result["probabilities"]["option B"] == pytest.approx(0.75)
     # The first (typed) slot answered, so nothing else was asked.
-    assert seen["slots"] == ["perplexity/pplx-decider-v1.3:free"]
+    assert seen["slots"] == [typed["name"]]
     assert seen["questions"][0]["choice"]["type"] == "choice"
 
 
 def test_a_choice_question_never_reaches_the_noul_only_slot(monkeypatch):
     """Respan answers noul questions only — the choice skips it entirely."""
+    typed_one = _typed_slot("noul", "choice", "score", name="test/native-one")
+    noul_only = _typed_slot("noul", name="test/noul-only")
+    typed_two = _typed_slot("noul", "choice", "score", name="test/native-two")
+    chat = _chat_slot("nvidia", "nvidia/test-decision", "choice")
+    _use_decision_routes(monkeypatch, typed_one, noul_only, typed_two, chat)
     seen = {"slots": []}
 
     def fake_questions(slot, state, questions, timeout):
@@ -293,8 +333,7 @@ def test_a_choice_question_never_reaches_the_noul_only_slot(monkeypatch):
     assert result["answer"] == "option A"
     # Only the typed decisions slots were asked a choice question; Respan is
     # noul-only and must not appear.
-    assert seen["slots"] == ["perplexity/pplx-decider-v1.3:free",
-                             "perplexity/pplx-decider-flash-v1.3:free"]
+    assert seen["slots"] == [typed_one["name"], typed_two["name"]]
 
 
 def test_make_decision_without_a_question_says_so():
@@ -304,6 +343,9 @@ def test_make_decision_without_a_question_says_so():
 
 
 def test_make_decision_reports_no_confidence_it_did_not_measure(monkeypatch):
+    chat = _chat_slot("google", "gemini-test-flash", "noul")
+    _use_decision_routes(monkeypatch, _typed_slot("noul"), chat)
+
     def fake_decisions(slot, state, instructions, criteria, timeout):
         return None, "respan/span-01-lite:free"
 
@@ -315,23 +357,12 @@ def test_make_decision_reports_no_confidence_it_did_not_measure(monkeypatch):
 
     result = tools_mod.make_decision("Is it safe?")
     assert result["answer"] == "YES"
-    assert result["model"] == "gemini-2.5-flash"
+    assert result["model"] == chat["name"]
     # The chat route reported no confidence, so none is invented.
     assert result["confidence"] == 0.0
 
 
 # ── 3b. the documented typed contract ────────────────────────────────────────
-
-def _typed_slot(*types):
-    """A decisions route that implements the given question types."""
-    return {
-        "provider_id": "openrouter",
-        "name": "fake/typed-decision-model",
-        "api": "decisions",
-        "question": tuple(types),
-        "timeout": 5.0,
-    }
-
 
 def test_one_request_can_carry_several_questions(monkeypatch):
     """Several questions in one call cost one request against the allowance."""
@@ -364,8 +395,7 @@ def test_one_request_can_carry_several_questions(monkeypatch):
     import llm_client
     monkeypatch.setattr(llm_client, "API_KEYS", {"openrouter": ["k"]})
 
-    slot = next(s for s in models_mod.DECISION_MODEL_SLOTS
-                if s.get("api") == "decisions")
+    slot = _typed_slot("noul")
     answers, served = tools_mod._decision_call_questions(
         slot, "the state",
         {"one": {"type": "noul", "instructions": "a?",
@@ -381,24 +411,21 @@ def test_one_request_can_carry_several_questions(monkeypatch):
     assert served == "respan/span-01-lite-20260925"
 
 
-def test_the_noul_only_route_never_advertises_typed_questions():
-    """Respan answers noul questions only — the registry must say so."""
-    decisions_slots = [s for s in models_mod.DECISION_MODEL_SLOTS
-                       if s.get("api") == "decisions"]
-    assert decisions_slots
-    respan = [s for s in decisions_slots
-              if s["name"].startswith("respan/")]
-    assert respan
-    for slot in respan:
-        assert slot.get("question") == ("noul",)
-    # The typed routes advertise the full contract and are free.
-    typed = [s for s in decisions_slots
-             if "choice" in s.get("question", ())
-             or "score" in s.get("question", ())]
-    assert typed
-    for slot in typed:
-        assert slot["name"].endswith(":free")
-        assert {"noul", "choice", "score"} <= set(slot.get("question", ()))
+def test_decision_route_capabilities_are_well_formed():
+    """Registry additions declare valid, unambiguous route capabilities."""
+    assert models_mod.DECISION_MODEL_SLOTS
+    supported = {"noul", "choice", "score", "text"}
+    for slot in models_mod.DECISION_MODEL_SLOTS:
+        questions = slot.get("question", ())
+        assert questions, f"missing question capabilities: {slot['name']}"
+        assert len(questions) == len(set(questions))
+        assert set(questions) <= supported
+        if slot.get("api") == "decisions":
+            assert "text" not in questions
+        # Preserve the live-probed Respan restriction without requiring that
+        # optional fallback to remain registered forever.
+        if slot["name"].startswith("respan/"):
+            assert questions == ("noul",)
 
 
 def test_a_bad_request_is_not_retried_on_every_key(monkeypatch):
@@ -416,8 +443,7 @@ def test_a_bad_request_is_not_retried_on_every_key(monkeypatch):
     import llm_client
     monkeypatch.setattr(llm_client, "API_KEYS", {"openrouter": ["k1", "k2"]})
 
-    slot = next(s for s in models_mod.DECISION_MODEL_SLOTS
-                if s.get("api") == "decisions")
+    slot = _typed_slot("noul")
     answers, _served = tools_mod._decision_call_questions(
         slot, "the state",
         {"decision": {"type": "noul", "instructions": "a?",
@@ -545,6 +571,8 @@ def test_a_scale_is_derived_from_cumulative_noul_questions(monkeypatch):
 
 def test_a_native_score_is_preferred_over_the_derivation(monkeypatch):
     """The typed model's own score answer wins; no cumulative questions run."""
+    _use_decision_routes(
+        monkeypatch, _typed_slot("noul", "choice", "score"))
     calls = []
 
     def fake_questions(slot, state, questions, timeout):
@@ -576,6 +604,9 @@ def test_a_native_score_is_preferred_over_the_derivation(monkeypatch):
 
 def test_a_derived_scale_reports_no_confidence_it_did_not_measure(monkeypatch):
     """A missing band means a failed derivation, not a zero probability."""
+    chat = _chat_slot("google", "gemini-test-flash", "choice")
+    _use_decision_routes(monkeypatch, _typed_slot("noul"), chat)
+
     def fake_questions(slot, state, questions, timeout):
         return {"atleast_1": {"type": "noul", "noul": 0.9}}, "respan"
 
@@ -595,6 +626,9 @@ def test_a_derived_scale_reports_no_confidence_it_did_not_measure(monkeypatch):
 
 
 def test_a_scale_falls_back_to_the_chat_routes(monkeypatch):
+    chat = _chat_slot("google", "gemini-test-flash", "choice")
+    _use_decision_routes(monkeypatch, _typed_slot("noul"), chat)
+
     def fake_questions(slot, state, questions, timeout):
         return None, "respan/span-01-lite-20260925"
 

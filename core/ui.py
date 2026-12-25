@@ -273,18 +273,18 @@ def banner(name: str, subtitle: str = "", tagline: str = "",
     """The application header shown once at startup.
 
     ``version`` is printed on its own line between the name and the
-    subtitle, so the header reads:
+    subtitle.  The startup header itself passes the version inside the
+    subtitle, so it reads:
 
-        ▌ Termux-AI
-          v3.4.0
-          Terminal AI ready.
+        ▌ ORION
+        ▌ Termux-AI v3.7.0
     """
     lines = [f"{CYAN}{BOLD}▌{RESET} {BOLD}{name}{RESET}"]
     if version:
         text = version if version.startswith("v") else f"v{version}"
         lines.append(f"  {DIM}{text}{RESET}")
     if subtitle:
-        lines.append(f"  {GRAY}{subtitle}{RESET}")
+        lines.append(f"{CYAN}{BOLD}▌{RESET} {GRAY}{subtitle}{RESET}")
     if tagline:
         lines.append("")
         lines.extend(wrap(tagline, term_width() - 2, "  "))

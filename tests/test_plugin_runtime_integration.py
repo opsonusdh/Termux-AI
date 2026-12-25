@@ -80,6 +80,37 @@ needs_gateway_free = pytest.mark.skipif(
 )
 
 
+def _browser_available():
+    """True when a Chrome/Chromium binary exists for the whatsapp-web.js
+    engine.  Without one the gateway cannot start, so the end-to-end test
+    skips instead of failing on an environment that lacks the browser
+    (mirrors the candidate list in core.tools._find_chrome)."""
+    candidates = (
+        os.environ.get("CHROME_PATH", ""),
+        "/data/data/com.termux/files/usr/lib/chromium/chrome",
+        "/data/data/com.termux/files/usr/bin/chromium-browser",
+        "/usr/bin/chromium-browser",
+        "/usr/bin/chromium",
+        "/usr/bin/google-chrome",
+        "/usr/bin/google-chrome-stable",
+    )
+    for path in candidates:
+        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+            return True
+    for name in ("chromium-browser", "chromium", "google-chrome",
+                 "google-chrome-stable"):
+        if shutil.which(name):
+            return True
+    return False
+
+
+needs_chromium = pytest.mark.skipif(
+    not _browser_available(),
+    reason="No Chrome/Chromium executable for the whatsapp-web.js engine "
+           "(pkg install chromium on Termux).",
+)
+
+
 def _wait_for(condition, deadline):
     """Poll until ``condition()`` is True or the deadline passes."""
     while time.monotonic() < deadline:
@@ -93,6 +124,7 @@ def _wait_for(condition, deadline):
 @needs_node
 @needs_bot
 @needs_deps
+@needs_chromium
 def test_real_plugin_activation_path(monkeypatch, tmp_path):
     """Exercise the real whatsapp start path end-to-end.
 

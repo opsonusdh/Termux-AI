@@ -28,7 +28,7 @@ Every private artifact has a scope:
 | WhatsApp chats and logs | Private user communications |
 | SMS messages and phone numbers | Highly sensitive personal data |
 | Location, Wi-Fi scans, battery state | Device telemetry |
-| `memories.txt` | Long-lived personal memory |
+| `memory/` (and the retired `memories.txt`) | Long-lived personal memory |
 | `logs/chunks.jsonl` | Full conversation transcript |
 | `workspace/` outputs | Temporary task artifacts that may contain private data |
 
@@ -55,7 +55,9 @@ Rules:
 
 Templates are not confidential (`api.keys.template`, `.env.example`, `*.sample`), and neither are documentation examples (`--password=secret123` in a manual) or placeholders (`your-api-key-here`, `os.getenv(...)`, `AIza...`).
 
-The gate **asks** before reading a confidential file, and **refuses** in autonomous mode — there is nobody at the keyboard to answer, and a gate that waits for an answer that cannot come would hang a background worker. Uploads and shares go through the same gate: a credential must not leave the device unnoticed.
+The gate **asks** before reading a confidential file in ordinary and semi mode, and **refuses** in legacy full-autonomous mode — there is nobody at the keyboard to answer, and a gate that waits for an answer that cannot come would hang a background worker. Uploads and shares go through the same gate: a credential must not leave the device unnoticed.
+
+Explicit **full-trust** mode (`/autonomous full`) is the sole exception: permission checks and credential output redaction are disabled, including for direct file operations and delegated tools. It does not relax the separate rules for user-controlled external side effects.
 
 If a read is refused, say what was refused and why. Do not try to reach the file by another route — that is the bypass the gate exists to prevent.
 
@@ -100,6 +102,7 @@ Protected files:
 - `data/state.json`
 - `.wwebjs_auth/`
 - `logs/chunks.jsonl`
-- `memories.txt`
 
-Plus every file the classifier recognises as confidential — see §1. The dedicated tools (`retrieve_memory`, `retrieve_chunk`, the Google token store) read those files without the gate, because the user asked for that capability; a raw `read_file` of the same file is gated.
+Plus every file the classifier recognises as confidential — see §1. The dedicated tools (`memory`, `retrieve_chunk`, the Google token store) read their files without the gate, because the user asked for that capability; a raw `read_file` of the same file is gated.
+
+The personal-memory store is deliberately outside the gate: `memory/` and the retired `memories.txt` are the agent's own working memory, free to read and manage. Only the privacy rules in the scope table above still apply — their content is personal, so keep it local and do not quote it back at length.

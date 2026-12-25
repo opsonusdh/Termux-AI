@@ -14,7 +14,7 @@ import secrets
 import threading
 import time
 import weakref
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 from flask_sock import Sock
 from werkzeug.exceptions import HTTPException
@@ -39,6 +39,7 @@ from core import app_config
 from core import confidential
 from core import display_state
 from core import notifier
+from core import permissions
 from core import runtime_log
 from core import speech as speech_engine
 from core.__main__ import VERSION
@@ -153,12 +154,7 @@ def _readable_reasoning(metadata: dict) -> str:
 def _public_settings(config: dict | None = None) -> dict:
     config = config if config is not None else app_config.load_config()
     raw_autonomous = config.get("autonomous", False)
-    if raw_autonomous is True or raw_autonomous == "full":
-        autonomous = "full"
-    elif isinstance(raw_autonomous, str) and raw_autonomous.casefold() == "semi":
-        autonomous = "semi"
-    else:
-        autonomous = "off"
+    autonomous = permissions.normalize_autonomous_level(raw_autonomous)
     return {
         "speak": bool(config.get("tts_enabled", False)),
         "autolisten": bool(config.get("autolisten", False)),
@@ -1070,9 +1066,15 @@ def create_app(
             updates["tts_enabled" if key == "speak" else key] = value
         if "autonomous" in payload:
             level = payload["autonomous"]
-            if level not in {"off", "semi", "full"}:
-                return jsonify(error="autonomous must be off, semi, or full"), 400
-            updates["autonomous"] = {"off": False, "semi": "semi", "full": True}[level]
+            levels = {"off", "semi", "full", "full-trust"}
+            if level not in levels:
+                return jsonify(error="autonomous must be off, semi, full, or full-trust"), 400
+            updates["autonomous"] = {
+                "off": False,
+                "semi": "semi",
+                "full": True,
+                "full-trust": "full-trust",
+            }[level]
         if "speech" in payload:
             speech = payload["speech"]
             if not isinstance(speech, dict) or any(key not in {"model", "voice", "edge_voice"} for key in speech):
@@ -1826,7 +1828,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--allow-remote",
         action="store_true",
-        help="Allow non-loopback binding with a random access token",
+        help="Allow non-loopback binding with token authentication",
+    )
+    parser.add_argument(
+        "--token",
+        help="Use this browser access token instead of ORION_WEB_TOKEN; include it in the launch URL",
     )
     parser.add_argument(
         "--trust-proxy",
@@ -1839,9 +1845,11 @@ def main(argv: list[str] | None = None) -> None:
     loopback = _is_loopback(args.host)
     if not loopback and not args.allow_remote:
         parser.error("non-loopback binding requires --allow-remote and token authentication")
-    custom_token = os.environ.get("ORION_WEB_TOKEN", "").strip()
-    # A configured token also enables authentication on loopback.  It is a
-    # user secret: keep it out of both the terminal and the launch URL.
+    cli_token = (args.token or "").strip()
+    env_token = os.environ.get("ORION_WEB_TOKEN", "").strip()
+    custom_token = cli_token or env_token
+    # A configured token also enables authentication on loopback. Environment
+    # tokens stay secret; an explicit CLI token is included in the launch URL.
     token = custom_token or (None if loopback else secrets.token_urlsafe(32))
     app = create_app(
         access_token=token,
@@ -1852,14 +1860,14 @@ def main(argv: list[str] | None = None) -> None:
     if ":" in shown_host and not shown_host.startswith("["):
         shown_host = f"[{shown_host}]"
     url = f"http://{shown_host}:{args.port}/"
-    if token and not custom_token:
-        url += f"?token={token}"
+    if token and (cli_token or not custom_token):
+        url += f"?{urlencode({'token': token})}"
     if not loopback:
         print("Remote access is token-protected. Use HTTP only on a trusted network; "
               "an SSH tunnel is recommended.")
     print()
     print(f"Orion browser interface: {url}", flush=True)
-    if custom_token:
+    if env_token and not cli_token:
         print("Custom web token configured. Enter the ORION_WEB_TOKEN value on the sign-in page.")
     if token and not custom_token:
         print(f"Token: {token}")

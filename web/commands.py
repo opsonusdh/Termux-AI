@@ -5,6 +5,7 @@ import shlex
 
 from core import app_config
 from core import display_state
+from core import permissions
 from core import speech as speech_engine
 from core.slash_commands import command_help
 
@@ -103,7 +104,7 @@ def execute_command(store, session_id: str | None, raw_command: str) -> dict:
         raise ValueError("A slash command must start with /")
     head, _separator, tail = command.partition(" ")
     words = head.casefold().lstrip("/").split(maxsplit=1)
-    name = words[0]
+    name = words[0] if words else ""
     argument = tail.strip()
     if name in {"e", "details", "view"}:
         detail = f"{name} {argument}".casefold()
@@ -136,20 +137,70 @@ def execute_command(store, session_id: str | None, raw_command: str) -> dict:
         from core import input_handler
         stored, message = input_handler.apply_history_limit_command(argument)
         return {"message": message, "config": stored}
+    if name == "spill":
+        stored, message = app_config.configure_spill_retention(argument)
+        return {"message": message, "config": stored}
     if name == "autonomous":
         raw = config.get("autonomous", False)
-        level = "full" if raw is True else "semi" if str(raw).casefold() == "semi" else "off"
+        level = permissions.normalize_autonomous_level(raw)
         word = argument.casefold() or "toggle"
         if word == "status":
             return {"message": f"Permission mode is {level}."}
-        aliases = {"on": "full", "enable": "full", "1": "full", "true": "full", "half": "semi", "ask": "semi", "disable": "off", "0": "off", "false": "off"}
+        aliases = {
+            "on": "full", "enable": "full", "1": "full", "true": "full",
+            "full": "full-trust", "trust": "full-trust",
+            "half": "semi", "ask": "semi",
+            "disable": "off", "0": "off", "false": "off",
+        }
         word = aliases.get(word, word)
         if word == "toggle":
-            word = {"off": "semi", "semi": "full", "full": "off"}[level]
-        if word not in {"off", "semi", "full"}:
-            raise ValueError("Use on, off, semi, status, or toggle")
-        stored = app_config.save_config(autonomous={"off": False, "semi": "semi", "full": True}[word])
+            word = {
+                "off": "semi", "semi": "full",
+                "full": "off", "full-trust": "off",
+            }[level]
+        values = {
+            "off": False, "semi": "semi",
+            "full": True, "full-trust": "full-trust",
+        }
+        if word not in values:
+            raise ValueError("Use on, off, semi, full, status, or toggle")
+        stored = app_config.save_config(autonomous=values[word])
         return {"message": f"Permission mode is now {word}.", "config": stored}
+    if name == "changethreshold":
+        parts = argument.split()
+        usage = "Usage: /changethreshold <agent|chat> <value> or /changethreshold status"
+        if not parts or parts[0].casefold() == "status":
+            if len(parts) > 1:
+                raise ValueError(usage)
+            return {
+                "message": (
+                    f"chat failure threshold: {config.get('chat_failure_threshold', 2)}, "
+                    f"agent failure threshold: {config.get('agent_failure_threshold', 10)}."
+                ),
+                "config": config,
+            }
+        if len(parts) != 2:
+            raise ValueError(usage)
+        mode, value = parts[0].casefold(), parts[1]
+        if mode not in {"agent", "chat"}:
+            raise ValueError("Mode must be 'agent' or 'chat'")
+        if value.casefold() == "status":
+            return {
+                "message": f"{mode} failure threshold: {config.get(f'{mode}_failure_threshold')}.",
+                "config": config,
+            }
+        try:
+            ivalue = int(value)
+        except ValueError:
+            raise ValueError("Threshold must be a whole number")
+        if ivalue < 1:
+            raise ValueError("Threshold must be at least 1")
+        key = f"{mode}_failure_threshold"
+        stored = app_config.save_config(**{key: ivalue})
+        return {
+            "message": f"{mode} failure threshold is now {ivalue}.",
+            "config": stored,
+        }
     if name in {"expand", "collapse"}:
         expanded = name == "expand"
         display_state.set_expanded(expanded)

@@ -10,12 +10,12 @@ Three things are covered:
      tool message), and a text-only model gets a note instead of a picture.
   3. The browser session manager — sessions survive between calls, are
      addressed by id, and are cleaned up.
-  4. Mirage — when the serving model cannot see, the on-device
-     vision-to-text model describes the picture as text, and the
-     vision-model switch is held while Mirage is available.
-  5. The Mirage endpoint — the OpenAI-compatible loopback service that
-     runs the same model where the cactus package cannot load (served
-     over real HTTP in-process, with the engine faked).
+  4. Moondream — when the serving model cannot see, the cloud vision
+     model describes the picture as text, and the vision-model switch is
+     held while Moondream is available.
+  5. core/vision itself — the /query and /detect request paths, multi-key
+     rotation and the structured analysis behind the analyze_image tool
+     (the HTTP layer is faked; no network access).
 
 No network access and no real API keys are used here.
 """
@@ -39,6 +39,8 @@ from core.models import (IMAGE_MODEL_SLOTS, VISION_CAPABLE_MODELS,  # noqa: E402
                           model_supports_vision)
 from core import context_manager  # noqa: E402
 from core import llm_client  # noqa: E402
+from core import vision  # noqa: E402
+from core.models import OCR_MODEL_SLOTS  # noqa: E402
 
 PNG_BYTES = (
     b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + b"\x00" * 64
@@ -135,23 +137,27 @@ class TestMultimodalSanitizer:
         assert llm_client._strip_images(messages) is messages
 
 
-class TestMirageEyes:
-    """Mirage turns a picture into text when the serving model cannot see."""
+class TestMoondreamEyes:
+    """Moondream turns a picture into text when the serving model cannot see."""
 
     @staticmethod
-    def _fake(describe):
-        return types.SimpleNamespace(describe=describe)
+    def _pin(monkeypatch, describe, available=True):
+        fake = types.SimpleNamespace(
+            available=lambda: available,
+            describe_image=describe,
+        )
+        monkeypatch.setattr(llm_client, "_vision", fake)
+        return fake
 
-    def test_text_only_model_gets_the_mirage_description(self, monkeypatch,
-                                                         tmp_path):
+    def test_text_only_model_gets_the_moondream_description(self, monkeypatch,
+                                                             tmp_path):
         calls = []
 
-        def describe(image, **kw):
+        def describe(image, instruction=None):
             calls.append(image)
-            return {"description": "a red square on white"}
+            return "a red square on white"
 
-        monkeypatch.setattr(llm_client, "_get_mirage",
-                            lambda: self._fake(describe))
+        self._pin(monkeypatch, describe)
         content = [{"type": "text", "text": "look"},
                    {"type": "orion_image", "path": _write_png(tmp_path),
                     "label": "shot"}]
@@ -159,17 +165,18 @@ class TestMirageEyes:
             content, "groq", "openai/gpt-oss-120b")
         assert isinstance(out, str)
         assert "a red square on white" in out
-        assert "Mirage" in out
+        assert "Moondream" in out
         assert "shot" in out
         # the local path reached the describer
         assert calls and os.path.isfile(calls[0])
+        # a local picture carries the reuse hint for the analyze_image tool
+        assert "analyze_image(image_path=" in out
 
     def test_a_failed_description_still_leaves_the_note(self, monkeypatch):
-        def describe(image, **kw):
-            raise RuntimeError("engine crashed")
+        def describe(image, instruction=None):
+            raise RuntimeError("cloud call crashed")
 
-        monkeypatch.setattr(llm_client, "_get_mirage",
-                            lambda: self._fake(describe))
+        self._pin(monkeypatch, describe)
         content = [{"type": "orion_image", "path": "/tmp/x.png",
                     "label": "shot"}]
         out = llm_client._sanitize_multimodal_content(
@@ -177,8 +184,8 @@ class TestMirageEyes:
         assert isinstance(out, str)
         assert "cannot view images" in out
 
-    def test_mirage_unavailable_keeps_the_old_note(self, monkeypatch):
-        monkeypatch.setattr(llm_client, "_get_mirage", lambda: None)
+    def test_an_empty_description_leaves_the_note(self, monkeypatch):
+        self._pin(monkeypatch, lambda image, instruction=None: "   ")
         content = [{"type": "orion_image", "path": "/tmp/x.png",
                     "label": "shot"}]
         out = llm_client._sanitize_multimodal_content(
@@ -189,12 +196,11 @@ class TestMirageEyes:
     def test_data_uri_is_decoded_into_bytes(self, monkeypatch):
         seen = {}
 
-        def describe(image, **kw):
+        def describe(image, instruction=None):
             seen["image"] = image
-            return {"text": "ocr says hello"}
+            return "ocr says hello"
 
-        monkeypatch.setattr(llm_client, "_get_mirage",
-                            lambda: self._fake(describe))
+        self._pin(monkeypatch, describe)
         uri = "data:image/png;base64," + base64.b64encode(PNG_BYTES).decode()
         content = [{"type": "image_url", "image_url": {"url": uri},
                     "label": "paste"}]
@@ -202,13 +208,14 @@ class TestMirageEyes:
             content, "groq", "openai/gpt-oss-120b")
         assert seen["image"] == PNG_BYTES
         assert "ocr says hello" in out
+        # a pasted picture has no local path, so there is no reuse hint
+        assert "analyze_image(image_path=" not in out
 
     def test_a_remote_url_is_not_described(self, monkeypatch):
-        def describe(image, **kw):
+        def describe(image, instruction=None):
             raise AssertionError("a remote URL must not reach the describer")
 
-        monkeypatch.setattr(llm_client, "_get_mirage",
-                            lambda: self._fake(describe))
+        self._pin(monkeypatch, describe)
         content = [{"type": "image_url",
                     "image_url": {"url": "https://example.com/x.png"},
                     "label": "web"}]
@@ -217,20 +224,20 @@ class TestMirageEyes:
         assert isinstance(out, str)
         assert "cannot view images" in out
 
-    def test_vision_switch_holds_when_mirage_serves(self, monkeypatch):
-        monkeypatch.setattr(llm_client, "_get_mirage", lambda: object())
+    def test_vision_switch_holds_when_moondream_serves(self, monkeypatch):
+        self._pin(monkeypatch, None, available=True)
         atts = [{"path": "/tmp/x.png", "explicit": True}]
         assert not llm_client._wants_vision_switch(
             atts, "groq", "openai/gpt-oss-120b", False)
 
-    def test_vision_switch_still_happens_without_mirage(self, monkeypatch):
-        monkeypatch.setattr(llm_client, "_get_mirage", lambda: None)
+    def test_vision_switch_still_happens_without_moondream(self, monkeypatch):
+        self._pin(monkeypatch, None, available=False)
         atts = [{"path": "/tmp/x.png", "explicit": True}]
         assert llm_client._wants_vision_switch(
             atts, "groq", "openai/gpt-oss-120b", False)
 
     def test_switch_rules_are_unchanged_otherwise(self, monkeypatch):
-        monkeypatch.setattr(llm_client, "_get_mirage", lambda: None)
+        self._pin(monkeypatch, None, available=False)
         atts = [{"path": "/tmp/x.png", "explicit": True}]
         # a model that sees images is never switched away from
         assert not llm_client._wants_vision_switch(
@@ -243,194 +250,247 @@ class TestMirageEyes:
         assert not llm_client._wants_vision_switch(
             implicit, "groq", "openai/gpt-oss-120b", False)
 
+    def test_describe_header_carries_the_path_only_for_local_parts(
+            self, monkeypatch, tmp_path):
+        img_path = _write_png(tmp_path)
+        self._pin(monkeypatch, lambda image, instruction=None: "a scene")
 
-class TestMirageEndpoint:
-    """The local OpenAI-compatible endpoint that carries Mirage on Termux."""
+        rendered_local = llm_client._vision_describe({
+            "type": "orion_image", "path": img_path, "label": "shot"})
+        assert "Moondream" in rendered_local
+        assert "analyze_image(image_path=" in rendered_local
+        assert img_path in rendered_local
+        assert "data:image" not in rendered_local
+
+        uri = "data:image/png;base64," + base64.b64encode(PNG_BYTES).decode()
+        rendered_uri = llm_client._vision_describe({
+            "type": "image_url", "image_url": {"url": uri},
+            "label": "paste"})
+        assert "Moondream" in rendered_uri
+        assert "analyze_image(image_path=" not in rendered_uri
+        assert "data:image" not in rendered_uri
+
+
+class TestCloudVision:
+    """core/vision.py — the Moondream request paths, faked at the HTTP edge."""
 
     @staticmethod
-    def _png_bytes():
-        from PIL import Image
-        image = Image.new("RGB", (8, 8), (200, 30, 30))
-        buffer = io.BytesIO()
-        image.save(buffer, "PNG")
-        return buffer.getvalue()
-
-    @classmethod
-    def _data_uri(cls):
-        return ("data:image/png;base64,"
-                + base64.b64encode(cls._png_bytes()).decode())
+    def _pin_keys(monkeypatch, keys):
+        monkeypatch.setattr(llm_client, "API_KEYS", {"moondream": list(keys)})
+        monkeypatch.setattr(vision, "_exhausted", {})
 
     @staticmethod
-    def _server(engine_result=None, engine_error=None):
-        """A real loopback HTTP server whose engine is a stub."""
-        import threading
-        from http.server import ThreadingHTTPServer
-        import mirage_server
+    def _fake_http(monkeypatch, replies):
+        """Pin httpx.post; ``replies`` is consumed one entry per request.
 
-        def describe(rgb, width, height, options):
-            if engine_error is not None:
-                raise mirage_server.BridgeError(engine_error)
-            return engine_result if engine_result is not None else {}
+        An entry is ``(status, body)`` — ``body`` a JSON-able dict or a
+        plain string — or an exception instance, which is raised instead.
+        """
+        calls = []
 
-        state = mirage_server._ServerState(
-            types.SimpleNamespace(describe=describe))
-        server = ThreadingHTTPServer(("127.0.0.1", 0),
-                                     mirage_server._make_handler(state))
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        return server, f"http://127.0.0.1:{server.server_address[1]}"
+        class _Reply:
+            def __init__(self, status, body):
+                self.status_code = status
+                self.text = body if isinstance(body, str) else json.dumps(body)
+                self._body = body
 
-    def test_health_and_model_list(self):
-        import urllib.request
-        server, base = self._server()
-        try:
-            with urllib.request.urlopen(base + "/health", timeout=5) as r:
-                health = json.loads(r.read().decode())
-            assert health["status"] == "ok"
-            with urllib.request.urlopen(base + "/v1/models", timeout=5) as r:
-                models = json.loads(r.read().decode())
-            assert models["object"] == "list"
-            assert models["data"][0]["id"] == "mirage"
-        finally:
-            server.shutdown()
+            def json(self):
+                if isinstance(self._body, str):
+                    raise ValueError("not json")
+                return self._body
 
-    def test_openai_completion_shape_with_a_data_uri(self):
-        import urllib.request
-        engine = {"scene": {"background": "red"},
-                  "objects": [{"name": "yellow rectangle",
-                               "color": "yellow", "shape": "rectangular",
-                               "position": "center"}]}
-        server, base = self._server(engine_result=engine)
-        try:
-            body = json.dumps({
-                "model": "mirage",
-                "messages": [{"role": "user", "content": [
-                    {"type": "text", "text": "What is this?"},
-                    {"type": "image_url", "image_url": {"url": self._data_uri()}},
-                ]}],
-            }).encode()
-            request = urllib.request.Request(
-                base + "/v1/chat/completions", data=body,
-                headers={"Content-Type": "application/json"}, method="POST")
-            with urllib.request.urlopen(request, timeout=10) as r:
-                payload = json.loads(r.read().decode())
-            assert payload["object"] == "chat.completion"
-            message = payload["choices"][0]["message"]
-            assert message["role"] == "assistant"
-            assert "yellow rectangle" in message["content"]
-            assert payload["mirage_raw"] == engine
-            assert payload["usage"]["completion_tokens"] >= 1
-        finally:
-            server.shutdown()
+        def post(url, headers=None, json=None, timeout=None):
+            calls.append({"url": url, "headers": headers, "json": json})
+            if not replies:
+                raise AssertionError("unexpected extra request")
+            status, body = replies.pop(0)
+            if isinstance(status, Exception):
+                raise status
+            return _Reply(status, body)
 
-    def test_stream_returns_sse_chunks(self):
-        import urllib.request
-        server, base = self._server(engine_result={"text": "hi"})
-        try:
-            body = json.dumps({
-                "model": "mirage", "stream": True,
-                "messages": [{"role": "user", "content": [
-                    {"type": "image_url", "image_url": {"url": self._data_uri()}},
-                ]}],
-            }).encode()
-            request = urllib.request.Request(
-                base + "/v1/chat/completions", data=body,
-                headers={"Content-Type": "application/json"}, method="POST")
-            with urllib.request.urlopen(request, timeout=10) as r:
-                assert r.headers.get("Content-Type") == "text/event-stream"
-                raw = r.read().decode()
-            assert raw.count("data: ") == 4          # role, content, stop, [DONE]
-            assert raw.rstrip().endswith("[DONE]")
-        finally:
-            server.shutdown()
+        monkeypatch.setattr(vision.httpx, "post", post)
+        return calls
 
-    def test_a_request_without_an_image_is_an_openai_error(self):
-        import urllib.error
-        import urllib.request
-        server, base = self._server()
-        try:
-            body = json.dumps({
-                "model": "mirage",
-                "messages": [{"role": "user", "content": "plain text"}],
-            }).encode()
-            request = urllib.request.Request(
-                base + "/v1/chat/completions", data=body,
-                headers={"Content-Type": "application/json"}, method="POST")
-            with pytest.raises(urllib.error.HTTPError) as excinfo:
-                urllib.request.urlopen(request, timeout=10)
-            assert excinfo.value.code == 400
-            payload = json.loads(excinfo.value.read().decode())
-            assert payload["error"]["type"] == "invalid_request_error"
-        finally:
-            server.shutdown()
+    def test_describe_image_posts_the_slot_model_and_key(self, monkeypatch,
+                                                         tmp_path):
+        self._pin_keys(monkeypatch, ["k1"])
+        calls = self._fake_http(monkeypatch, [(200, {"answer": "a garden"})])
+        assert vision.describe_image(_write_png(tmp_path)) == "a garden"
+        assert len(calls) == 1
+        call = calls[0]
+        assert call["url"].endswith("/query")
+        assert call["headers"]["X-Moondream-Auth"] == "k1"
+        assert call["json"]["image_url"].startswith("data:image/png;base64,")
+        slot = next(s for s in OCR_MODEL_SLOTS
+                    if s.get("provider_id") == "moondream")
+        assert call["json"]["model"] == slot["name"]
+        assert "describe" in call["json"]["question"].lower()
 
-    def test_an_engine_failure_is_a_502(self):
-        import urllib.error
-        import urllib.request
-        server, base = self._server(engine_error="bridge died")
-        try:
-            body = json.dumps({
-                "model": "mirage",
-                "messages": [{"role": "user", "content": [
-                    {"type": "image_url", "image_url": {"url": self._data_uri()}},
-                ]}],
-            }).encode()
-            request = urllib.request.Request(
-                base + "/v1/chat/completions", data=body,
-                headers={"Content-Type": "application/json"}, method="POST")
-            with pytest.raises(urllib.error.HTTPError) as excinfo:
-                urllib.request.urlopen(request, timeout=10)
-            assert excinfo.value.code == 502
-        finally:
-            server.shutdown()
+    def test_describe_image_rejects_an_empty_answer(self, monkeypatch,
+                                                     tmp_path):
+        self._pin_keys(monkeypatch, ["k1"])
+        self._fake_http(monkeypatch, [(200, {"answer": "   "})])
+        with pytest.raises(vision.VisionError):
+            vision.describe_image(_write_png(tmp_path))
 
-    def test_prose_from_engine_result(self):
-        import mirage_server
-        prose = mirage_server.prose_from_result({
-            "scene": {"background": "red", "style": "minimalist"},
-            "objects": [{"name": "yellow rectangle", "color": "yellow",
-                         "shape": "rectangular", "position": "center"}],
-            "text": [{"text": "EXIT"}],
-        })
-        assert "red" in prose and "yellow rectangle" in prose
-        assert "EXIT" in prose
+    def test_a_custom_instruction_replaces_the_default_question(
+            self, monkeypatch, tmp_path):
+        self._pin_keys(monkeypatch, ["k1"])
+        calls = self._fake_http(monkeypatch, [(200, {"answer": "red"})])
+        vision.describe_image(_write_png(tmp_path), "what color?")
+        assert calls[0]["json"]["question"] == "what color?"
 
-    def test_decode_image_accepts_bytes_and_data_uri(self):
-        import mirage_server
-        rgb, width, height = mirage_server.decode_image(self._data_uri())
-        assert len(rgb) == width * height * 3
-        rgb2, w2, h2 = mirage_server.decode_image(self._png_bytes())
-        assert (w2, h2) == (width, height)
+    def test_a_bad_key_rotates_to_the_next_one(self, monkeypatch, tmp_path):
+        self._pin_keys(monkeypatch, ["k1", "k2"])
+        calls = self._fake_http(
+            monkeypatch,
+            [(401, "unauthorized"), (200, {"answer": "ok"}),
+             (200, {"answer": "again"})])
+        assert vision.describe_image(_write_png(tmp_path)) == "ok"
+        assert vision.describe_image(_write_png(tmp_path)) == "again"
+        # the dead key was marked exhausted and skipped for the cooldown
+        assert [c["headers"]["X-Moondream-Auth"] for c in calls]
+        assert calls[0]["headers"]["X-Moondream-Auth"] == "k1"
+        assert calls[1]["headers"]["X-Moondream-Auth"] == "k2"
+        assert calls[2]["headers"]["X-Moondream-Auth"] == "k2"
 
-    def test_ensure_endpoint_reuses_a_running_server(self, monkeypatch):
-        import mirage_server
-        monkeypatch.setattr(mirage_server, "_health_ok",
-                            lambda port, timeout=0.5: True)
+    def test_rate_limited_and_forbidden_keys_rotate_too(self, monkeypatch,
+                                                        tmp_path):
+        self._pin_keys(monkeypatch, ["k1", "k2", "k3"])
+        calls = self._fake_http(
+            monkeypatch,
+            [(429, "slow down"), (403, "forbidden"), (200, {"answer": "ok"})])
+        assert vision.describe_image(_write_png(tmp_path)) == "ok"
+        assert [c["headers"]["X-Moondream-Auth"] for c in calls] == [
+            "k1", "k2", "k3"]
 
-        def fail(*args, **kwargs):
-            raise AssertionError("must not spawn a server")
+    def test_every_key_exhausted_reports_the_unavailable_note(
+            self, monkeypatch, tmp_path):
+        self._pin_keys(monkeypatch, ["k1"])
+        self._fake_http(monkeypatch, [(429, "slow down")])
+        img = _write_png(tmp_path)
+        with pytest.raises(vision.VisionError):
+            vision.describe_image(img)
+        # the cooldown now hides the only key: no request is even sent
+        with pytest.raises(vision.VisionError) as exc:
+            vision.describe_image(img)
+        assert str(exc.value) == vision._UNAVAILABLE_NOTE
 
-        monkeypatch.setattr(mirage_server.subprocess, "Popen", fail)
-        client = mirage_server.ensure_endpoint()
-        assert isinstance(client, mirage_server.MirageEndpointClient)
+    def test_a_malformed_request_is_not_rotated(self, monkeypatch, tmp_path):
+        self._pin_keys(monkeypatch, ["k1", "k2"])
+        calls = self._fake_http(monkeypatch, [(400, "bad request")])
+        with pytest.raises(vision.VisionError):
+            vision.describe_image(_write_png(tmp_path))
+        assert len(calls) == 1, "a 400 is a request bug, not a key bug"
 
-    def test_ensure_endpoint_returns_none_without_node(self, monkeypatch):
-        import mirage_server
-        monkeypatch.setattr(mirage_server, "_health_ok",
-                            lambda port, timeout=0.5: False)
-        monkeypatch.setattr(mirage_server.shutil, "which", lambda name: None)
-        assert mirage_server.ensure_endpoint() is None
+    def test_a_transport_failure_raises_vision_error(self, monkeypatch,
+                                                     tmp_path):
+        self._pin_keys(monkeypatch, ["k1"])
+        self._fake_http(
+            monkeypatch,
+            [(vision.httpx.HTTPError("connection reset"), None)])
+        with pytest.raises(vision.VisionError):
+            vision.describe_image(_write_png(tmp_path))
 
-    def test_endpoint_client_returns_the_package_shape(self):
-        import mirage_server
-        server, base = self._server(
-            engine_result={"scene": {"background": "red"}})
-        try:
-            client = mirage_server.MirageEndpointClient(base)
-            result = client.describe(self._data_uri())
-            assert result["description"]            # the prose key llm_client reads
-            assert result["raw"]["scene"] == {"background": "red"}
-        finally:
-            server.shutdown()
+    def test_detect_objects_returns_normalized_boxes(self, monkeypatch,
+                                                     tmp_path):
+        self._pin_keys(monkeypatch, ["k1"])
+        calls = self._fake_http(
+            monkeypatch, [(200, {"objects": [[10, 20, 300, 400]]})])
+        boxes = vision.detect_objects(_write_png(tmp_path), "tree")
+        assert boxes == [[10, 20, 300, 400]]
+        assert calls[0]["url"].endswith("/detect")
+        assert calls[0]["json"]["object"] == "tree"
+        assert "model" not in calls[0]["json"]
+
+    def test_detect_objects_degrades_to_an_empty_list(self, monkeypatch,
+                                                      tmp_path):
+        self._pin_keys(monkeypatch, ["k1"])
+        self._fake_http(monkeypatch, [(200, {"objects": "not a list"})])
+        assert vision.detect_objects(_write_png(tmp_path), "tree") == []
+
+    def test_to_data_url_sniffs_the_mime_type(self, tmp_path):
+        def _file(name, data):
+            path = tmp_path / name
+            path.write_bytes(data)
+            return str(path)
+
+        assert vision.to_data_url(_file("p.png", PNG_BYTES)).startswith(
+            "data:image/png;base64,")
+        assert vision.to_data_url(_file("j.jpg", b"\xff\xd8\xffmore")).startswith(
+            "data:image/jpeg;base64,")
+        assert vision.to_data_url(_file("b.bmp", b"BMbits")).startswith(
+            "data:image/bmp;base64,")
+        assert vision.to_data_url(_file("g.webp",
+                                         b"RIFF1234WEBP")).startswith(
+            "data:image/webp;base64,")
+        # raw bytes take the same path as a file
+        assert vision.to_data_url(PNG_BYTES).startswith("data:image/png;base64,")
+
+    def test_strip_fence_removes_a_json_fence(self):
+        assert vision._strip_fence("```json\n{\"a\": 1}\n```") == '{"a": 1}'
+        assert vision._strip_fence('  {"a": 1}  ') == '{"a": 1}'
+
+    def test_structured_analysis_parses_a_good_reply(self, monkeypatch):
+        monkeypatch.setattr(
+            vision, "describe_image",
+            lambda image, instruction=None:
+                '{"scene_summary": "s", "objects": ["a"]}')
+        assert vision._structured_analysis("x") == {
+            "scene_summary": "s", "objects": ["a"]}
+
+    def test_structured_analysis_retries_then_degrades(self, monkeypatch):
+        attempts = []
+
+        def flaky(image, instruction=None):
+            attempts.append(image)
+            return "not json at all"
+
+        monkeypatch.setattr(vision, "describe_image", flaky)
+        out = vision._structured_analysis("img")
+        assert out == {"description": "not json at all"}
+        assert len(attempts) == vision._STRUCTURED_ATTEMPTS
+
+    def test_analyze_image_answers_a_custom_question(self, monkeypatch):
+        monkeypatch.setattr(vision, "describe_image",
+                            lambda image, instruction=None: "42 dots")
+        out = vision.analyze_image("img", {"question": "how many dots?"})
+        assert out == {"answer": "42 dots"}
+
+    def test_analyze_image_caps_the_box_objects(self, monkeypatch):
+        objects = [f"obj{i}" for i in range(12)]
+        monkeypatch.setattr(
+            vision, "_structured_analysis",
+            lambda image: {"scene_summary": "busy", "objects": objects})
+        monkeypatch.setattr(vision, "detect_objects",
+                            lambda image, name: [[0, 0, 1, 1]])
+        out = vision.analyze_image("img")
+        assert len(out["locations"]) == vision._MAX_BOX_OBJECTS
+        assert "locations_note" in out
+        assert out["locations"]["obj0"] == [[0, 0, 1, 1]]
+
+    def test_analyze_image_survives_a_detect_failure(self, monkeypatch):
+        monkeypatch.setattr(
+            vision, "_structured_analysis",
+            lambda image: {"scene_summary": "s", "objects": ["a", "b"]})
+
+        def boom(image, name):
+            raise vision.VisionError("detect failed")
+
+        monkeypatch.setattr(vision, "detect_objects", boom)
+        out = vision.analyze_image("img")
+        assert out == {"scene_summary": "s", "objects": ["a", "b"]}
+
+    def test_analyze_image_can_skip_the_boxes(self, monkeypatch):
+        seen = []
+        monkeypatch.setattr(
+            vision, "_structured_analysis",
+            lambda image: {"scene_summary": "s", "objects": ["a"]})
+        monkeypatch.setattr(vision, "detect_objects",
+                            lambda image, name: seen.append(name) or [])
+        out = vision.analyze_image("img", {"boxes": False})
+        assert "locations" not in out
+        assert seen == []
 
 
 class TestWirePreparation:
@@ -884,3 +944,127 @@ class TestToolWiring:
                      if t["function"]["name"] == "browse_web")
         props = entry["function"]["parameters"]["properties"]
         assert "screenshot" in props
+
+    def test_the_analyze_image_schema_is_minimal(self):
+        entry = next(t for t in tools.TOOLS_DESCRIPTION
+                     if t["function"]["name"] == "analyze_image")
+        fn = entry["function"]
+        params = fn["parameters"]
+        assert params["required"] == ["image_path"]
+        assert set(params["properties"]) == {"image_path", "options"}
+        assert "question" in params["properties"]["options"]["description"]
+        assert "Moondream" in fn["description"]
+        assert "analyze_image" in tools._SUB_TOOL_FUNCS
+        assert tools._SUB_TOOL_FUNCS["analyze_image"] is tools.analyze_image
+
+
+class TestAnalyzeImageTool:
+    def test_direct_and_dispatch_success_return_complete_raw_output(
+            self, monkeypatch, tmp_path):
+        img_path = _write_png(tmp_path)
+        calls = []
+        payload = {
+            "scene_summary": "a desk with a monitor",
+            "objects": ["monitor", "keyboard"],
+            "relationships": ["keyboard in front of the monitor"],
+            "ocr_text": "hello",
+            "locations": {"monitor": [[10, 10, 500, 400]]},
+        }
+
+        def fake_analyze(path, options=None):
+            calls.append({"path": path, "options": options})
+            return dict(payload)
+
+        monkeypatch.setattr(tools._vision, "analyze_image", fake_analyze)
+        monkeypatch.setattr(tools._vision, "available", lambda: True)
+        monkeypatch.setattr(llm_client.plugin_manager, "is_tool_allowed",
+                            lambda _n: True)
+        monkeypatch.setattr(tools, "request_file_permission",
+                            lambda *_args: (True, ""))
+
+        direct = tools.analyze_image(
+            image_path=img_path, options={"question": "what is this?"},
+        )
+        assert direct == payload
+        assert calls[0] == {
+            "path": os.path.abspath(img_path),
+            "options": {"question": "what is this?"},
+        }
+
+        dispatched = llm_client._dispatch_tool({
+            "function": {
+                "name": "analyze_image",
+                "arguments": json.dumps({"image_path": img_path}),
+            }
+        })
+        assert json.loads(dispatched) == payload
+        assert calls[1] == {"path": os.path.abspath(img_path), "options": None}
+
+    def test_analyze_image_rejects_missing_file_urls_and_invalid_options(
+            self, monkeypatch, tmp_path):
+        img_path = _write_png(tmp_path)
+        monkeypatch.setattr(tools, "request_file_permission",
+                            lambda *_args: (True, ""))
+        monkeypatch.setattr(tools._vision, "available", lambda: True)
+        monkeypatch.setattr(tools._vision, "analyze_image",
+                            lambda *_a, **_kw: {})
+
+        missing = tools.analyze_image(str(tmp_path / "does_not_exist.png"))
+        assert missing.startswith("[ERROR]")
+
+        remote = tools.analyze_image("https://example.com/a.png")
+        assert remote.startswith("[ERROR]")
+
+        data_uri = tools.analyze_image("data:image/png;base64,AAAA")
+        assert data_uri.startswith("[ERROR]")
+
+        invalid = tools.analyze_image(img_path, options=[])
+        assert invalid.startswith("[ERROR]")
+        assert "options" in invalid.lower()
+
+    def test_analyze_image_respects_permission_denial(self, monkeypatch,
+                                                      tmp_path):
+        img_path = _write_png(tmp_path)
+        called = False
+
+        def fail_if_called(*_args, **_kwargs):
+            nonlocal called
+            called = True
+            return {}
+
+        monkeypatch.setattr(tools._vision, "analyze_image", fail_if_called)
+        monkeypatch.setattr(tools, "request_file_permission",
+                            lambda *_args: (False, "[PERMISSION DENIED] blocked"))
+
+        res = tools.analyze_image(img_path)
+        assert res == "[PERMISSION DENIED] blocked"
+        assert not called
+
+    def test_analyze_image_reports_an_unconfigured_key(self, monkeypatch,
+                                                       tmp_path):
+        img_path = _write_png(tmp_path)
+        monkeypatch.setattr(tools, "request_file_permission",
+                            lambda *_args: (True, ""))
+        monkeypatch.setattr(tools._vision, "available", lambda: False)
+
+        def boom(*_a, **_kw):
+            raise AssertionError("no key means no cloud call")
+
+        monkeypatch.setattr(tools._vision, "analyze_image", boom)
+        res = tools.analyze_image(img_path)
+        assert res.startswith("[ERROR]")
+        assert "unavailable" in res
+
+    def test_a_vision_error_is_reported_not_raised(self, monkeypatch,
+                                                   tmp_path):
+        img_path = _write_png(tmp_path)
+        monkeypatch.setattr(tools, "request_file_permission",
+                            lambda *_args: (True, ""))
+        monkeypatch.setattr(tools._vision, "available", lambda: True)
+
+        def failing(_path, options=None):
+            raise tools._vision.VisionError("every key failed")
+
+        monkeypatch.setattr(tools._vision, "analyze_image", failing)
+        res = tools.analyze_image(img_path)
+        assert res == "[ERROR] Cloud vision analysis failed: every key failed"

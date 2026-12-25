@@ -5,7 +5,7 @@ The sub-agent tool no longer takes a model id: it takes an intelligence level
 models.  These tests lock in the properties that make that safe:
 
   * only tool-calling capable models are routable,
-  * every model of the agent model list is reachable through some tier,
+  * agent and delegated-worker registries are validated independently,
   * the tiers are ordered by capability,
   * the tool exposes "intelligence" and no longer exposes "model"/"max_tokens",
   * the output budget is never a hard truncation: it is lowered only when the
@@ -64,19 +64,22 @@ def test_the_tool_calling_gate_has_live_evidence():
     assert invalid == [], f"gate entries with failing/retired evidence: {invalid}"
 
 
-def test_every_agent_model_is_reachable_through_a_tier():
-    """The agent model list must be fully covered by the tier registry."""
-    routed = {
-        (entry["provider_id"], entry["name"])
-        for entries in models.SUBAGENT_TIERS.values()
-        for entry in entries
-    }
-    missing = [
-        (slot["provider_id"], slot["name"])
-        for slot in models.AGENT_MODEL_SLOTS
-        if (slot["provider_id"], slot["name"]) not in routed
-    ]
-    assert missing == [], f"agent models missing from the tiers: {missing}"
+def test_agent_registry_has_known_unique_routes():
+    """Direct-agent routes need no duplicate registration in worker tiers."""
+    seen = set()
+    for slot in models.AGENT_MODEL_SLOTS:
+        route = (slot["provider_id"], slot["name"])
+        assert slot["provider_id"] in models.PROVIDERS
+        assert route not in seen, f"duplicate agent route: {route}"
+        seen.add(route)
+
+
+def test_registered_output_caps_follow_provider_policy():
+    """Every tier entry derives its budget from the provider policy."""
+    for entries in models.SUBAGENT_TIERS.values():
+        for entry in entries:
+            expected = models._SUBAGENT_OUTPUT_CEILING.get(entry["provider_id"])
+            assert entry["max_tokens"] == expected
 
 
 def test_tier_ordering_follows_capability():
@@ -254,11 +257,43 @@ class _FakeClient:
         )
 
 
+def _test_tier_entry(provider_id, name, max_tokens=None):
+    return {
+        "provider_id": provider_id,
+        "name": name,
+        "max_tokens": max_tokens,
+        "reasoning": True,
+        "reasoning_effort": models.REASONING_EFFORT,
+        "free": True,
+    }
+
+
+def _test_subagent_tiers():
+    """A stable behavioral fixture, independent of the editable registry."""
+    return {
+        "high": [
+            _test_tier_entry("openrouter", "test/high-a:free", 32768),
+            _test_tier_entry("openrouter", "test/high-b:free", 32768),
+            _test_tier_entry("google", "test/high-google"),
+        ],
+        "medium": [
+            _test_tier_entry("openrouter", "test/medium-a:free", 32768),
+            _test_tier_entry("google", "test/medium-google"),
+            _test_tier_entry("groq", "test/medium-groq", 3072),
+        ],
+        "low": [
+            _test_tier_entry("openrouter", "test/low-a:free", 32768),
+            _test_tier_entry("google", "test/low-google"),
+        ],
+    }
+
+
 @pytest.fixture
 def fake_llm(monkeypatch):
-    """Patch the OpenAI client used by delegate_subtask and the API keys."""
+    """Patch the provider client, keys, and editable worker registry."""
     import llm_client  # the top-level module core/tools.py imports at call time
 
+    monkeypatch.setattr(models, "SUBAGENT_TIERS", _test_subagent_tiers())
     state = {"behaviour": None, "clients": []}
 
     def _factory(**kwargs):
@@ -450,23 +485,6 @@ def test_no_output_cap_is_imposed_where_the_provider_allows_it(fake_llm, monkeyp
     assert seen, "the sub-agent never called the provider"
     assert seen[0] is None, f"an output cap was imposed: {seen[0]}"
 
-    # OpenRouter and Groq keep an explicit ceiling — OpenRouter's balance
-    # check needs a number and Groq truncates at 3072 tokens without one.
-    for provider in ("openrouter", "groq"):
-        assert all(
-            entry["max_tokens"] is not None
-            for entries in models.SUBAGENT_TIERS.values()
-            for entry in entries
-            if entry["provider_id"] == provider
-        ), f"{provider} must carry an output ceiling"
-    # Every other provider must not carry one.
-    for provider in ("google", "nvidia", "ollama"):
-        assert all(
-            entry["max_tokens"] is None
-            for entries in models.SUBAGENT_TIERS.values()
-            for entry in entries
-            if entry["provider_id"] == provider
-        ), f"{provider} must not have an imposed output cap"
 
 
 def test_a_huge_tool_result_is_capped_before_it_goes_back(fake_llm, monkeypatch):
@@ -528,10 +546,10 @@ def test_an_explicit_tool_list_is_honoured(fake_llm, monkeypatch):
     fake_llm["behaviour"] = behaviour
 
     tools.delegate_subtask(task="t", intelligence="medium",
-                           available_tools=["get_datetime", "read_file"])
+                           available_tools=["memory", "read_file"])
 
     names = {t["function"]["name"] for t in seen["tools"]}
-    assert names == {"get_datetime", "read_file"}
+    assert names == {"memory", "read_file"}
 
 
 def test_a_learned_budget_ceiling_is_reused_for_the_next_key(fake_llm, monkeypatch):

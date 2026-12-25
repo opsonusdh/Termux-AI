@@ -47,6 +47,12 @@ from dataclasses import dataclass
 import paths
 
 
+def _full_trust_enabled() -> bool:
+    """Read the live autonomy level without a module-import cycle."""
+    from core import permissions
+    return permissions.is_full_trust()
+
+
 # ── the name signal ────────────────────────────────────────────────────────────
 
 #: Tokens that mean "this file is a secret" on their own.
@@ -116,8 +122,12 @@ _SECRET_DIRS = frozenset({
 _SECRET_DIR_NAMES = frozenset({"key", "keys"})
 
 #: Files the security policy protects by name, independent of their content.
+# The personal-memory store is deliberately absent: ``memory/`` (and the
+# retired ``memories.txt``) is the agent's own working memory, read and
+# written through the `memory` tool, so the gate does not stand between the
+# agent and it.  A memory file that happens to hold a credential is still
+# caught by the content signal below.
 _POLICY_PROTECTED = {
-    paths.MEMORY_FILE: "long-lived personal memory",
     paths.STATE_FILE: "persistent application state",
     paths.CHUNKS_FILE: "the full conversation transcript",
 }
@@ -813,8 +823,10 @@ def redact_credentials(text: str) -> str:
     redacted twice and nothing that is not a secret is touched.
 
     The redaction tag says *what kind* of secret was there — never the value.
+    Full-trust autonomous mode deliberately returns the original text before
+    known-secret or credential-shape processing.
     """
-    if not text:
+    if not text or _full_trust_enabled():
         return text
 
     # The secrets this runtime knows *by value* are scrubbed first, whatever
@@ -951,7 +963,9 @@ def classify(path: str, *, content: bool = True, base: str | None = None) -> Fin
 
 
 def is_confidential(path: str, *, content: bool = True) -> bool:
-    """True when *path* is a confidential file."""
+    """True when the active permission mode treats *path* as confidential."""
+    if _full_trust_enabled():
+        return False
     return classify(path, content=content).confidential
 
 

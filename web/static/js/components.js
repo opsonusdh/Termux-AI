@@ -344,6 +344,7 @@ export class SessionList extends HTMLElement {
     activeIds = new Set(),
     unreadIds = new Set(),
     manageable = false,
+    selectionIds = null,
   ) {
     if (!sessions.length) {
       const message = totalCount
@@ -357,9 +358,11 @@ export class SessionList extends HTMLElement {
       const unread = unreadIds.has(session.id);
       // The sidebar list is open-only (one big button per row). The
       // dedicated library page passes manageable=true: the row becomes a
-      // container with an open button plus labelled Rename/Delete buttons
-      // (no interactive control nested inside another). App-level delegated
-      // clicks route by data-action or data-session-id.
+      // container with an open button plus quiet icon actions (pencil
+      // rename, semi-red trash delete — no interactive control nested
+      // inside another). Passing selectionIds switches the rows to
+      // select mode: the whole row toggles selection instead. App-level
+      // delegated clicks route by data-action or data-session-id.
       const item = node("div", manageable ? "session-item session-item-manage" : "session-item");
       if (manageable) item.dataset.manageable = "true";
       item.dataset.sessionId = session.id;
@@ -370,7 +373,8 @@ export class SessionList extends HTMLElement {
       open.type = "button";
       open.dataset.action = "open";
       open.dataset.sessionId = session.id;
-      open.title = session.title;
+      open.title = manageable ? `${session.title}\nHold to select · Ctrl+Space` : session.title;
+      if (manageable) open.setAttribute("aria-keyshortcuts", "Control+Space Meta+Space");
       const accessibleState = running ? "Reply in progress" : (unread ? "New reply" : "");
       open.setAttribute("aria-label", [session.title, accessibleState].filter(Boolean).join(", "));
       if (session.id === activeId) open.setAttribute("aria-current", "page");
@@ -394,18 +398,27 @@ export class SessionList extends HTMLElement {
       );
       open.append(node("span", "session-preview", session.preview || "No messages yet"), details);
 
-      if (manageable) {
+      if (manageable && selectionIds) {
+        // Select mode: the row toggles membership instead of opening;
+        // rename/delete stay out of the way until the mode ends.
+        const selected = selectionIds.has(session.id);
+        item.dataset.selecting = "true";
+        item.dataset.selected = String(selected);
+        open.dataset.action = "toggle";
+        open.setAttribute("aria-pressed", String(selected));
+        open.setAttribute("aria-label", `${selected ? "Deselect" : "Select"} “${session.title}”`);
+        const mark = node("span", "session-select-mark");
+        mark.append(icon("check"));
+        open.prepend(mark);
+        item.append(open);
+      } else if (manageable) {
         const actions = node("span", "session-actions");
-        const rename = node("button", "session-action session-rename secondary-button", "Rename");
-        rename.type = "button";
+        const rename = iconButton("edit", `Rename “${session.title}”`, "session-action session-rename");
         rename.dataset.action = "rename";
         rename.dataset.sessionId = session.id;
-        rename.setAttribute("aria-label", `Rename “${session.title}”`);
-        const remove = node("button", "session-action session-delete danger-button", "Delete");
-        remove.type = "button";
+        const remove = iconButton("trash", `Delete “${session.title}”`, "session-action session-delete");
         remove.dataset.action = "delete";
         remove.dataset.sessionId = session.id;
-        remove.setAttribute("aria-label", `Delete “${session.title}”`);
         actions.append(rename, remove);
         item.append(open, actions);
       } else {

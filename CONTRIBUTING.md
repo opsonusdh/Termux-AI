@@ -92,8 +92,11 @@ Important files:
   Holds the provider endpoints and the model registries. Every route must be free and
   verified for tool calling.
 
-- `memories.txt`
-  Stores persistent instruction-style memory.
+- `memory/`
+  Long-term memory as one Markdown file per topic (`user.md`, `projects.md`,
+  `repo_structure.md`, `workflows.md`, `environment.md`), read and written by
+  the `memory` tool; `memory/README.md` holds the rules. The retired flat
+  store `memories.txt` remains only as a legacy backup.
 
 - `instructions/skills/`
   The modular skills the runtime actually loads. `instructions/skills/INDEX.md` routes

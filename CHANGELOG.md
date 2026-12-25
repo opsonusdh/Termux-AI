@@ -3,8 +3,44 @@
 All notable changes to Termux-AI will be documented in this file.
 
 ---
-
 ## [Unreleased]
+
+## [3.7.1] - 2026-12-25
+
+## Added
+
+- web now supports custom tokens with --token tag: python -m web --host 0.0.0.0 --allow-remote --token 1234abcd
+- **/autonomous full**: removes all permission gate and gives the model raw access over the full device. Use responsibly.
+- **/histcap** & **/spill**
+
+
+### Fixed
+
+- **`/changethreshold` now works in the terminal chat** (`core/interface.py`): the command previously had no terminal handler, so `/changethreshold agent 10` (or `chat`) fell through to the model as an unrecognized slash command. It now sets `agent_failure_threshold` / `chat_failure_threshold`, reports status, validates input, and persists to `config.json` — matching the browser command in `web/commands.py`.
+- **`api.keys.template` is valid JSON again** (`config/api.keys.template`): a trailing comma broke fresh installs that load the credential template.
+- **Personal-memory store is no longer policy-gated** (`core/confidential.py`, `core/permissions.py`): `memory/`, `memories.txt`, and `memory/user.md` are readable and writable by the agent; a credential pasted into a memory file is still caught by the content signal. `data/state.json`, `logs/chunks.jsonl`, and `api.keys` remain protected.
+- Improved the web version of this repo. Added KaTeX.
+ 
+### Changed
+
+- **Failure-threshold guidance is per mode** (`instructions/coding.md`, `instructions/skills/core/coding/SKILL.md`): chat tolerates 2 consecutive identical API errors, the direct agent 10, matching the `/changethreshold` command.
+- **README command table now documents `/changethreshold` and `/histcap`**, and the vision reference now points to the cloud Moondream pipeline instead of a local Mirage describer (`README.md`).
+- **Image generation is via NVIDIA FLUX (free-only)** (`instructions/skills/core/capabilities/SKILL.md`), not Gemini.
+- Added *moondream* ocr models instead of tiny local mirage model.
+- **memory** is changed wholly. instead of having one text file, it gives the model a whole folder.
+- Prompt is changed a little
+- a little reshuffling in models.py because of current model unavailibility.
+- the logo redesigned
+
+### Removed
+
+- **Deprecated Gemini 2.x model routes** (`core/models.py`, `core/llm_client.py`, `core/tools.py`): `gemini-2.5-flash`, `gemini-2.5-flash-lite`, `gemini-2.5-flash-image` and the half-finished `gemini-helium` registration are gone; decision/chat/image routing now points at current free models.
+- **Legacy v3.6.0 root duplicates** (`interface.py`, `input_handler.py`, `app_config.py`) and the Mirage server (`core/mirage_server.py`) were removed from the repo root; December PDF-task artifacts were moved out of the root.
+- **mirage** support
+
+### Tests
+
+- Regression coverage for `/changethreshold` includes invalid mode, non-numeric, zero/negative, trailing-garbage, one-mode status, and persistence across reload.
 
 ## [3.7.0] - 2026-12-09
 

@@ -115,7 +115,19 @@ function prepareLivePreviews(container) {
   });
 }
 
+function prepareMath(container) {
+  if (!window.katex) return;
+  container.querySelectorAll(".math").forEach((element) => {
+    const displayMode = element.tagName === "DIV";
+    const source = displayMode
+      ? element.textContent.replace(/^\$\$\n?/, "").replace(/\n?\$\$$/, "")
+      : element.textContent.slice(2, -2);
+    window.katex.render(source, element, { displayMode, throwOnError: false });
+  });
+}
+
 function enhanceRichText(container) {
+  prepareMath(container);
   prepareLivePreviews(container);
   container.querySelectorAll("a").forEach((anchor) => {
     anchor.target = "_blank";
