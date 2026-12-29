@@ -646,7 +646,8 @@ def test_work_blob_frontend_contract(blob_app):
     # marker reopens its session even if generation finished while away.
     assert 'localStorage.setItem("orion-resume-reply", sessionId)' in app_js
     assert 'localStorage.getItem("orion-resume-reply")' in app_js
-    assert 'await this.#selectSession(pendingReplySession, null, "replace");' in app_js
+    assert 'await this.#selectSession(bootTarget, null, "replace");' in app_js
+    assert "bootTarget = pendingReplySession;" in app_js
     # Stick-to-bottom: an explicit at-bottom state drives the follow —
     # while the user is at the bottom every content growth lands pinned
     # on the very bottom in the same frame (BottomPinner + ResizeObserver,

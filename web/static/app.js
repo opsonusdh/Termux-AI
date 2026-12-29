@@ -126,6 +126,18 @@ class OrionApp extends HTMLElement {
       this.#elements["listen-button"].disabled = true;
       this.#elements["listen-button"].title = "Speech recognition is not available in this browser";
     }
+    // Paint the session-loading atom before the first network round trip
+    // whenever the boot target is knowable now: a saved-chat deep link
+    // (the server also renders this state, but a bfcache/back-forward
+    // restore may not) or a reply this browser still owes
+    // (orion-resume-reply). #load() confirms the target once
+    // /api/bootstrap returns and re-runs #beginBootSession with the real
+    // title; the new-chat empty state never flashes mid-boot.
+    let resumeHint = "";
+    try { resumeHint = localStorage.getItem("orion-resume-reply") || ""; } catch {}
+    const bootHint = this.#sessionIdFromPath()
+      || (this.#view === "chat" ? resumeHint : "");
+    if (bootHint) this.#beginBootSession(bootHint);
     this.#load().finally(() => { this.dataset.loadSettled = "true"; this.#connectLive(); });
   }
 
@@ -397,28 +409,40 @@ class OrionApp extends HTMLElement {
       this.#connectionStatus(true);
       // A direct saved-chat link wins over automatic resume. Otherwise keep
       // the unsaved draft (or the session library) and resume only on /.
-      this.#newConversation(false);
+      // The boot target is decided before the draft paints, and
+      // #beginBootSession already painted the atom loader pre-bootstrap,
+      // so a session deep link or resume never flashes the new-chat
+      // empty state first.
       const deepLinkSession = this.#sessionIdFromPath();
-      if (this.#view === "library") this.#syncView();
-      if (payload.activity) await this.#applyActivity(payload.activity);
-      const bootRuns = payload.activity?.live?.runs || [];
-      const latest = bootRuns[bootRuns.length - 1];
-      let pendingReplySession = "";
-      try { pendingReplySession = localStorage.getItem("orion-resume-reply") || ""; } catch {}
-      if (deepLinkSession) {
-        await this.#selectSession(deepLinkSession, null, "replace");
-      } else if (this.#view !== "library") {
-        if (latest?.session_id) await this.#selectSession(latest.session_id, null, "replace");
+      let bootTarget = deepLinkSession || null;
+      if (!bootTarget && this.#view !== "library") {
+        const bootRuns = payload.activity?.live?.runs || [];
+        const latest = bootRuns[bootRuns.length - 1];
+        let pendingReplySession = "";
+        try { pendingReplySession = localStorage.getItem("orion-resume-reply") || ""; } catch {}
+        if (latest?.session_id) bootTarget = latest.session_id;
         else if (pendingReplySession
             && this.#state.sessions.some((session) => session.id === pendingReplySession)) {
-          await this.#selectSession(pendingReplySession, null, "replace");
+          bootTarget = pendingReplySession;
         }
       }
+      if (bootTarget) this.#beginBootSession(bootTarget);
+      this.#newConversation(false, false, Boolean(bootTarget));
+      if (this.#view === "library") this.#syncView();
+      if (payload.activity) await this.#applyActivity(payload.activity);
+      if (bootTarget) {
+        await this.#selectSession(bootTarget, null, "replace");
+      }
+      // No boot target: #newConversation above already dropped the boot
+      // loader and painted the new chat (its quiet flag was false).
       this.#renderPromptHead();
       if (this.#state.settings.autolisten) {
         this.#toast("Auto listen is enabled. Tap the microphone to start the loop.");
       }
     } catch (error) {
+      // A boot loader painted by #beginBootSession must not outlive a
+      // failed bootstrap (auth redirect, server down).
+      this.#hideSessionLoading(this.#openingRevision);
       if (error?.status === 401) return;
       this.#elements["connection-label"].textContent = "Local server unavailable";
       this.#toast(errorMessage(error), "error");
@@ -897,11 +921,13 @@ class OrionApp extends HTMLElement {
     this.#stoppingSessions.delete(sessionId);
   }
 
-  #newConversation(focus = true, updateHistory = false) {
+  #newConversation(focus = true, updateHistory = false, quiet = false) {
     // NOTE: no view switch here — #load() calls this on every boot to set
     // up the draft, including on a direct /sessions load where switching
     // would push "/" and bounce the user off the library page.  User
     // intents (New button, select, slash actions) switch explicitly.
+    // quiet (boot into a session): keep the draft bookkeeping but skip the
+    // new-chat paint — the boot atom loader already holds the session page.
     if (isBlankSession(this.#state.active) && this.#state.active?.draft) {
       if (updateHistory) {
         this.#view = "chat";
@@ -919,7 +945,7 @@ class OrionApp extends HTMLElement {
     this.#speech.pause();
     this.#headerLastScroll = 0;
     this.#elements["conversation-scroll"].scrollTop = 0;
-    this.#hideSessionLoading(this.#openingRevision);
+    if (!quiet) this.#hideSessionLoading(this.#openingRevision);
     this.#state.active = {
       id: null,
       draft: true,
@@ -933,8 +959,10 @@ class OrionApp extends HTMLElement {
     this.#setHistoryPage(this.#state.active);
     this.#visibleFreshReply = null;
     this.#setHeaderHidden(false);
-    this.#renderHeader();
-    this.#renderTranscript();
+    if (!quiet) {
+      this.#renderHeader();
+      this.#renderTranscript();
+    }
     this.#renderSessions();
     // A draft has no session id, so the run guards above pass trivially and
     // would leave this button in the previous chat's Stop state.  A draft
@@ -980,8 +1008,11 @@ class OrionApp extends HTMLElement {
     // spinner + aria-busy and the header title switches to the target
     // session at once. Restored by #hideSessionLoading on settle.
     const revision = ++this.#openingRevision;
+    // At boot the session list is not loaded yet; a server-rendered deep
+    // link carries the real title in data-boot-title (see index.html).
     const title = this.#state.sessions.find((session) => session.id === sessionId)?.title
       || this.#state.active?.title
+      || this.dataset.bootTitle
       || "conversation";
     this.#elements.transcript.hidden = true;
     this.#elements["session-loading-label"].textContent = `Loading ${title}…`;
@@ -1027,6 +1058,7 @@ class OrionApp extends HTMLElement {
     // The revision guard stops a superseded open from hiding a newer
     // loader; #newConversation passes the current revision explicitly.
     if (revision !== this.#openingRevision) return;
+    this.bootLoading = false;
     this.#elements["session-open-loading"].hidden = true;
     this.#elements.transcript.hidden = false;
     this.#elements["conversation-scroll"].removeAttribute("aria-busy");
@@ -1035,6 +1067,23 @@ class OrionApp extends HTMLElement {
     // #renderHeader already ran against the target, but its label
     // update was skipped while the loader was visible.
     this.#updateGeneratingLabel();
+  }
+
+  #beginBootSession(sessionId) {
+    // Boot into a saved session: the atom loading chrome of
+    // #showSessionLoading (title switch, atom, busy row), painted before
+    // the first network round trip when the target is knowable (deep link
+    // or resume hint) and re-run once /api/bootstrap names the target —
+    // so the new-chat empty state never flashes mid-boot.
+    this.bootLoading = true;
+    this.#showSessionLoading(sessionId);
+    const session = this.#state.sessions.find((item) => item.id === sessionId);
+    if (session?.mode) {
+      const agent = session.mode === "agent";
+      this.#elements["mode-label"].textContent = agent ? "Direct agent" : "Conversation";
+      this.#elements["mode-button-label"].textContent = agent ? "Agent" : "Chat";
+      this.#elements["mode-button"].dataset.mode = session.mode;
+    }
   }
 
   async #selectSession(sessionId, provided = null, historyMode = "push") {
@@ -1094,7 +1143,9 @@ class OrionApp extends HTMLElement {
       this.#renderPromptHead();
     } catch (error) {
       // The header title was switched to the target at click time;
-      // restore it to the session still on screen.
+      // restore it to the session still on screen.  A failed boot open
+      // must not leave a blank transcript behind the loader.
+      if (this.bootLoading) this.#renderTranscript();
       this.#renderHeader();
       this.#renderPromptHead();
       this.#toast(errorMessage(error), "error");
@@ -1225,6 +1276,7 @@ class OrionApp extends HTMLElement {
     const messages = this.#state.active?.messages || [];
     if (!messages.length) {
       transcript.replaceChildren(this.#emptyState);
+      if (this.#emptyState) this.#emptyState.hidden = false;
       return;
     }
     // The last assistant/status message is the latest response: only its

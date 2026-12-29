@@ -15,6 +15,7 @@ import threading
 import time
 import weakref
 from urllib.parse import urlencode, urlsplit
+from xml.sax.saxutils import escape
 
 from flask_sock import Sock
 from werkzeug.exceptions import HTTPException
@@ -917,7 +918,8 @@ def create_app(
             if request.headers.get("Sec-Fetch-Site", "").casefold() == "cross-site":
                 return jsonify(error="Cross-site requests are not allowed"), 403
         token = app.config.get("ACCESS_TOKEN")
-        if not token or request.blueprint == "static" or request.path.startswith("/static/"):
+        if (not token or request.blueprint == "static" or request.path.startswith("/static/")
+                or request.path == "/sitemap.xml"):
             return None
         supplied = request.headers.get("X-Termux-AI-Token", "")
         if supplied and hmac.compare_digest(str(supplied), str(token)):
@@ -945,9 +947,9 @@ def create_app(
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; "
             f"script-src 'self' 'nonce-{g.csp_nonce}'; "
-            "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
-            "font-src 'self' https://fonts.gstatic.com data:; "
-            "img-src 'self' data: blob:; connect-src 'self'; "
+            "style-src 'self' 'unsafe-inline' https:; "
+            "font-src 'self' data: https:; "
+            "img-src 'self' data: blob: https:; connect-src 'self'; "
             "media-src 'self' blob:; object-src 'none'; base-uri 'none'; "
             "frame-src 'self'; frame-ancestors 'none'; form-action 'self'"
         )
@@ -997,9 +999,32 @@ def create_app(
 
     @app.get("/sessions/<session_id>/")
     def saved_session_index(session_id: str):
-        """Serve a canonical saved-chat deep link, or 404 for an unknown id."""
-        app.config["SESSION_STORE"].get_session(session_id)
-        return render_template("index.html", version=VERSION, csp_nonce=g.csp_nonce)
+        """Serve a canonical saved-chat deep link, or 404 for an unknown id.
+
+        The session's title rides along as boot_title so the shell can
+        paint the session page (atom loading state) from first render,
+        before app.js boots, instead of flashing the new-chat empty state
+        and jumping into the session."""
+        record = app.config["SESSION_STORE"].get_session(session_id)
+        boot_title = str(record.get("title") or "").strip()
+        return render_template(
+            "index.html", version=VERSION, csp_nonce=g.csp_nonce, boot_title=boot_title,
+        )
+
+    @app.get("/sitemap.xml")
+    def sitemap_index():
+        """Serve sitemap.xml for crawlers; public app pages only."""
+        base = request.host_url.rstrip("/")
+        pages = ("/", "/expand", "/sessions")
+        entries = "".join(
+            f"<url><loc>{escape(base + path)}</loc></url>\n" for path in pages
+        )
+        document = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+            f"{entries}</urlset>\n"
+        )
+        return Response(document, mimetype="application/xml")
 
     @app.route("/auth", methods=["GET", "POST"])
     def auth():
@@ -1828,11 +1853,17 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--allow-remote",
         action="store_true",
-        help="Allow non-loopback binding with token authentication",
+        help="Deprecated and no longer required: non-loopback binding works without it",
     )
-    parser.add_argument(
+    token_group = parser.add_mutually_exclusive_group()
+    token_group.add_argument(
         "--token",
         help="Use this browser access token instead of ORION_WEB_TOKEN; include it in the launch URL",
+    )
+    token_group.add_argument(
+        "--no-token",
+        action="store_true",
+        help="Run with no browser access token, even for remote connections",
     )
     parser.add_argument(
         "--trust-proxy",
@@ -1843,14 +1874,17 @@ def main(argv: list[str] | None = None) -> None:
     if not 1 <= args.port <= 65535:
         parser.error("port must be between 1 and 65535")
     loopback = _is_loopback(args.host)
-    if not loopback and not args.allow_remote:
-        parser.error("non-loopback binding requires --allow-remote and token authentication")
-    cli_token = (args.token or "").strip()
-    env_token = os.environ.get("ORION_WEB_TOKEN", "").strip()
+    if args.no_token:
+        cli_token = env_token = ""
+    else:
+        cli_token = (args.token or "").strip()
+        env_token = os.environ.get("ORION_WEB_TOKEN", "").strip()
     custom_token = cli_token or env_token
     # A configured token also enables authentication on loopback. Environment
     # tokens stay secret; an explicit CLI token is included in the launch URL.
-    token = custom_token or (None if loopback else secrets.token_urlsafe(32))
+    token = None if args.no_token else (
+        custom_token or (None if loopback else secrets.token_urlsafe(32))
+    )
     app = create_app(
         access_token=token,
         loopback_only=loopback,
@@ -1863,10 +1897,16 @@ def main(argv: list[str] | None = None) -> None:
     if token and (cli_token or not custom_token):
         url += f"?{urlencode({'token': token})}"
     if not loopback:
-        print("Remote access is token-protected. Use HTTP only on a trusted network; "
-              "an SSH tunnel is recommended.")
+        if token:
+            print("Remote access is token-protected. Use HTTP only on a trusted network; "
+                  "an SSH tunnel is recommended.")
+        else:
+            print("WARNING: remote access without a token is unauthenticated; anyone who can "
+                  "reach this port can use the interface.")
     print()
     print(f"Orion browser interface: {url}", flush=True)
+    if args.no_token and os.environ.get("ORION_WEB_TOKEN", "").strip():
+        print("ORION_WEB_TOKEN ignored because --no-token was passed.")
     if env_token and not cli_token:
         print("Custom web token configured. Enter the ORION_WEB_TOKEN value on the sign-in page.")
     if token and not custom_token:

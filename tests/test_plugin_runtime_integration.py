@@ -7,7 +7,20 @@ functions at import time (before any fixture runs) and restores them for
 the real-path test, so the suite can no longer stay green while the
 actual ``bot.js`` start path is broken.
 
-The test skips (rather than fails) when:
+The main test starts the gateway with ``--no-engine``: the real node
+process, the real port, the real activation path and the real tool gate,
+but without the WhatsApp Web engine.  The engine cannot be a test
+requirement: it depends on a live WhatsApp link AND on the upstream
+whatsapp-web.js library being able to drive WhatsApp's current login
+page.  On 2026-12-28 the stored session was logged out (unlinked) and
+whatsapp-web.js 1.34.8 — the latest release — could not pair on the new
+``web.whatsapp.com/login/`` shell (it polls
+``window.require('WAWebSocketModel')`` which the new page never exposes),
+so a full-engine test would fail forever for reasons outside this
+repository.  The full engine path is still covered, opt-in, by
+``WP_ENGINE_E2E=1`` (see ``test_real_engine_path``).
+
+The tests skip (rather than fail) when:
 
 * ``node`` is not on PATH,
 * ``Termux-WP/bot.js`` is missing,
@@ -129,7 +142,8 @@ def test_real_plugin_activation_path(monkeypatch, tmp_path):
     """Exercise the real whatsapp start path end-to-end.
 
     No monkeypatched plugin_runtime.activate -- the real runtime runs and
-    really spawns ``node bot.js``.
+    really spawns ``node bot.js`` (with ``--no-engine`` so it does not
+    depend on a live WhatsApp link; see the module docstring).
     """
     from core.whatsapp_manager import whatsapp_manager
     from core.tools import TOOLS_DESCRIPTION
@@ -151,8 +165,10 @@ def test_real_plugin_activation_path(monkeypatch, tmp_path):
     assert not _port_open(), "port 3000 should be closed before we start"
 
     try:
-        # 3b. Start the REAL server.
-        ok, message = whatsapp_manager.start_server(timeout=120)
+        # 3b. Start the REAL server (engine off — the WhatsApp Web engine
+        # needs a live, linked session and is exercised by the opt-in
+        # engine test below).
+        ok, message = whatsapp_manager.start_server(timeout=120, engine=False)
         assert ok is True, f"start_server failed: {message}"
         assert whatsapp_manager.server_proc is not None
         assert whatsapp_manager.server_proc.pid is not None
@@ -191,6 +207,51 @@ def test_real_plugin_activation_path(monkeypatch, tmp_path):
     finally:
         # 3d. Tear down: stop the process WE started and assert the port
         # closes -- never leave an orphan node process behind.
+        whatsapp_manager.stop_server()
+        assert _wait_for(lambda: not _port_open(), time.monotonic() + 15), (
+            "port 3000 still open after stop_server -- possible orphan"
+        )
+
+
+@pytest.mark.skipif(
+    not os.environ.get("WP_ENGINE_E2E"),
+    reason=(
+        "Opt-in full-engine e2e: set WP_ENGINE_E2E=1 to also start the "
+        "WhatsApp Web engine for real. Needs a linked session (or an "
+        "upstream library that can pair on WhatsApp's current login page) — "
+        "see the module docstring."
+    ),
+)
+@needs_gateway_free
+@needs_node
+@needs_bot
+@needs_deps
+@needs_chromium
+def test_real_engine_path(monkeypatch, tmp_path):
+    """The full gateway WITH the WhatsApp Web engine (opt-in).
+
+    Covers what the ``--no-engine`` activation test cannot: ``bot.js``
+    initializes the real engine, the gateway survives the settle window
+    in a pairing or ready state, and ``/api/status`` reports a WhatsApp
+    state rather than ``ENGINE_DISABLED``.
+    """
+    from core.whatsapp_manager import whatsapp_manager
+
+    cfg = tmp_path / "config.json"
+    cfg.write_text("{}")
+    monkeypatch.setattr(paths, "CONFIG_FILE", str(cfg))
+
+    assert whatsapp_manager.server_proc is None
+    assert not _port_open(), "port 3000 should be closed before we start"
+    try:
+        ok, message = whatsapp_manager.start_server(timeout=180, settle=10)
+        assert ok is True, f"start_server failed: {message}"
+        assert whatsapp_manager.server_proc.poll() is None, (
+            "engine gateway exited after start_server returned ok"
+        )
+        state = whatsapp_manager.gateway_state().get("state")
+        assert state != "ENGINE_DISABLED", state
+    finally:
         whatsapp_manager.stop_server()
         assert _wait_for(lambda: not _port_open(), time.monotonic() + 15), (
             "port 3000 still open after stop_server -- possible orphan"

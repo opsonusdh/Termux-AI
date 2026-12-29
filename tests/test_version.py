@@ -3,7 +3,7 @@
 Three properties are pinned here:
 
 * there is exactly **one** place the version is written down
-  (``VERSION`` in ``core/__main__.py``), and it says 3.7.1;
+  (``VERSION`` in ``core/__main__.py``), and it says 3.8.0;
 * the startup banner shows that version next to the name — so the user
   can tell which build they are talking to;
 * the newest release heading in ``CHANGELOG.md`` is on the same
@@ -37,7 +37,7 @@ def test_the_version_constant_lives_in_the_entry_point():
     """``VERSION`` is defined in core/__main__.py — the entry point."""
     from core import __main__ as entry
 
-    assert entry.VERSION == "3.7.1"
+    assert entry.VERSION == "3.8.0"
 
 
 def test_the_version_is_a_plain_dotted_string():
@@ -71,7 +71,7 @@ def test_the_unreleased_section_is_still_there():
 # ── The banner ───────────────────────────────────────────────────────────────
 
 def test_the_startup_banner_reads_orion_over_termux_ai_version():
-    """The startup header reads: ▌ ORION, then ▌ Termux-AI v3.7.1."""
+    """The startup header reads: ▌ ORION, then ▌ Termux-AI v3.8.0."""
     from core import __main__ as entry
     from core import ui
 
@@ -94,7 +94,7 @@ def test_the_banner_without_a_version_still_works():
 
 
 def test_the_banner_does_not_double_the_v():
-    """``v3.7.1`` and ``3.7.1`` both render as ``v3.7.1``."""
+    """``v3.8.0`` and ``3.8.0`` both render as ``v3.8.0``."""
     from core import __main__ as entry
     from core import ui
 
@@ -119,7 +119,7 @@ def test_importing_the_entry_point_starts_nothing():
     )
 
     assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == "3.7.1"
+    assert result.stdout.strip() == "3.8.0"
     # Nothing was printed by the import itself — no banner, no chat loop.
     assert "Terminal AI ready" not in result.stdout
 

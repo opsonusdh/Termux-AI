@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess
 from types import SimpleNamespace
+import xml.etree.ElementTree as ET
 
 import pytest
 
@@ -1464,6 +1465,54 @@ def test_session_open_loading_state_contract(client):
     assert ".app-shell .session-open-loading .atom-orbit-a" in styles
 
 
+def test_boot_atom_paints_the_session_page_on_a_deep_link(client, app):
+    """A saved-chat deep link must render the session page from first paint:
+    the atom loading state (with the real session title) + loading header,
+    never the new-chat empty state that used to flash before the app
+    jumped into the session. app.js also paints the same atom pre-bootstrap
+    when the boot target is knowable client-side (resume hint)."""
+    created = client.post("/api/sessions", json={"mode": "chat"}).get_json()["session"]
+    session_id = created["id"]
+    patch = client.patch(f"/api/sessions/{session_id}", json={"title": "Boot atom chat"})
+    assert patch.status_code in (200, 204)
+
+    html = client.get(f"/sessions/{session_id}/").get_data(as_text=True)
+    assert 'data-boot-title="Boot atom chat"' in html
+    loading = html.split('id="session-open-loading"', 1)[1]
+    assert "hidden" not in loading[:80]
+    assert "Loading Boot atom chat…" in html
+    assert '<section class="empty-state" id="empty-state" hidden>' in html
+    assert "session-skeleton" not in html
+    assert 'class="sk-row' not in html
+
+    home = client.get("/").get_data(as_text=True)
+    assert '<section class="empty-state" id="empty-state">' in home
+    home_loading = home.split('id="session-open-loading"', 1)[1]
+    assert "hidden" in home_loading[:80]
+    assert "session-skeleton" not in home
+
+    app_js = client.get("/static/app.js").get_data(as_text=True)
+    for marker in (
+        "#beginBootSession(sessionId)",
+        "let bootTarget = deepLinkSession || null;",
+        "Boolean(bootTarget)",
+        "this.bootLoading = true;",
+        "this.#showSessionLoading(sessionId);",
+        "if (bootHint) this.#beginBootSession(bootHint);",
+        "this.dataset.bootTitle",
+    ):
+        assert marker in app_js, marker
+    assert "bootSkeleton" not in app_js
+    assert "session-skeleton" not in app_js
+    assert "quiet = false" in app_js.split("#newConversation(focus = true, updateHistory = false")[1][:40]
+
+    styles = client.get("/static/styles.css").get_data(as_text=True)
+    for marker in (".session-open-loading", ".session-loading-atom", ".session-loading-label"):
+        assert marker in styles, marker
+    assert ".session-skeleton" not in styles
+    assert "sk-pulse" not in styles
+
+
 def test_draft_commands_do_not_create_a_session_record(client, app):
     store = app.config["SESSION_STORE"]
     assert store.list_sessions() == []
@@ -1641,3 +1690,42 @@ def test_oversized_vision_image_uses_eye_or_reports_explicit_reason(app, monkeyp
     warning = wire[0]["content"][1]["text"]
     assert "image not sent" in warning
     assert "exceeds the 900000-byte inline limit" in warning
+
+
+def test_sitemap_xml_lists_public_pages_without_auth(tmp_path):
+    app = create_app(
+        {"TESTING": True},
+        session_store=SessionStore(str(tmp_path / "sitemap.sqlite3"), sessions_dir=str(tmp_path / "logs")),
+        runner=FakeRunner(),
+        access_token="test-access-token",
+    )
+    anonymous = app.test_client()
+    response = anonymous.get("/sitemap.xml")
+    assert response.status_code == 200
+    assert response.content_type.startswith("application/xml")
+    body = response.get_data(as_text=True)
+    assert body.startswith('<?xml version="1.0" encoding="UTF-8"?>')
+    root = ET.fromstring(response.get_data())
+    namespace = "{http://www.sitemaps.org/schemas/sitemap/0.9}"
+    locations = [loc.text for loc in root.findall(f"{namespace}url/{namespace}loc")]
+    assert locations == ["http://localhost/", "http://localhost/expand", "http://localhost/sessions"]
+    # The sitemap itself stays readable without the token while the app pages do not.
+    assert anonymous.get("/").status_code == 401
+    assert anonymous.get("/expand").status_code == 401
+
+
+def test_sitemap_xml_escapes_host_url(tmp_path):
+    app = create_app(
+        {"TESTING": True},
+        session_store=SessionStore(str(tmp_path / "sitemap-escape.sqlite3"), sessions_dir=str(tmp_path / "logs")),
+        runner=FakeRunner(),
+    )
+    client = app.test_client()
+    response = client.get(
+        "/sitemap.xml",
+        environ_overrides={"HTTP_HOST": "example.org:8443", "wsgi.url_scheme": "https"},
+    )
+    body = response.get_data(as_text=True)
+    assert "<loc>https://example.org:8443/</loc>" in body
+    assert "<loc>https://example.org:8443/expand</loc>" in body
+    ET.fromstring(response.get_data())

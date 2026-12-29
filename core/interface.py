@@ -228,11 +228,12 @@ def _autonomous_level_of(value) -> str:
 
 
 def _autonomous_next_level(current: str) -> str:
-    """Cycle off -> semi -> full -> off; full-trust is explicit-only."""
+    """Cycle off -> semi -> full -> plan -> off; full-trust is explicit-only."""
     return {
         "off": "semi",
         "semi": "full",
-        "full": "off",
+        "full": "plan",
+        "plan": "off",
         "full-trust": "off",
     }.get(current, "semi")
 
@@ -243,6 +244,7 @@ def _autonomous_config_value(level: str):
         "full-trust": "full-trust",
         "full": True,
         "semi": "semi",
+        "plan": "plan",
         "off": False,
     }[level]
 
@@ -258,6 +260,9 @@ def _autonomous_status_str(config: dict) -> str:
     if level == "semi":
         return ("SEMI-AUTONOMOUS (routine actions auto-approved; "
                 "confidential/credential operations stop and ask)")
+    if level == "plan":
+        return ("PLAN (read-only) — reads run freely; every mutation is "
+                "refused without asking")
     return "NON-AUTONOMOUS (permission layer active)"
 
 
@@ -290,6 +295,112 @@ def _handle_history_limit_command(command: str) -> bool:
     argument = command.strip().split(" ", 1)[1] if " " in command.strip() else ""
     _stored, message = input_handler.apply_history_limit_command(argument)
     print(ui.notice("ok", message))
+    return True
+
+
+def _handle_undo_command(command: str) -> bool:
+    """Handle /undo [list]; return whether it was consumed.
+
+    /undo restores the file changed by the last structured edit
+    (write_file / find_replace) to its pre-edit state.  /undo list shows
+    the recorded edits without changing anything.
+    """
+    word = str(command or "").strip().casefold()
+    if not (word == "/undo" or word.startswith("/undo ")):
+        return False
+    from core import edit_history
+    argument = command.strip().partition(" ")[2].strip().casefold()
+    if argument in ("list", "ls", "history"):
+        print(ui.notice("ok", edit_history.list_edits()))
+    elif argument:
+        print(ui.notice("warn", "Usage: /undo (restore last edit) or /undo list"))
+    else:
+        message = edit_history.undo()
+        kind = "warn" if message.startswith("[ERROR]") else "ok"
+        print(ui.notice(kind, message))
+    return True
+
+
+def _handle_usage_command(command: str) -> bool:
+    """Handle /usage [today|7d|30d|all]; return whether it was consumed."""
+    word = str(command or "").strip().casefold()
+    if not (word == "/usage" or word.startswith("/usage ")):
+        return False
+    from core.usage_ledger import usage_report
+    argument = command.strip().partition(" ")[2].strip().casefold()
+    if argument and argument not in ("today", "day", "7d", "week",
+                                     "30d", "month", "all"):
+        print(ui.notice("warn",
+                        "Usage: /usage [today|7d|30d|all]"))
+        return True
+    print(ui.notice("ok", usage_report(argument or "today")))
+    return True
+
+
+def _handle_cron_command(command: str) -> bool:
+    """Handle /cron [list|add|remove|clear]; return whether it was consumed.
+
+    Delegates to ``core/cron.py``, which wraps ``termux-job-scheduler``;
+    each job is a headless one-shot run whose output lands in
+    ``logs/cron/job_<id>.log``.
+    """
+    word = str(command or "").strip().casefold()
+    if not (word == "/cron" or word.startswith("/cron ")):
+        return False
+    from core import cron
+    argument = command.strip().partition(" ")[2].strip()
+    head, _sep, rest = argument.partition(" ")
+    head = head.casefold()
+    usage = ("Usage: /cron list | /cron add <job-id> <minutes> <prompt> | "
+             "/cron remove <job-id> | /cron clear")
+    try:
+        if not head or head in ("list", "ls", "status"):
+            print(ui.notice("ok", cron.list_jobs()))
+        elif head == "add" or head == "schedule":
+            parts = rest.split(" ", 2)
+            if len(parts) < 3:
+                print(ui.notice("warn", usage))
+            else:
+                print(ui.notice("ok",
+                                cron.add_job(parts[0], parts[1], parts[2])))
+        elif head in ("remove", "rm", "cancel", "delete"):
+            if not rest.strip():
+                print(ui.notice("warn", usage))
+            else:
+                print(ui.notice("ok", cron.remove_job(rest.strip())))
+        elif head in ("clear", "cancel-all", "cancelall"):
+            print(ui.notice("ok", cron.clear_all()))
+        else:
+            print(ui.notice("warn", usage))
+    except cron.CronError as exc:
+        print(ui.notice("warn", str(exc)))
+    return True
+
+
+def _handle_export_command(command: str) -> bool:
+    """Handle /export [sanitize] [path]; return whether it was consumed."""
+    word = str(command or "").strip().casefold()
+    if not (word == "/export" or word.startswith("/export ")):
+        return False
+    from core import session_export
+    argument = command.strip().partition(" ")[2].strip()
+    tokens = argument.split(" ")
+    sanitize = False
+    path_parts = []
+    for token in tokens:
+        if token.casefold() == "sanitize":
+            sanitize = True
+        elif token:
+            path_parts.append(token)
+    out_path = " ".join(path_parts) or None
+    try:
+        message = session_export.export_transcript(sanitize=sanitize,
+                                                   out_path=out_path)
+    except session_export.ExportError as exc:
+        print(ui.notice("warn", str(exc)))
+        return True
+    kind = "warn" if message.startswith("[ERROR]") else "ok"
+    print(ui.notice(kind, message))
     return True
 
 
@@ -1118,7 +1229,7 @@ def _plugin_state(plugin_name: str, info: dict | None = None) -> dict:
 
 
 def _run_plugin_setup(plugin_name: str) -> bool:
-    """Run the Google consent flow for a plugin.
+    """Run the account consent flow for a plugin (Google or GitHub).
 
     Prints the URL the user has to open, waits for the approval and stores the
     token.  Returns True when the account is connected afterwards.
@@ -1127,6 +1238,9 @@ def _run_plugin_setup(plugin_name: str) -> bool:
     service = service_getter(plugin_name) if callable(service_getter) else None
     if not service:
         return False
+
+    if service == "github":
+        return _run_github_setup(plugin_name)
 
     try:
         from core import google_oauth
@@ -1177,6 +1291,72 @@ def _run_plugin_setup(plugin_name: str) -> bool:
                 print(f"\n{GREEN}[✓] '{plugin_name}' is connected.{RESET}")
                 return True
             print(f"\n{RED}[✗] Google rejected that code: {detail}{RESET}")
+            print(f"{GRAY}Try again with '/plugin setup {plugin_name}'.{RESET}")
+            return False
+        print(f"\n{YELLOW}[!] The approval never arrived.{RESET}")
+        print(f"{GRAY}  Open the link on this device, or paste the redirect URL "
+              f"after approving on another device.{RESET}")
+        print(f"{GRAY}  Then run '/plugin setup {plugin_name}' again.{RESET}")
+        return False
+
+    if result.get("ok"):
+        account = result.get("account") or ""
+        print(f"\n{GREEN}[✓] '{plugin_name}' is connected"
+              + (f" as {account}" if account else "") + f".{RESET}")
+        return True
+
+    message = result.get("message") or "the setup did not finish"
+    print(f"\n{RED}[✗] '{plugin_name}' setup failed: {message}{RESET}")
+    print(f"{GRAY}You can try again with '/plugin setup {plugin_name}'.{RESET}")
+    return False
+
+
+def _run_github_setup(plugin_name: str) -> bool:
+    """Run the GitHub consent flow for the github plugin.
+
+    Mirrors the Google flow step for step: the interactive ``run_setup``
+    opens the browser, and when the approval never reaches the local
+    callback (the link was opened on another device) the redirect URL the
+    user pasted is still a valid code.
+    """
+    try:
+        from core import github_oauth
+    except Exception as exc:
+        print(f"{RED}[Plugins] The GitHub setup module is unavailable: {exc}{RESET}")
+        return False
+
+    result = github_oauth.run_setup()
+
+    if result.get("stage") == "need_client":
+        print(github_oauth.client_setup_instructions())
+        try:
+            client_id = input("\n  Client ID: ").strip()
+            client_secret = input("  Client secret (Enter to skip): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print(f"\n{YELLOW}Setup cancelled.{RESET}")
+            return False
+        if not client_id:
+            print(f"{YELLOW}No client id given — setup cancelled.{RESET}")
+            return False
+        print(f"{GRAY}  Saved the client credentials to config/github_oauth.json{RESET}")
+        result = github_oauth.run_setup(client_id=client_id,
+                                        client_secret=client_secret)
+
+    if result.get("stage") == "no_code":
+        pasted = ""
+        if sys.stdin.isatty():
+            try:
+                pasted = input(
+                    f"\n  {CYAN}Paste the redirect URL or the code "
+                    f"(Enter to skip):{RESET} ").strip()
+            except (EOFError, KeyboardInterrupt):
+                pasted = ""
+        if pasted:
+            ok, detail = github_oauth.complete_code_flow(pasted)
+            if ok:
+                print(f"\n{GREEN}[✓] '{plugin_name}' is connected.{RESET}")
+                return True
+            print(f"\n{RED}[✗] GitHub rejected that code: {detail}{RESET}")
             print(f"{GRAY}Try again with '/plugin setup {plugin_name}'.{RESET}")
             return False
         print(f"\n{YELLOW}[!] The approval never arrived.{RESET}")
@@ -1395,8 +1575,12 @@ def _handle_plugin_command(command: str) -> None:
             print(f"{GRAY}'{plugin_name}' has no account to disconnect.{RESET}")
             return
         try:
-            from core import google_oauth
-            google_oauth.revoke_token(service)
+            if service == "github":
+                from core import github_oauth
+                github_oauth.revoke_token()
+            else:
+                from core import google_oauth
+                google_oauth.revoke_token(service)
             print(f"{GREEN}[✓] '{plugin_name}' disconnected — the access was revoked.{RESET}")
             print(f"{GRAY}Run '/plugin setup {plugin_name}' to connect it again.{RESET}")
         except Exception as exc:
@@ -1442,8 +1626,10 @@ def _handle_plugin_command(command: str) -> None:
             info = plugin_manager.get_plugin_info(plugin_name) or {}
             state = _plugin_state(plugin_name, info)
             if state.get("requires_setup") and not state.get("authorized"):
+                what = "GitHub account" if state.get("service") == "github" \
+                    else "Google account"
                 print(f"{YELLOW}[!] '{plugin_name}' needs access to your "
-                      f"Google account — starting the permission request.{RESET}")
+                      f"{what} — starting the permission request.{RESET}")
                 _run_plugin_setup(plugin_name)
                 return
             tools = result.get("tools") or []
@@ -1683,6 +1869,28 @@ def _handle_mcp_command(command: str) -> None:
     if sub == "refresh":
         result = mm.refresh(rest[0] if rest else "")
         print(ui.notice("ok", result.get("message", "cache cleared")))
+        return
+
+    if sub in ("oauth", "login"):
+        if not rest:
+            print(f"{RED}Usage: /mcp oauth <server>{RESET}")
+            return
+        from core import mcp_oauth
+        cfg = mm.configs().get(rest[0])
+        if cfg is None:
+            print(f"{RED}Unknown server '{rest[0]}'.{RESET}")
+            return
+        if cfg.transport != "http":
+            print(f"{YELLOW}OAuth only applies to http servers; "
+                  f"'{rest[0]}' is {cfg.transport}.{RESET}")
+            return
+        print(ui.notice("info", f"Starting OAuth for '{rest[0]}' — "
+                                "authorize in the browser that opens."))
+        result = mcp_oauth.authorize(rest[0], cfg)
+        if result.get("ok"):
+            print(ui.notice("ok", result.get("message", "OAuth complete.")))
+        else:
+            print(f"{RED}{result.get('message', 'OAuth failed')}{RESET}")
         return
 
     print(f"{RED}Unknown subcommand: {sub}{RESET}")
@@ -2065,6 +2273,11 @@ def chat_loop():
             print(ui.notice("info", "AI Mode: SEMI-AUTONOMOUS (routine actions auto-approved; confidential/credential operations stop and ask)"))
             continue
 
+        if command_low in ("/autonomous plan", "autonomous plan", "/autonomous read", "autonomous read", "/autonomous read-only", "autonomous read-only", "/autonomous ro", "autonomous ro"):
+            config = _update_config(autonomous="plan")
+            print(ui.notice("info", "AI Mode: PLAN (read-only) — reads and inspection run freely; every mutation is refused without asking"))
+            continue
+
         if command_low in ("/autonomous off", "autonomous off", "/autonomous disable", "autonomous disable", "/autonomous 0", "/autonomous false"):
             config = _update_config(autonomous=False)
             print(ui.notice("info", "AI Mode: NON-AUTONOMOUS (Permission layer active)"))
@@ -2163,6 +2376,14 @@ def chat_loop():
         # ignored.  It now confirms, reports the current state, and proves
         # the plumbing works by sending one test notification.
         if _handle_history_limit_command(command):
+            continue
+        if _handle_undo_command(command):
+            continue
+        if _handle_usage_command(command):
+            continue
+        if _handle_cron_command(command):
+            continue
+        if _handle_export_command(command):
             continue
         if _handle_spill_retention_command(command):
             continue

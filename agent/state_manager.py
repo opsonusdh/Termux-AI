@@ -72,10 +72,17 @@ def _update_cursor_and_active_task(state, advance=False):
     state['active_task_id'] = active_task['id'] if active_task else None
 
 
-def initialize_project(name, goal):
+def initialize_project(name, goal, project_path=None):
+    # An optional project root: when it is set, the agent's project
+    # instruction pickup (core/project_instructions.py) reads the repo's
+    # AGENTS.md / CLAUDE.md from there.  Stored normalized or absent —
+    # never a relative path that would mean a different repo tomorrow.
+    if project_path:
+        project_path = os.path.abspath(os.path.expanduser(str(project_path)))
     state = {
         "project_name":   name,
         "goal":           goal,
+        "project_path":   project_path,
         "status":         "active",
         "subtasks":       [],
         "blockers":       [],

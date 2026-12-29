@@ -185,6 +185,10 @@ def test_html_live_is_an_opaque_sandbox_and_normal_html_stays_code():
     assert "connect-src 'none'" in csp
     assert "form-action 'none'" in csp
     assert "default-src 'none'" in csp
+    assert f"script-src 'nonce-{LIVE_NONCE_PLACEHOLDER}' https:" in csp
+    assert "style-src 'unsafe-inline' https:" in csp
+    assert "img-src data: blob: https:" in csp
+    assert "font-src data: https:" in csp
     assert "--primary" in document and "--secondary" in document
     assert "document.getElementById('go').textContent = 'Done'" in document
 
@@ -192,10 +196,39 @@ def test_html_live_is_an_opaque_sandbox_and_normal_html_stays_code():
 def test_raw_html_and_oversized_live_blocks_cannot_execute():
     raw = render_markdown_html("<img src=x onerror=alert(1)>")
     assert "<img" not in raw
-    oversized = render_markdown_html("```html-live\n" + ("x" * (64 * 1024 + 1)) + "\n```")
+    oversized = render_markdown_html("```html-live\n" + ("x" * (128 * 1024 + 1)) + "\n```")
     assert "<iframe" not in oversized
-    assert 'data-live-limit="64 KB"' in oversized
+    assert 'data-live-limit="128 KB"' in oversized
     assert '<code class="language-html-live">' in oversized
+
+
+def test_live_boundary_bytes_execute_and_one_more_byte_does_not():
+    # The fence's code payload carries a trailing newline, so MAX-1 content
+    # bytes plus that newline is the largest source that still executes.
+    import web.rendering as rendering
+
+    edge = render_markdown_html(
+        "```html-live\n" + ("x" * (rendering.MAX_LIVE_HTML_BYTES - 1)) + "\n```"
+    )
+    assert "<iframe" in edge
+    assert "data-live-limit" not in edge
+    over = render_markdown_html(
+        "```html-live\n" + ("x" * rendering.MAX_LIVE_HTML_BYTES) + "\n```"
+    )
+    assert "<iframe" not in over
+    assert 'data-live-limit="128 KB"' in over
+
+
+def test_parent_csp_allows_external_preview_subresources(app):
+    client = app.test_client()
+    csp = client.get("/").headers.get("Content-Security-Policy", "")
+    # The srcdoc preview inherits this CSP, so external styles, fonts,
+    # and images must be allowed here too. External scripts already pass
+    # via the nonce rich_text.js stamps onto every preview script tag.
+    assert "style-src 'self' 'unsafe-inline' https:" in csp
+    assert "font-src 'self' data: https:" in csp
+    assert "img-src 'self' data: blob: https:" in csp
+    assert "connect-src 'self'" in csp
 
 
 def test_terminal_keeps_html_live_as_a_boxed_code_block():
@@ -666,5 +699,7 @@ def test_frontend_contract_live_runs_and_per_session_send():
     assert "const askChanged = JSON.stringify(snapshotPrompts) !== JSON.stringify(previousPrompts);" in app_js
     assert "target.prompts = snapshotPrompts.map((prompt) => ({ ...prompt }));" in app_js
     assert "const bootRuns = payload.activity?.live?.runs || [];" in app_js
-    assert 'await this.#selectSession(latest.session_id, null, "replace");' in app_js
+    assert 'await this.#selectSession(bootTarget, null, "replace");' in app_js
+    assert "bootTarget = latest.session_id;" in app_js
+    assert "bootTarget = pendingReplySession;" in app_js
     assert "#dismissAsks(sessionId)" in app_js

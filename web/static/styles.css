@@ -339,9 +339,11 @@
 
   .empty-state { display: flex; min-height: 100%; align-items: center; justify-content: center; flex-direction: column; padding: 28px 0; text-align: center; }
   /* Session-open loading state: shown at click time while a saved
-     session's full history is still on the wire, so a long chat reads
-     as "loading" instead of a dead click. The orbit animation is the
-     same one the empty-state atom already uses. */
+     session's full history is still on the wire, and from first paint
+     on a saved-chat deep link or reply resume, so booting into a
+     session reads as "loading" instead of flashing the new-chat page
+     and jumping. The orbit animation is the same one the empty-state
+     atom already uses. */
   .session-open-loading { display: flex; min-height: 100%; align-items: center; justify-content: center; flex-direction: column; padding: 28px 0; text-align: center; }
   .session-open-loading[hidden] { display: none !important; }
   .session-open-loading .session-loading-atom { width: 76px; height: 76px; margin-bottom: 24px; }

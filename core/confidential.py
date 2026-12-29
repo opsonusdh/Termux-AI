@@ -393,6 +393,13 @@ _URL_IN_CONTEXT_RE = re.compile(
     re.IGNORECASE,
 )
 
+# PKCE's code_challenge is the *public* half of the pair (RFC 7636 §4.1-4.3):
+# it is sent in the authorize URL in plain sight and stored by the server.  A
+# value that immediately follows "code_challenge=" is therefore an address,
+# not a secret — redacting it breaks consent links that users copy out of the
+# transcript.  The secret verifier never travels in a URL and stays redacted.
+_PKCE_CHALLENGE_PREFIX_RE = re.compile(r"(?:^|[?&])code_challenge=$")
+
 _IDENTIFIER_PART_RE = re.compile(
     r"^(?:[a-z][a-z0-9]*(?:_[a-z0-9]+)*"
     r"|[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*"
@@ -550,6 +557,15 @@ def _is_address_not_secret(text: str, start: int, end: int, token: str) -> bool:
     flag-assigned paths, and absolute/relative filesystem paths with readable
     directory components.
     """
+    # The public PKCE code_challenge value in an authorize URL.  The
+    # gibberish matcher's run can start at the label itself (its character
+    # class swallows "="), so both shapes are recognised: the value alone
+    # preceded by "code_challenge=", and the whole "code_challenge=<value>"
+    # run as one token.
+    if (_PKCE_CHALLENGE_PREFIX_RE.search(text[max(0, start - 24):start])
+            or token.startswith("code_challenge=")):
+        return True
+
     # The path part of a loopback URL (ws://127.0.0.1:9222/devtools/…).
     lookback = text[max(0, start - 256):start]
     if _LOOPBACK_URL_PREFIX_RE.search(lookback[-64:]):

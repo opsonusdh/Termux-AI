@@ -54,6 +54,16 @@ DEFAULT_PLUGINS = {
         "setup_hint": ("Needs a Google OAuth client (application type: "
                        "Desktop app) — run '/plugin setup google_drive'."),
     },
+    "github": {
+        "enabled": False,
+        "description": ("GitHub repositories, issues, pull requests, "
+                        "discussions and notifications — clone, push, "
+                        "comment, co-author"),
+        "service": "github",
+        "setup_hint": ("Ships with a built-in OAuth app — run '/plugin setup "
+                       "github' and approve the link (a fine-grained PAT "
+                       "also works)."),
+    },
 }
 
 # Tool name -> plugin name mapping
@@ -98,6 +108,21 @@ TOOL_PLUGIN_MAP = {
     "delete_drive_file": "google_drive",
     "create_drive_folder": "google_drive",
     "share_drive_file": "google_drive",
+    # GitHub tools
+    "github_status": "github",
+    "github_list_repos": "github",
+    "github_clone": "github",
+    "github_pull": "github",
+    "github_push": "github",
+    "github_api": "github",
+    "github_store_pat": "github",
+    "github_issue_create": "github",
+    "github_issue_list": "github",
+    "github_comment": "github",
+    "github_pr_create": "github",
+    "github_notifications": "github",
+    "github_discussion_create": "github",
+    "github_graphql": "github",
 }
 
 # Tools that are advertised to the model no matter which plugins are on.
@@ -110,6 +135,14 @@ TOOL_PLUGIN_MAP = {
 # "manage_plugin happens to have no plugin mapping") means a future entry in
 # TOOL_PLUGIN_MAP cannot silently take the manager out of the tool context.
 ALWAYS_AVAILABLE_TOOLS = frozenset({"manage_plugin"})
+
+# Tools that need their plugin *enabled* but not its account connected.
+#
+# These are the tools that diagnose or establish the connection in the
+# first place: a status tool gated behind the connection could never
+# report a missing connection, and the PAT path would be unreachable
+# exactly when the connection error messages recommend using it.
+ENABLED_ONLY_TOOLS = frozenset({"github_status", "github_store_pat"})
 
 
 class PluginManager:
@@ -233,6 +266,9 @@ class PluginManager:
         if not service:
             return True
         try:
+            if service == "github":
+                from core import github_oauth
+                return bool(github_oauth.auth_status(service).get("authorized"))
             from core import google_oauth
             return bool(google_oauth.auth_status(service).get("authorized"))
         except Exception as exc:
@@ -263,12 +299,17 @@ class PluginManager:
             return state
 
         try:
-            from core import google_oauth
-            status = google_oauth.auth_status(service)
+            if service == "github":
+                from core import github_oauth
+                status = github_oauth.auth_status(service)
+            else:
+                from core import google_oauth
+                status = google_oauth.auth_status(service)
             state["authorized"] = bool(status.get("authorized"))
             state["account"] = status.get("account", "")
             state["client_configured"] = bool(status.get("client_configured"))
             state["scopes"] = status.get("scopes", [])
+            state["kind"] = status.get("kind", "")
         except Exception as exc:
             print(f"[Plugins] Could not read the setup state of "
                   f"'{plugin_name}': {exc}")
@@ -295,6 +336,8 @@ class PluginManager:
             return True  # Tools without a plugin are always allowed (core tools)
         if not self.is_enabled(plugin):
             return False
+        if tool_name in ENABLED_ONLY_TOOLS:
+            return True
         return self.is_authorized(plugin)
 
     def filter_tools_description(self, tools_desc: list) -> list:

@@ -16,7 +16,8 @@ from mistune.plugins.math import (
 )
 
 
-MAX_LIVE_HTML_BYTES = 64 * 1024
+MAX_LIVE_HTML_BYTES = 128 * 1024
+LIVE_LIMIT_LABEL = f"{MAX_LIVE_HTML_BYTES // 1024} KB"
 LIVE_NONCE_PLACEHOLDER = "__ORION_LIVE_CSP_NONCE__"
 
 _LIVE_TOKENS = """
@@ -117,9 +118,12 @@ _LIVE_BOOTSTRAP = """
 """
 
 _LIVE_CSP = (
+    # External subresources over HTTPS (CDN scripts, stylesheets, fonts,
+    # images) are deliberately allowed; scripted fetch()/XHR and form
+    # submission stay blocked, and the sandbox keeps the origin opaque.
     "default-src 'none'; "
-    f"script-src 'nonce-{LIVE_NONCE_PLACEHOLDER}'; "
-    "style-src 'unsafe-inline'; img-src data: blob:; font-src data:; "
+    f"script-src 'nonce-{LIVE_NONCE_PLACEHOLDER}' https:; "
+    "style-src 'unsafe-inline' https:; img-src data: blob: https:; font-src data: https:; "
     "connect-src 'none'; form-action 'none'; object-src 'none'; base-uri 'none'"
 )
 
@@ -147,7 +151,7 @@ class _OrionRenderer(mistune.HTMLRenderer):
         if len(code.encode("utf-8")) > MAX_LIVE_HTML_BYTES:
             # Oversized source remains visible but is never executed.
             return (
-                '<pre data-live-limit="64 KB"><code class="language-html-live">'
+                f'<pre data-live-limit="{LIVE_LIMIT_LABEL}"><code class="language-html-live">'
                 + escape(code)
                 + "</code></pre>"
             )
@@ -243,7 +247,7 @@ def _attribute_filter(tag: str, name: str, value: str) -> bool:
     if tag in {"th", "td"}:
         return name in {"align", "colspan", "rowspan"}
     if tag == "pre":
-        return name == "data-live-limit" and value == "64 KB"
+        return name == "data-live-limit" and value == LIVE_LIMIT_LABEL
     if tag == "figure" and name == "class":
         return value == "html-live"
     if tag == "figcaption" and name == "class":

@@ -210,7 +210,8 @@ def test_interface_full_trust_status_and_explicit_only_toggle():
     assert interface._autonomous_level_of(True) == "full"
     assert interface._autonomous_config_value("full-trust") == "full-trust"
     assert interface._autonomous_next_level("full-trust") == "off"
-    assert interface._autonomous_next_level("full") == "off"
+    # plan joined the toggle cycle (read-only mode); full-trust stays explicit-only
+    assert interface._autonomous_next_level("full") == "plan"
     assert interface._autonomous_status_str(
         {"autonomous": "full-trust"}
     ).startswith("FULL-TRUST")

@@ -507,6 +507,16 @@ class StreamableHTTPTransport:
             "Accept": "application/json, text/event-stream",
             **self.config.headers,
         }
+        # Stored OAuth tokens (the /mcp oauth flow) authenticate on top of
+        # the static headers; the static header wins on conflict.
+        if self.config.transport == "http":
+            try:
+                from mcp_oauth import bearer_header
+                bearer = bearer_header(self.config.name)
+                if bearer:
+                    headers = {**bearer, **headers}
+            except Exception:
+                pass
         if self._session_id:
             headers["Mcp-Session-Id"] = self._session_id
         if self._protocol_version:
@@ -553,6 +563,22 @@ class StreamableHTTPTransport:
                 detail = exc.read().decode("utf-8", errors="replace")[:300]
             except Exception:
                 pass
+            if exc.code == 401:
+                try:
+                    from mcp_oauth import _metadata_url_from_401
+                    resource = _metadata_url_from_401(dict(exc.headers))
+                except Exception:
+                    resource = None
+                hint = ""
+                if resource:
+                    hint = (" — the server wants OAuth; run "
+                            f"'/mcp oauth {self.config.name}' to authorize")
+                elif self.config.transport == "http":
+                    hint = (" — the server wants OAuth; run "
+                            f"'/mcp oauth {self.config.name}' to authorize "
+                            "(if it advertises OAuth)")
+                raise MCPError(f"HTTP {exc.code} from {self.config.url}: "
+                               f"{detail}{hint}")
             raise MCPError(f"HTTP {exc.code} from {self.config.url}: {detail}")
         except (urllib.error.URLError, OSError) as exc:
             raise MCPError(f"cannot reach {self.config.url}: {exc}")

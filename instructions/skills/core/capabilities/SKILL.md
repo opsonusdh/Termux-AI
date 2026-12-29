@@ -87,7 +87,7 @@ When unavailable:
 |---|---|---|
 | Full browser automation (Playwright, Puppeteer, Selenium) | ❌ Not available | `browse_web` / `browser` for rendered content (DOM → Markdown, opt-in `screenshot`, `find`/`search` actions) |
 | Desktop GUI automation | ❌ Not available | Termux API wrappers for device actions |
-| Cloud service connectors (AWS, GCP, Azure) | ❌ Not available | Direct HTTP via `http_request` |
+| Cloud service connectors (AWS, GCP, Azure) | ❌ Not available | Direct HTTP via `shell` (`python3` + `requests`/`urllib` one-liners), or `browse_web` for public pages |
 | Git credentials management | ❌ Not available | SSH keys in `~/.ssh/` |
 | Gmail / Calendar / Drive without OAuth consent | ❌ Not available | `manage_plugin(action="setup", plugin=...)` for the URL, or `/plugin setup <name>` |
 | System-level package management | ⚠️ Requires authorization | `pkg install` via `permissions.py` |

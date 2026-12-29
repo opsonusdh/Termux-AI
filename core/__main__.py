@@ -17,7 +17,7 @@ sys.dont_write_bytecode = True
 # effects — everything that starts something sits behind the ``__main__``
 # guard at the bottom — so another module can import it for the constant
 # without waking the chat loop.
-VERSION = "3.7.1"
+VERSION = "3.8.0"
 
 _CORE = Path(__file__).resolve().parent
 _ROOT = _CORE.parent
@@ -67,8 +67,82 @@ def ensure_termux_property() -> None:
 # The runtime owns the gateway now (core/plugin_runtime.py), and the
 # pairing code is only ever rendered on request ('/plugin setup whatsapp').
 
+def _run_headless(prompt, continue_session, agent) -> int:
+    """One-shot headless mode — see core/headless.py for the contract."""
+    from headless import run_one_shot
+    return run_one_shot(
+        prompt,
+        continue_session=continue_session,
+        agent=agent,
+    )
+
+
+def _parse_argv(argv):
+    """Parse the headless flags; anything else keeps the interactive loop.
+
+    Supported:
+      -p, --prompt <text>   one-shot prompt (also read from stdin when
+                            stdin is piped and -p is absent)
+      --continue            continue the active conversation instead of
+                            starting a fresh one
+      --agent               one direct-agent turn instead of a chat turn
+
+    Unknown flags never break the interactive start — they are echoed as
+    a warning and ignored, because the interactive loop has never taken
+    arguments and old habits must not crash.
+    """
+    args = {
+        "prompt": None,
+        "continue": False,
+        "agent": False,
+        "unknown": [],
+    }
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in ("-p", "--prompt"):
+            if i + 1 < len(argv):
+                i += 1
+                args["prompt"] = argv[i]
+            else:
+                args["unknown"].append(arg)
+        elif arg == "--continue":
+            args["continue"] = True
+        elif arg == "--agent":
+            args["agent"] = True
+        else:
+            args["unknown"].append(arg)
+        i += 1
+    return args
+
+
 if __name__ == "__main__":
     ensure_termux_property()
+
+    argv = sys.argv[1:]
+    args = _parse_argv(argv)
+
+    if args["unknown"]:
+        print(
+            f"NOTE: unrecognized argument(s): {' '.join(args['unknown'])} — ignored.",
+            file=sys.stderr,
+        )
+
+    # A piped stdin with no -p is a prompt too — `echo "hi" | python core`
+    # and `python core --continue < task.txt` behave like -p with the pipe
+    # as the prompt.  A tty stdin means the user wants the chat loop.
+    prompt = args["prompt"]
+    if prompt is None and not sys.stdin.isatty():
+        piped = sys.stdin.read().strip()
+        if piped:
+            prompt = piped
+
+    if prompt is not None:
+        sys.exit(_run_headless(
+            prompt,
+            continue_session=args["continue"],
+            agent=args["agent"],
+        ))
 
     from interface import chat_loop
     chat_loop()

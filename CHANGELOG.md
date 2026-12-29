@@ -5,6 +5,33 @@ All notable changes to Termux-AI will be documented in this file.
 ---
 ## [Unreleased]
 
+## [3.8.0] - 2026-12-30
+
+### Added
+
+- **Headless one-shot mode** (`core/headless.py`, `core/__main__.py`): `python core -p "prompt"` answers one prompt and exits; `--continue` keeps the active session, `--agent` runs one direct-agent turn, and piped stdin counts as a prompt. Exit codes 0/1/2/130. `TERMUX_AI_HEADLESS=1` makes the permission gate fail closed instead of blocking on an unanswerable y/n — the scriptable primitive cron, CI and shell pipelines build on.
+- **AGENTS.md / CLAUDE.md pickup** (`core/project_instructions.py`, `core/llm_client.py`): when the agent works inside an external repository, an `AGENTS.md` or `CLAUDE.md` at that repo root is appended to the system prompt, matching Claude Code / OpenCode / Codex / Gemini CLI conventions.
+- **`/undo`** (`core/edit_history.py`, `core/interface.py`, `web/commands.py`): every structured `write_file` / `find_replace` records the file's exact pre-edit bytes first; `/undo` restores the last edit, `/undo list` shows the ledger. Created files are tombstoned (undo removes them again), restores pass the permission gate, and the window rolls at 100 edits.
+- **User-defined delegate profiles** (`core/delegate_profiles.py`): Markdown presets in `config/delegate_profiles/*.md` set the intelligence tier, tools and system prompt for `delegate_subtask`; explicit call arguments still win over the profile.
+- **`/usage`** (`core/usage_ledger.py`): per-day token ledger by mode and model — measured where the provider reports usage, estimated for streamed turns — with `/usage today|7d|30d|all` reports.
+- **Plan (read-only) permission mode** (`core/permissions.py`, `core/write_detect.py`, `/autonomous plan`): reads run, every mutation is refused — including shell redirects the command-word gate cannot see (`>`, `>>`, `tee`, `dd of=`).
+- **MCP OAuth** (`core/mcp_oauth.py`, `/mcp oauth`): OAuth 2.0 authorization (authorization-code + PKCE, dynamic client registration where offered) for remote MCP http servers, with token refresh.
+- **Lifecycle hooks** (`core/hooks.py`, `config/hooks.json`): user shell commands run around every tool call — `pre_tool_use` can veto (exit 2, stdout is the deny reason), `post_tool_use` observes the redacted result. Hooks get one JSON payload on stdin, time out fail-open, and a missing or malformed config means no hooks.
+- **`/cron`** (`core/cron.py`): schedules headless one-shot runs through `termux-job-scheduler` — `/cron add <job-id> <minutes> <prompt>` (15-minute Android floor), `/cron list|remove|clear`. Prompts travel via their own file so nothing is shell-interpolated; output lands in `logs/cron/job_<id>.log`.
+- **`/export`** (`core/session_export.py`): writes the active conversation to a Markdown file (default `workspace/exports/session_<ts>.md`); `/export sanitize` runs every message through the credential redactor first, and existing files are never overwritten.
+- **`/sitemap.xml` in the web interface** (`web/server.py`): a sitemap at `/sitemap.xml` lists the public app pages (`/`, `/expand`, `/sessions`) as absolute URLs built from the request host, served as `application/xml`; it is readable without the browser access token so crawlers can fetch it, while every linked page keeps its normal token gate.
+- **GitHub plugin** (`core/github_oauth.py`, `core/github_api.py`): a `github` plugin beside the Google plugins with three login paths — OAuth web flow (PKCE + loopback callback, with a paste-the-redirect fallback), device flow, or a stored fine-grained PAT (`github_store_pat`). Tools: `github_status`, `github_list_repos`, `github_clone`, `github_pull`, `github_push`, `github_api` (generic REST) plus the collaboration set — `github_issue_create`, `github_issue_list` (pull requests hidden unless `include_prs`), `github_comment` (issues and pull requests share one thread per number), `github_pr_create` (push the branch, then open the PR), `github_notifications` (list + mark read) and `github_discussion_create` (GraphQL — the REST API can only read discussions), with `github_graphql` as the generic escape hatch. Every push carries the configured `Co-authored-by` trailer (default `Orion <orion@users.noreply.github.com>`; an empty `co_author_email` disables it). The OAuth app ships with Termux-AI itself (client id/secret embedded in `core/github_oauth.py`, the same public-native-client model as the GitHub CLI), so a fresh install connects with zero registration; `config/github_oauth.json` (0600, gitignored) and `GITHUB_CLIENT_ID`/`GITHUB_CLIENT_SECRET` env vars override the built-in app, and the built-in secret is only ever paired with the built-in id. Tokens live in `data/github_tokens/` (0600) with silent refresh; stored secrets and all GitHub token shapes (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`) are registered with the credential redactor.
+
+### Fixed
+
+- **`test_real_plugin_activation_path` is green again** (`tests/test_plugin_runtime_integration.py`): the real-plugin activation test had been failing consistently (the spawned `node bot.js` gateway's websocket refused connections); it now passes in the current environment.
+- **Capabilities skill no longer names a phantom tool** (`instructions/skills/core/capabilities/SKILL.md`): the HTTP row now routes through `shell` (`python3` + `requests`/`urllib` one-liners) or `browse_web` instead of the nonexistent `http_request`.
+
+### Changed
+
+- **Web launch flags are independent** (`web/server.py`): non-loopback binding no longer requires `--allow-remote` (the flag is accepted for compatibility and does nothing), `--host`, `--allow-remote`, `--trust-proxy`, `--token` and `--no-token` can each be passed or omitted separately, and `--token` / `--no-token` are mutually exclusive. `--no-token` runs with no browser access token even on a remote connection (terminal prints an unauthenticated warning); it also overrides `ORION_WEB_TOKEN`.
+- **Live previews can load CDN and external resources** (`web/rendering.py`, `web/server.py`, `core/WEB_PROMPT.md`): the `html-live` sandbox now allows external scripts, stylesheets, fonts, and images over HTTPS — in both its own CSP and the page CSP that `srcdoc` inherits — while scripted fetch()/XHR, form submission, and the opaque-origin isolation stay blocked; the execution limit is raised from 64 KB to 128 KB, and `WEB_PROMPT.md` now tells the model CDN libraries are available and that the live preview can display topic-related images.
+
 ## [3.7.1] - 2026-12-25
 
 ## Added

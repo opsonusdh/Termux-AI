@@ -112,6 +112,31 @@ def test_leaves_placeholders_alone():
     assert "your-api-key-here" in out
 
 
+def test_pkce_code_challenge_in_consent_url_survives():
+    """The public half of PKCE must not be scrubbed from consent links.
+
+    The code_challenge travels in the authorize URL in plain sight (RFC
+    7636); redacting it hands the user a broken link to click.  Only the
+    code_verifier is secret, and that never appears in a URL.
+    """
+    challenge = "YQGbvXbSJYITLoIxlag2ow9fZ0kQ3nR5uWm8xP2aB7cD"
+    url = ("https://github.com/login/oauth/authorize?client_id=Ov23liIDGnDsVNZ2f4xM"
+           "&response_type=code&scope=repo+workflow+read%3Auser"
+           "&redirect_uri=http%3A%2F%2F127.0.0.1%3A52467%2Foauth%2Fcallback"
+           f"&code_challenge={challenge}&code_challenge_method=S256"
+           "&state=YQGbvXbSJYITLoIxlag2ow")
+    assert confidential.redact_credentials(url) == url
+
+
+def test_code_verifier_and_client_secret_stay_redacted():
+    blob = "a9F3k2Lp8QwZ6mN4xV7bC1dR5tG0yHjU9iO2eS4fA"
+    out = confidential.redact_credentials("code_verifier=" + blob)
+    assert blob not in out
+    out = confidential.redact_credentials(
+        "https://x/callback?client_secret=" + blob)
+    assert blob not in out
+
+
 def test_redacts_nested_without_double_redaction():
     # A provider key that is also an assignment value — redacted once.
     text = 'OPENAI_API_KEY="sk-proj-abcdefghijklmnopqrstuvwxyz1234567890"'

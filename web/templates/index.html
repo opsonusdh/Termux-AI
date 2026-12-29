@@ -52,7 +52,7 @@
     <symbol id="i-collapse" viewBox="0 0 24 24"><path d="M3 8h5V3M3 3l6 6M21 16h-5v5m5 0-6-6"/></symbol>
   </svg>
 
-  <orion-app class="app-shell" id="app">
+  <orion-app class="app-shell" id="app" data-boot-title="{{ boot_title or '' }}">
     <button type="button" class="sidebar-backdrop" id="sidebar-backdrop" aria-label="Close chats" tabindex="-1" hidden></button>
     <aside class="sidebar" id="sidebar" aria-label="Chat sessions">
       <div class="brand-row">
@@ -159,11 +159,12 @@
 
       <section class="conversation-scroll" id="conversation-scroll" aria-label="Conversation">
         <!-- Opening a saved session swaps the transcript for this loading
-             state at click time (the moving atom, same CSS as the
-             empty-state atom) so the click is visibly registered while
-             the full history is still in flight; #renderTranscript
-             replaces it in one move when the payload lands. -->
-        <div class="session-open-loading" id="session-open-loading" role="status" aria-label="Loading conversation" hidden>
+             state (the moving atom, same CSS as the empty-state atom): at
+             click time, and from first paint on a saved-chat deep link
+             (boot_title) so the new-chat page never flashes before the
+             app jumps into the session; #renderTranscript replaces it in
+             one move when the payload lands. -->
+        <div class="session-open-loading" id="session-open-loading" role="status" aria-label="Loading conversation"{% if not boot_title %} hidden{% endif %}>
           <div class="atom-logo session-loading-atom" aria-hidden="true">
             <span class="atom">
               <span class="atom-core"></span>
@@ -172,10 +173,10 @@
               <span class="atom-orbit atom-orbit-c"></span>
             </span>
           </div>
-          <p class="session-loading-label" id="session-loading-label">Loading conversation…</p>
+          <p class="session-loading-label" id="session-loading-label">Loading{% if boot_title %} {{ boot_title }}{% endif %}…</p>
         </div>
         <chat-transcript id="transcript" class="transcript" role="log" aria-live="polite" aria-relevant="additions text">
-          <section class="empty-state" id="empty-state">
+          <section class="empty-state" id="empty-state"{% if boot_title %} hidden{% endif %}>
             <div class="atom-logo empty-atom" id="empty-atom" aria-hidden="true">
               <span class="atom">
                 <span class="atom-core"></span>

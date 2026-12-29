@@ -346,7 +346,8 @@ def test_ask_ai_uses_chat_threshold_from_config(monkeypatch):
     captured = {}
 
     def _capture(prompt, history, voice, system_content, model_slots,
-                 on_delta=None, should_cancel=None, failure_threshold=None):
+                 on_delta=None, should_cancel=None, failure_threshold=None,
+                 usage_mode=None, **kwargs):
         captured["failure_threshold"] = failure_threshold
         captured["model_slots"] = model_slots
         return "captured"
@@ -367,7 +368,8 @@ def test_ask_agent_uses_agent_threshold_from_config(monkeypatch):
     captured = {}
 
     def _capture(prompt, history, voice, system_content, model_slots,
-                 on_delta=None, should_cancel=None, failure_threshold=None):
+                 on_delta=None, should_cancel=None, failure_threshold=None,
+                 usage_mode=None, **kwargs):
         captured["failure_threshold"] = failure_threshold
         captured["model_slots"] = model_slots
         return "captured"
@@ -389,7 +391,8 @@ def test_ask_threshold_changes_with_config(monkeypatch):
     captured = {}
 
     def _capture(prompt, history, voice, system_content, model_slots,
-                 on_delta=None, should_cancel=None, failure_threshold=None):
+                 on_delta=None, should_cancel=None, failure_threshold=None,
+                 usage_mode=None, **kwargs):
         captured["failure_threshold"] = failure_threshold
         return "captured"
 

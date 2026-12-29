@@ -11,7 +11,7 @@ SLASH_COMMANDS = (
     {"name": "agent", "usage": "/agent [auto|task]", "description": "Enter agent mode, optionally with a task.", "aliases": []},
     {"name": "normal", "usage": "/normal", "description": "Return to ordinary conversation.", "aliases": ["chat"]},
     {"name": "session", "usage": "/session [list|new|resume|save|delete|draft]", "description": "Manage the shared session library.", "aliases": []},
-    {"name": "autonomous", "usage": "/autonomous [on|off|semi|full|full-trust|status|toggle]", "description": "Change permission mode; full/full-trust disables all checks and output redaction.", "aliases": []},
+    {"name": "autonomous", "usage": "/autonomous [on|off|semi|plan|full|full-trust|status|toggle]", "description": "Change permission mode; plan = read-only (reads run, every mutation refused); full/full-trust disables all checks and output redaction.", "aliases": []},
     {"name": "changethreshold", "usage": "/changethreshold [agent|chat <value>|status]", "description": "Set how many consecutive identical API errors a model tolerates before switching, per mode.", "aliases": []},
     {"name": "speak", "usage": "/speak [true|false|toggle|status]", "description": "Control spoken replies through the shared speech engine.", "aliases": []},
     {"name": "autolisten", "usage": "/autolisten [true|false|toggle|status]", "description": "Control the continuous listen-and-send loop.", "aliases": []},
@@ -24,7 +24,11 @@ SLASH_COMMANDS = (
     {"name": "expand", "usage": "/expand", "description": "Expand reasoning and working details.", "aliases": ["e", "details on", "view expanded"]},
     {"name": "collapse", "usage": "/collapse", "description": "Collapse reasoning and working details.", "aliases": ["c", "details off", "view collapsed"]},
     {"name": "plugin", "usage": "/plugin [list|status|setup|finish|enable|disable|disconnect]", "description": "Inspect or manage optional integrations.", "aliases": []},
-    {"name": "mcp", "usage": "/mcp [list|status|tools|add|remove|enable|disable|connect|disconnect|refresh]", "description": "Inspect or manage Model Context Protocol servers.", "aliases": []},
+    {"name": "undo", "usage": "/undo [list]", "description": "Restore the file changed by the last structured edit; /undo list shows the recorded edits.", "aliases": []},
+    {"name": "usage", "usage": "/usage [today|7d|30d|all]", "description": "Report token usage by mode and model (measured where the provider reports it, estimated for streamed turns).", "aliases": []},
+    {"name": "mcp", "usage": "/mcp [list|status|tools|add|remove|enable|disable|connect|disconnect|refresh|oauth]", "description": "Inspect or manage Model Context Protocol servers; oauth starts the OAuth flow for an http server.", "aliases": []},
+    {"name": "cron", "usage": "/cron [list|add <id> <minutes> <prompt>|remove <id>|clear]", "description": "Schedule a headless one-shot run (python core -p) through termux-job-scheduler; output lands in logs/cron/job_<id>.log.", "aliases": []},
+    {"name": "export", "usage": "/export [sanitize] [path]", "description": "Write the active conversation to a Markdown file (default under workspace/exports/); sanitize redacts credential-shaped values first.", "aliases": []},
     {"name": "help", "usage": "/help", "description": "Show the available slash commands.", "aliases": ["commands"]},
 )
 

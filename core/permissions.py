@@ -79,12 +79,14 @@ DISABLE_AUTONOMOUS_FILE = os.path.join(TEMP_ROOT, "disable_autonomous")
 
 
 def normalize_autonomous_level(value) -> str:
-    """Normalize a config value to full-trust/full/semi/off.
+    """Normalize a config value to full-trust/full/semi/plan/off.
 
     Booleans keep their historical meaning.  ``full-trust`` is deliberately
     string-only: legacy ``true`` and ``on`` must retain their credential-
     refusing behavior instead of becoming more permissive after an upgrade.
     Unknown strings stay off so a typo cannot silently grant autonomy.
+    ``plan`` (aliases: read, read-only, readonly, ro) is the read-only
+    permission profile: reads run, every mutation is refused.
     """
     if isinstance(value, str):
         word = value.strip().lower().replace("_", "-")
@@ -92,6 +94,8 @@ def normalize_autonomous_level(value) -> str:
             return "full-trust"
         if word in ("semi", "half", "ask"):
             return "semi"
+        if word in ("plan", "read", "read-only", "readonly", "ro"):
+            return "plan"
         if word in ("true", "on", "yes", "1", "full"):
             return "full"
         return "off"
@@ -115,11 +119,25 @@ def is_autonomous() -> bool:
 
     True for full-trust, full and semi — every routine check is bypassed in
     all three.  Semi asks about credentials, legacy full refuses them, and
-    full-trust performs no credential check at all.
+    full-trust performs no credential check at all.  ``plan`` is NOT
+    autonomous: it is a restricted profile where the gate is more
+    aggressive, not less.
 
     The scratch-directory override flag wins over the config setting.
     """
-    return autonomous_level() != "off"
+    return autonomous_level() in ("full-trust", "full", "semi")
+
+
+def is_plan_mode() -> bool:
+    """True when the read-only ``plan`` profile is selected.
+
+    Plan mode is the opposite of autonomy: reads run freely, and every
+    mutation — shell command with side effects, file write, credential
+    access — is refused without asking, so an unattended planning run can
+    never change anything.  Claude Code and OpenCode call this
+    "plan mode"; this is the permission-profile form of it.
+    """
+    return autonomous_level() == "plan"
 
 
 def is_autonomous_semi() -> bool:
@@ -156,6 +174,14 @@ def permission_snapshot() -> str:
             "gate and credential output redaction are fully disabled. Model-"
             "generated commands, file operations and tool outputs are not "
             "checked, approved, refused or redacted by the runtime."
+        )
+    if is_plan_mode():
+        return (
+            "[PERMISSIONS] Plan mode (read-only) is ON — reads, searches and "
+            "inspection run freely; every mutation (shell command with side "
+            "effects, file write, find_replace, credential access) is "
+            "refused without asking. Plan and research only; switch the "
+            "mode ('/autonomous semi') before making changes."
         )
     if is_autonomous():
         if is_autonomous_semi():
@@ -1423,6 +1449,20 @@ def _ask_permission(requests: List[Tuple[str, str]]) -> Tuple[bool, str]:
     *requests* is a list of ``(what, why)`` pairs.  The answer applies to all
     of them, exactly like the shell gate it was extracted from.
     """
+    # Headless mode (``python core -p ...``) has no terminal and no user
+    # behind it: a gated action must fail closed instead of blocking the
+    # process on a y/n nobody will ever answer.  Denied is reversible —
+    # the same request re-run interactively can be approved by hand.
+    if os.environ.get("TERMUX_AI_HEADLESS"):
+        print("\n[PERMISSION] Denied in headless mode — "
+              "no interactive approval is possible. Requested:")
+        for segment, reason in requests:
+            print(f"  {segment}")
+            print(f"  Reason: {reason}")
+        print("  Re-run the request in an interactive session to approve "
+              "it by hand.")
+        return False, "Denied: headless run — no interactive approval"
+
     prompter = get_prompter()
     if prompter is not None:
         plain = [(_strip_ansi(what), _strip_ansi(why)) for what, why in requests]
@@ -1551,6 +1591,20 @@ def validate_command(cmd: str) -> Tuple[bool, str]:
     if is_full_trust():
         return True, "Full-trust mode active (permission gate disabled)"
 
+    # Plan mode imports its write detection lazily so the gate module stays
+    # importable without core/write_detect.py next to it.
+    global _shell_writes_files, _shell_write_target
+    try:
+        if "_shell_writes_files" not in globals():
+            from write_detect import (
+                _shell_writes_files as _swf,
+                _shell_write_target as _swt,
+            )
+            _shell_writes_files, _shell_write_target = _swf, _swt
+    except ImportError:
+        _shell_writes_files = lambda cmd: False
+        _shell_write_target = lambda cmd: "a file"
+
     segments = _split_shell_chain(cmd)
 
     # The api.keys secrets file is gated in every mode.  The reference is
@@ -1628,7 +1682,29 @@ def validate_command(cmd: str) -> Tuple[bool, str]:
             requests.append((segment, reason))
 
     if not requests:
+        # Plan mode also refuses a shell redirection onto a real file even
+        # when every command word looked read-only ("echo hi > file.txt"):
+        # the word list cannot see the redirect, the file system can.
+        if is_plan_mode() and _shell_writes_files(cmd):
+            return False, (
+                "blocked in plan (read-only) mode — the command writes to "
+                f"{_shell_write_target(cmd)}. Reads run freely; mutations "
+                "need a mode with writes enabled ('/autonomous semi' or "
+                "'/autonomous off')."
+            )
         return True, "OK"
+
+    # Plan mode fails closed: everything the interactive gate would ask
+    # about is a side effect or a sensitive access, and a read-only run
+    # refuses it instead of blocking on a question.  Pure reads (the
+    # `not requests` case above) pass without a prompt.
+    if is_plan_mode():
+        listed = "; ".join(what for what, _ in requests[:3])
+        return False, (
+            f"blocked in plan (read-only) mode — {listed}. Reads run "
+            f"freely; mutations need a mode with writes enabled "
+            f"('/autonomous semi' or '/autonomous off')."
+        )
 
     return _ask_permission(requests)
 
@@ -1668,6 +1744,12 @@ def request_content_permission(operation: str, path: str,
     """
     if is_full_trust():
         return True, "Full-trust mode active (permission gate disabled)"
+    if is_plan_mode():
+        return False, (
+            "[PERMISSION DENIED] blocked in plan (read-only) mode — "
+            "writing or editing files is not allowed. Reads run freely; "
+            "switch the mode ('/autonomous semi') to make changes."
+        )
     if not content or not confidential.references_credential_path(content):
         return True, "OK"
     if not _is_code_file(path):
@@ -1709,6 +1791,18 @@ def request_file_permission(operation: str, path: str) -> Tuple[bool, str]:
     """
     if is_full_trust():
         return True, "Full-trust mode active (permission gate disabled)"
+
+    # Plan mode: reads pass, mutations are refused before anything else —
+    # before the confidential-file branch, so even a read of a credential
+    # (which plan mode allows for inspection) never turns into a write.
+    if is_plan_mode() and operation != "read":
+        p = _expand_path(path)
+        rel = os.path.relpath(p, AI_ROOT)
+        return False, (
+            f"[PERMISSION DENIED] '{rel}' blocked in plan (read-only) mode — "
+            f"writing or editing files is not allowed. Reads run freely; "
+            f"switch the mode ('/autonomous semi') to make changes."
+        )
 
     p = _expand_path(path)
     rel = os.path.relpath(p, AI_ROOT)

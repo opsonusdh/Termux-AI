@@ -47,6 +47,15 @@ def test_unlabelled_key_material_is_still_redacted(blob):
     assert confidential.redact_credentials(blob) == "[REDACTED:key material]"
 
 
+def test_pkce_consent_url_is_not_redacted():
+    """A GitHub OAuth consent URL must survive verbatim — users click it."""
+    challenge = "Zk9xV2rTm8Nj5Hd3Lp0Qw7eR4yU1iO9aS6bC2fG8hJ0k"
+    url = ("https://github.com/login/oauth/authorize?client_id=Iv1.testclient"
+           f"&redirect_uri=http%3A%2F%2F127.0.0.1%3A52467%2Foauth%2Fcallback"
+           f"&code_challenge={challenge}&code_challenge_method=S256")
+    assert confidential.redact_credentials(url) == url
+
+
 def test_remote_devtools_websocket_still_redacted():
     url = "ws://10.0.0.5:9222/devtools/browser/9e8f7a6b-5c4d-3e2f-1a0b-9c8d7e6f5a4b"
     assert "[REDACTED:key material]" in confidential.redact_credentials(url)

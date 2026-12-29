@@ -285,17 +285,20 @@ class TestInterfaceHelpers:
         assert off.startswith("NON-AUTONOMOUS")
         assert "ask" in semi.lower()
 
-    def test_toggle_cycles_through_the_three_levels(self):
+    def test_toggle_cycles_through_the_four_levels(self):
         from core import interface
         cycle = (interface._autonomous_next_level("off"),
                  interface._autonomous_next_level("semi"),
-                 interface._autonomous_next_level("full"))
-        assert cycle == ("semi", "full", "off")
+                 interface._autonomous_next_level("full"),
+                 interface._autonomous_next_level("plan"))
+        assert cycle == ("semi", "full", "plan", "off")
+        # full-trust never comes from the toggle; it is explicit-only
+        assert interface._autonomous_next_level("full-trust") == "off"
         # and the config values round-trip back to the same levels
         from core.interface import (_autonomous_config_value,
                                     _autonomous_level_of,
                                     _autonomous_next_level)
-        for start in ("off", "semi", "full"):
+        for start in ("off", "semi", "full", "plan"):
             nxt = _autonomous_next_level(start)
             assert _autonomous_level_of(_autonomous_config_value(nxt)) == nxt
 

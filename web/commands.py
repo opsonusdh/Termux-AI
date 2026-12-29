@@ -68,12 +68,21 @@ def _mcp_command(argument: str) -> dict:
         return {"message": core_tools.manage_mcp(
             action=action, server=rest[0] if rest else "",
         )}
+    if action in {"oauth", "login"}:
+        from core import mcp_oauth
+        from core import mcp_client
+        mm = mcp_client.mcp_manager
+        cfg = mm.configs().get(rest[0] if rest else "")
+        if cfg is None:
+            return {"message": f"Unknown server '{rest[0] if rest else ''}'."}
+        result = mcp_oauth.authorize(rest[0] if rest else "", cfg)
+        return {"message": result.get("message", "OAuth failed")}
     if action in {"remove", "rm"}:
         return {"message": core_tools.manage_mcp(
             action="remove", server=rest[0] if rest else "",
         )}
     if action != "add" or len(rest) < 2:
-        raise ValueError("Usage: /mcp <list|status|tools|add|remove|enable|disable|connect|disconnect|refresh>")
+        raise ValueError("Usage: /mcp <list|status|tools|add|remove|enable|disable|connect|disconnect|refresh|oauth>")
     server, transport = rest[0], rest[1].casefold()
     values = rest[2:]
     description = ""
@@ -137,6 +146,57 @@ def execute_command(store, session_id: str | None, raw_command: str) -> dict:
         from core import input_handler
         stored, message = input_handler.apply_history_limit_command(argument)
         return {"message": message, "config": stored}
+    if name == "undo":
+        from core import edit_history
+        arg = argument.casefold()
+        if arg in ("list", "ls", "history"):
+            return {"message": edit_history.list_edits()}
+        if arg:
+            return {"message": "Usage: /undo (restore last edit) or /undo list"}
+        return {"message": edit_history.undo()}
+    if name == "usage":
+        from core.usage_ledger import usage_report
+        arg = argument.casefold()
+        if arg and arg not in ("today", "day", "7d", "week",
+                               "30d", "month", "all"):
+            return {"message": "Usage: /usage [today|7d|30d|all]"}
+        return {"message": usage_report(arg or "today")}
+    if name == "cron":
+        from core import cron
+        head, _sep, rest = argument.partition(" ")
+        head = head.casefold()
+        usage = ("Usage: /cron list | /cron add <job-id> <minutes> <prompt> | "
+                 "/cron remove <job-id> | /cron clear")
+        if not head or head in ("list", "ls", "status"):
+            return {"message": cron.list_jobs()}
+        if head in ("add", "schedule"):
+            parts = rest.split(" ", 2)
+            if len(parts) < 3:
+                raise ValueError(usage)
+            return {"message": cron.add_job(parts[0], parts[1], parts[2])}
+        if head in ("remove", "rm", "cancel", "delete"):
+            if not rest.strip():
+                raise ValueError(usage)
+            return {"message": cron.remove_job(rest.strip())}
+        if head in ("clear", "cancel-all", "cancelall"):
+            return {"message": cron.clear_all()}
+        raise ValueError(usage)
+    if name == "export":
+        from core import session_export
+        tokens = [token for token in argument.split(" ") if token]
+        sanitize = False
+        path_parts = []
+        for token in tokens:
+            if token.casefold() == "sanitize":
+                sanitize = True
+            else:
+                path_parts.append(token)
+        out_path = " ".join(path_parts) or None
+        try:
+            return {"message": session_export.export_transcript(
+                sanitize=sanitize, out_path=out_path)}
+        except session_export.ExportError as exc:
+            raise ValueError(str(exc))
     if name == "spill":
         stored, message = app_config.configure_spill_retention(argument)
         return {"message": message, "config": stored}
@@ -150,20 +210,23 @@ def execute_command(store, session_id: str | None, raw_command: str) -> dict:
             "on": "full", "enable": "full", "1": "full", "true": "full",
             "full": "full-trust", "trust": "full-trust",
             "half": "semi", "ask": "semi",
+            "plan": "plan", "read": "plan", "read-only": "plan", "ro": "plan",
             "disable": "off", "0": "off", "false": "off",
         }
         word = aliases.get(word, word)
         if word == "toggle":
             word = {
                 "off": "semi", "semi": "full",
-                "full": "off", "full-trust": "off",
+                "full": "plan", "plan": "off",
+                "full-trust": "off",
             }[level]
         values = {
             "off": False, "semi": "semi",
+            "plan": "plan",
             "full": True, "full-trust": "full-trust",
         }
         if word not in values:
-            raise ValueError("Use on, off, semi, full, status, or toggle")
+            raise ValueError("Use on, off, semi, plan, full, status, or toggle")
         stored = app_config.save_config(autonomous=values[word])
         return {"message": f"Permission mode is now {word}.", "config": stored}
     if name == "changethreshold":

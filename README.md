@@ -2,7 +2,7 @@
 
 A modular, self-correcting autonomous AI agent for Termux. Orion runs entirely on-device, uses free cloud LLM APIs for inference, and exposes a terminal chat loop with tool use, persistent memory, voice I/O and a full agentic execution layer.
 
-**Version: 3.7.0.** The [changelog](CHANGELOG.md) covers the shared browser interface, live previews, attachments, isolated task lists, readable session replay, speech replay, refreshed model routing and reliability fixes.
+**Version: 3.8.0.** The [changelog](CHANGELOG.md) covers headless one-shot mode (`python core -p`), scheduled `/cron` jobs, the built-in GitHub plugin, MCP OAuth, `/undo`, `/usage` and `/export`, read-only plan mode, lifecycle hooks and delegate profiles — on top of the existing browser interface, live previews and voice I/O.
 
 ## Star History
 
@@ -89,6 +89,25 @@ YOU > /normal                # return to ordinary chat (/chat also works)
 
 Direct agent mode keeps its own conversation history and adds engineering-specific instructions for inspection, implementation and verification. `/agent auto` is the project-task runner: tasks are initialized in normal chat with `initialize_project` and `add_subtask`, and persist across restarts.
 
+When the agent works inside an external repository, an `AGENTS.md` or `CLAUDE.md` at that repo's root is picked up and appended to the system prompt (same convention as Claude Code, OpenCode, Codex and the rest).
+
+### Headless one-shot
+
+```bash
+python core -p "summarize the changelog"        # one fresh turn, then exit
+echo "task" | python core                       # piped stdin is a prompt too
+python core --continue -p "and now the tests?"  # continue the active session
+python core -p "fix the failing test" --agent   # one direct-agent turn
+```
+
+Exit codes: `0` answered, `1` the model call failed, `2` no prompt, `130` interrupted. A headless run sets `TERMUX_AI_HEADLESS=1`, so the permission gate refuses gated actions instead of waiting on a prompt nobody can answer. This is the primitive scripts, CI and `/cron` jobs build on.
+
+### Automation hooks and schedules
+
+`config/hooks.json` runs your shell commands around every tool call — `pre_tool_use` can veto a call (exit 2, stdout becomes the deny reason the model sees), `post_tool_use` observes results. The hook gets one JSON object (`event`, `tool`, `args`, and `result` for post hooks) on stdin.
+
+`/cron add <job-id> <minutes> <prompt>` schedules the same headless one-shot through `termux-job-scheduler` (Android's JobScheduler does the waking; 15-minute minimum, survives reboots with `--persisted`). Output lands in `logs/cron/job_<id>.log`. `/cron list`, `/cron remove <id>` and `/cron clear` manage jobs.
+
 ### Browser interface
 
 Run the Flask interface alongside or instead of the terminal UI:
@@ -110,13 +129,13 @@ Open the printed loopback URL (normally `http://127.0.0.1:5000/`). The browser U
 - **Attachments:** On the host device, select existing files by absolute path without copying them. Remote browsers upload to private temporary storage under the shared `/uploadcap` limit. Images use a vision-capable model or the cloud vision describer (Moondream); oversized-image fallback is reported explicitly.
 - **Live previews and motion:** `html-live` fences become sandboxed, network-isolated previews with adaptive height and fullscreen. The responsive composer, drawers, dialogs, toasts, and slash menu have reduced-motion fallbacks.
 
-The server binds to loopback by default. To reach it from another device on a trusted network, use `python -m web --host 0.0.0.0 --allow-remote`; the terminal prints a random token-protected launch URL. To choose the token yourself and include it in that URL, run:
+The server binds to loopback by default. To reach it from another device on a trusted network, use `python -m web --host 0.0.0.0`; the terminal prints a random token-protected launch URL. To choose the token yourself and include it in that URL, run:
 
 ```bash
-python -m web --host 0.0.0.0 --allow-remote --token 1234abcd
+python -m web --host 0.0.0.0 --token 1234abcd
 ```
 
-Token precedence is `--token` > `ORION_WEB_TOKEN` > the default behavior (a random token for remote binding, no token on loopback). A non-empty `ORION_WEB_TOKEN` also enables authentication on loopback. Environment-configured tokens are never printed or added to the launch URL: open the printed URL and enter the configured token on the authentication page. Prefer the environment variable to keep a custom token out of shell history and the printed URL. Add `--trust-proxy` only behind a controlled reverse proxy that strips and rewrites forwarding headers. This is a lightweight local interface, not a public deployment server—an SSH tunnel is recommended for remote access.
+Every flag is independent: `--host`, `--allow-remote`, `--trust-proxy`, `--token` and `--no-token` can be passed or omitted separately, and non-loopback binding no longer requires `--allow-remote` (the flag is accepted for compatibility and does nothing). Token precedence is `--token` > `ORION_WEB_TOKEN` > the default behavior (a random token for remote binding, no token on loopback). A non-empty `ORION_WEB_TOKEN` also enables authentication on loopback; pass `--no-token` to run with no token at all — even on a remote connection, which is unauthenticated and warned about in the terminal (`--token` and `--no-token` cannot be combined). Environment-configured tokens are never printed or added to the launch URL: open the printed URL and enter the configured token on the authentication page. Prefer the environment variable to keep a custom token out of shell history and the printed URL. Add `--trust-proxy` only behind a controlled reverse proxy that strips and rewrites forwarding headers. This is a lightweight local interface, not a public deployment server—an SSH tunnel is recommended for remote access.
 
 Saved chats have canonical `/sessions/<id>/` links, `/sessions` opens the session library, and `/` starts an unsaved draft. Permission requests and questions wait in a per-chat FIFO; only the chat you are viewing displays its next prompt.
 
@@ -126,7 +145,7 @@ Saved chats have canonical `/sessions/<id>/` links, `/sessions` opens the sessio
 |---|---|
 | `/session list · save · resume <id> · new · delete <id> · draft` | Manage saved conversations; `new` starts a clean context |
 | `/notify true · false · toggle · status` | Push a notification when the AI waits for you |
-| `/autonomous on · off · semi · full · status` | Control the permission gate; `full` selects full-trust |
+| `/autonomous on · off · semi · plan · full · full-trust · status · toggle` | Control the permission gate; `plan` is read-only (reads run, every mutation refused), `full` selects full-trust |
 | `/uploadcap <size> · status` (or `/cap`) | Set or inspect the per-file remote-upload limit; `0` disables uploads |
 | `/changethreshold <agent\|chat> <value> · status` | Set or inspect how many consecutive identical API errors a mode tolerates before switching models (chat 2, agent 10) |
 | `/histcap <number> · status` (or `/hcap`) | Set or inspect how many entries the CLI history keeps; `0` keeps everything |
@@ -142,7 +161,11 @@ Saved chats have canonical `/sessions/<id>/` links, `/sessions` opens the sessio
 | `start voice` / `stop voice` | Legacy switch: auto-listen + speak together |
 | `/expand` / `/collapse` (or `Ctrl+O`) | Toggle full tool/reasoning detail |
 | `/plugin list · status · enable · disable · setup · disconnect` | Manage plugins |
-| `/mcp list · status · tools · add · remove · enable · disable · connect · disconnect · refresh` | Manage MCP servers |
+| `/mcp list · status · tools · add · remove · enable · disable · connect · disconnect · refresh · oauth` | Manage MCP servers; `oauth` starts the OAuth flow for a remote http server |
+| `/undo [list]` | Restore the file changed by the last structured edit (`/undo list` shows recorded edits) |
+| `/usage today · 7d · 30d · all` | Token report by mode and model |
+| `/cron list · add <id> <minutes> <prompt> · remove <id> · clear` | Schedule headless one-shot runs through `termux-job-scheduler` |
+| `/export [sanitize] [path]` | Write the active conversation to a Markdown file; `sanitize` redacts credential-shaped values first |
 | `/help` / `/commands` | Show the in-app command list |
 
 `/autonomous full` (also `/autonomous full-trust`) selects **full-trust**: shell commands skip `permissions.py`, direct file gates approve without scanning, and credential output redaction is disabled. `/autonomous on` keeps the legacy full-autonomous behavior, which still refuses confidential files. The ordinary toggle cycles only through off, semi, and legacy full; full-trust must be selected explicitly. Use it only when you trust every model-generated command and tool result.
@@ -203,7 +226,7 @@ Then: `/plugin setup whatsapp` (pairs this device), `/plugin enable whatsapp`. A
 
 ### Plugins
 
-`/plugin list` shows every plugin. `whatsapp` pairs on the device; the Google plugins (`gmail`, `google_calendar`, `google_drive`) need a one-time OAuth client — `/plugin setup gmail` prints the full walkthrough and the approval link.
+`/plugin list` shows every plugin. `whatsapp` pairs on the device; the Google plugins (`gmail`, `google_calendar`, `google_drive`) need a one-time OAuth client — `/plugin setup gmail` prints the full walkthrough and the approval link. `github` needs no registration at all — Termux-AI ships with its own OAuth app, so `/plugin setup github` just opens the approval link in the browser; approve it and Orion clones, pulls and pushes with a `Co-authored-by: Orion` trailer on every commit — and works the repos as a co-author: raises and lists issues, comments on issues and pull requests, opens pull requests, starts discussions and reads your notifications (generic REST and GraphQL calls are there for everything else). A fine-grained PAT can be stored instead (`github_store_pat`), your own OAuth app can override the built-in one via `config/github_oauth.json` or `GITHUB_CLIENT_ID`/`GITHUB_CLIENT_SECRET`, and device flow covers browsers on other devices once it is enabled on the app.
 
 ### Notifications
 
@@ -261,7 +284,7 @@ Prefer `/setvoice` for speech settings: it validates model and voice selections 
 - **Provider-native reasoning** — chat, direct agents and delegated workers share centralized high-effort reasoning settings; a route that exhausts its reasoning budget falls back instead of looping or silently weakening the next attempt.
 - **Decision model chain** — `make_decision` and wake-word relevance use free decision models for native yes/no, choice and scale questions, with measured probabilities where the provider supplies them.
 - **Direct agent mode** — persistent engineering conversations with a dedicated prompt, plus the legacy Supervisor → Worker → Critic project runner under `/agent auto`.
-- **Tool use** — shell with per-stage and chain-wide timeouts, file editing, web browsing, image generation, device sensors, camera, WhatsApp, Google plugins and MCP servers.
+- **Tool use** — shell with per-stage and chain-wide timeouts, file editing, web browsing, image generation, device sensors, camera, WhatsApp, Google plugins, GitHub and MCP servers.
 - **Permission gate** — shell commands and confidential files are checked in ordinary, semi, and legacy full modes; explicit full-trust disables those checks and credential output redaction.
 - **Browser interface** — Flask + native Web Components, shared JSON sessions, Python-sanitized Markdown, streamed responses and audio, authenticated WebSocket updates, attachments, sandboxed live previews, notifications, and separate reasoning/working traces; no frontend build step.
 - **Terminal rendering** — Markdown, syntax highlighting, tables, links and common LaTeX math rendered as Unicode; code and currency stay literal, and untrusted terminal control characters are neutralized.

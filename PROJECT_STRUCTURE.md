@@ -53,6 +53,26 @@ Termux-AI/
 │   ├── vision.py               ← Cloud vision (Moondream): describe_image/detect,
 │   │                            multi-key rotation, OCR_MODEL_SLOTS in models.py
 │   ├── tool_pipeline.py        ← Shared tool-call vocabulary (error kinds, call signature)
+│   ├── headless.py             ← One-shot mode: `python core -p "prompt" [--continue]`
+│   │                             [--agent]; exit codes 0/1/2/130, headless fails closed
+│   ├── project_instructions.py ← AGENTS.md / CLAUDE.md pickup for agent work in
+│   │                             external repos (system-prompt block)
+│   ├── edit_history.py         ← Pre-edit checkpoint store behind /undo
+│   │                             (data/edit_history/, rolling 100-edit window)
+│   ├── delegate_profiles.py    ← User-defined delegate_subtask presets in
+│   │                             config/delegate_profiles/*.md
+│   ├── usage_ledger.py         ← Per-day token ledger behind /usage
+│   │                             (data/usage_ledger.json)
+│   ├── write_detect.py         ← Shell redirect write detection for plan
+│   │                             (read-only) mode
+│   ├── hooks.py                ← User shell hooks around every tool call
+│   │                             (config/hooks.json: pre_tool_use can veto,
+│   │                             post_tool_use observes)
+│   ├── cron.py                 ← Scheduled headless runs over termux-job-scheduler
+│   │                             (data/cron/, /cron [list|add|remove|clear])
+│   ├── session_export.py       ← /export: active conversation → Markdown,
+│   │                             optional credential redaction
+│   ├── mcp_oauth.py            ← OAuth 2.0 authorization for remote MCP http servers
 │   ├── session_memory/         ← Session save/resume artifacts
 │   │   ├── README.md
 │   │   ├── integration.py
@@ -65,6 +85,10 @@ Termux-AI/
 │   ├── google_oauth.py         ← Google OAuth 2.0: client creds, device + loopback
 │   │                            consent flow, token storage/refresh, setup flow
 │   ├── google_api.py           ← Gmail / Calendar / Drive REST clients
+│   ├── github_oauth.py         ← GitHub OAuth: built-in client + overrides,
+│   │                            web + device flow, PATs, co-author trailer
+│   ├── github_api.py           ← GitHub REST + GraphQL client: clone/pull/push,
+│   │                             issues/PRs/comments, notifications, discussions
 │   └── whatsapp_manager.py     ← WhatsApp bridge integration manager
 │
 ├── web/                        ← Browser interface (python -m web)
@@ -126,6 +150,8 @@ Termux-AI/
 │   ├── capability_registry.json← Registry for executable sub-AI capabilities
 │   ├── config.json             ← Runtime settings (STT path, TTS toggles, notify)
 │   ├── google_oauth.json       ← Google OAuth client id + secret  (gitignored)
+│   ├── github_oauth.json       ← Optional override of the built-in GitHub
+│   │                            OAuth client                          (gitignored)
 │   └── whatsapp_filters.json   ← Contact/group filtering rules for WhatsApp
 │
 ├── data/                       ← Persistent state and schemas
@@ -133,6 +159,8 @@ Termux-AI/
 │   ├── context_session.json    ← Context boundary: where the active chat starts
 │   ├── google_pending_auth.json← In-flight PKCE verifier              (gitignored)
 │   ├── google_tokens/          ← Per-service OAuth access+refresh tokens (gitignored)
+│   ├── github_pending_auth.json← In-flight GitHub loopback state   (gitignored)
+│   ├── github_tokens/          ← GitHub OAuth + PAT tokens           (gitignored)
 │   ├── sessions/               ← Saved session artifacts
 │   ├── spill/                  ← Oversized tool results written to disk (gitignored)
 │   ├── tmp/                    ← Private temporary uploads and browser speech assets

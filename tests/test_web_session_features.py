@@ -327,6 +327,64 @@ def test_loopback_fallback_remains_unauthenticated(monkeypatch, capsys):
     assert "?token=" not in output
 
 
+def test_remote_binding_without_allow_remote_is_independent(monkeypatch, capsys):
+    captured, output = _capture_main(
+        monkeypatch, capsys, ["--host", "0.0.0.0"], None,
+    )
+    assert captured["access_token"] == "generated-token"
+    assert captured["loopback_only"] is False
+    assert "?token=generated-token" in output
+    assert "Token: generated-token" in output
+    assert "token-protected" in output
+
+
+def test_no_token_disables_auth_even_remotely(monkeypatch, capsys):
+    captured, output = _capture_main(
+        monkeypatch, capsys, ["--host", "0.0.0.0", "--no-token"], None,
+    )
+    assert captured["access_token"] is None
+    assert "?token=" not in output
+    assert "Token:" not in output
+    assert "token-protected" not in output
+    assert "unauthenticated" in output
+
+
+def test_no_token_overrides_environment_token(monkeypatch, capsys):
+    captured, output = _capture_main(
+        monkeypatch, capsys, ["--host", "127.0.0.1", "--no-token"], "env-secret",
+    )
+    assert captured["access_token"] is None
+    assert captured["loopback_only"] is True
+    assert "env-secret" not in output
+    assert "ORION_WEB_TOKEN ignored" in output
+    assert "Custom web token configured" not in output
+
+
+def test_token_and_no_token_are_mutually_exclusive(monkeypatch, capsys):
+    import pytest
+    with pytest.raises(SystemExit) as excinfo:
+        _capture_main(
+            monkeypatch, capsys, ["--host", "0.0.0.0", "--token", "abc", "--no-token"], None,
+        )
+    assert excinfo.value.code == 2
+    assert "--no-token" in capsys.readouterr().err
+
+
+def test_flags_combine_independently(monkeypatch, capsys):
+    captured, output = _capture_main(
+        monkeypatch, capsys,
+        ["--host", "0.0.0.0", "--allow-remote", "--trust-proxy", "--token", "1234abcd"],
+        "environment-secret",
+    )
+    assert captured["access_token"] == "1234abcd"
+    assert captured["trust_proxy"] is True
+    assert "?token=1234abcd" in output
+    captured, output = _capture_main(monkeypatch, capsys, ["--host", "127.0.0.1"], None)
+    assert captured["access_token"] is None
+    assert "Token:" not in output
+    assert "?token=" not in output
+
+
 def test_stale_answers_are_rejected_and_scoped_to_their_session():
     from web.server import WebPrompter
 

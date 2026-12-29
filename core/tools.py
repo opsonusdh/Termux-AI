@@ -54,6 +54,8 @@ from core import shell_runner
 from core import html_markdown
 from core import google_api
 from core import google_oauth
+from core import github_oauth
+from core import github_api as github_api_module
 from core import runtime_log
 from core import display_state
 from core import app_config
@@ -1605,6 +1607,233 @@ TOOLS_DESCRIPTION = [
     {
         "type": "function",
         "function": {
+            "name": "github_status",
+            "description": "Report the GitHub plugin's connection state — whether an OAuth client or PAT is stored, the connected login, scopes and token expiry.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "github_list_repos",
+            "description": "List repositories the connected GitHub account has access to, newest first.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "page":     {"type": "integer", "description": "Page number, starting at 1. Default 1.", "default": 1},
+                    "per_page": {"type": "integer", "description": "Results per page, max 100. Default 30.", "default": 30},
+                    "sort":     {"type": "string", "enum": ["created", "updated", "pushed", "full_name"], "description": "Sort order. Default 'updated'.", "default": "updated"},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "github_clone",
+            "description": "Clone a GitHub repository into workspace/github/<repo>. The clone URL is stored clean — no token lands in .git/config.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "source": {"type": "string", "description": "A GitHub reference: 'owner/repo' or a https://github.com/owner/repo URL."},
+                    "dest":   {"type": "string", "description": "Optional destination directory. Defaults to workspace/github/<repo>."},
+                },
+                "required": ["source"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "github_pull",
+            "description": "Pull the latest changes of the current branch in a cloned GitHub repository.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "repo_dir": {"type": "string", "description": "Path to the cloned repository directory."},
+                },
+                "required": ["repo_dir"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "github_push",
+            "description": "Commit changed files and push them to GitHub. Every commit carries the 'Co-authored-by: Orion' trailer configured in config/github_oauth.json — unless author_email makes Orion the commit author, in which case the trailer is skipped.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "repo_dir": {"type": "string", "description": "Path to the cloned repository directory."},
+                    "message":  {"type": "string", "description": "The commit message."},
+                    "branch":   {"type": "string", "description": "Optional branch to push to."},
+                    "add_all":  {"type": "boolean", "description": "Stage all changes before committing. Default true.", "default": True},
+                    "push":     {"type": "boolean", "description": "Push after committing. Default true.", "default": True},
+                    "author_name": {"type": "string", "description": "Optional commit author name override."},
+                    "author_email": {"type": "string", "description": "Optional commit author email override. A GitHub noreply address credits that account as the author (the contributors graph counts commit authors only); the committer stays the machine's git identity."},
+                },
+                "required": ["repo_dir", "message"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "github_api",
+            "description": "Make an authenticated GitHub REST API call. Allowed methods: GET, POST, PATCH, PUT. The path must start with '/', e.g. '/repos/owner/repo/issues'. DELETE is deliberately not allowed.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "method":  {"type": "string", "enum": ["GET", "POST", "PATCH", "PUT"], "description": "HTTP method. Default 'GET'.", "default": "GET"},
+                    "path":    {"type": "string", "description": "API path starting with '/', e.g. '/repos/owner/repo/issues'."},
+                    "params":  {"type": "object", "description": "Query parameters as key/value pairs."},
+                    "body":    {"type": "object", "description": "JSON request body."},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "github_store_pat",
+            "description": "Store a fine-grained GitHub Personal Access Token as the connection — the no-OAuth-app alternative. Ask the user to create it (Contents read+write on the chosen repos) and paste only the token value.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "token": {"type": "string", "description": "The PAT value (starts with 'github_pat_' for fine-grained tokens)."},
+                },
+                "required": ["token"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "github_issue_create",
+            "description": "Raise a new issue in a GitHub repository as the connected account.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "owner_repo": {"type": "string", "description": "The repository: 'owner/repo' or a https://github.com/owner/repo URL."},
+                    "title":      {"type": "string", "description": "The issue title."},
+                    "body":       {"type": "string", "description": "Issue body in Markdown. Optional.", "default": ""},
+                    "labels":     {"type": "array", "items": {"type": "string"}, "description": "Label names to attach. Optional."},
+                },
+                "required": ["owner_repo", "title"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "github_issue_list",
+            "description": "List a repository's issues, newest first. Pull requests share the issue tracker but are hidden unless include_prs is true.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "owner_repo":  {"type": "string", "description": "The repository: 'owner/repo' or a https://github.com/owner/repo URL."},
+                    "state":       {"type": "string", "enum": ["open", "closed", "all"], "description": "Issue state. Default 'open'.", "default": "open"},
+                    "limit":       {"type": "integer", "description": "How many to fetch, 1-50. Default 10.", "default": 10},
+                    "labels":      {"type": "array", "items": {"type": "string"}, "description": "Only issues carrying these label names. Optional."},
+                    "include_prs": {"type": "boolean", "description": "Also show pull requests. Default false.", "default": False},
+                },
+                "required": ["owner_repo"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "github_comment",
+            "description": "Post a comment on an issue or pull request conversation — the reply tool for both, since GitHub keeps one thread per issue/PR number.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "owner_repo": {"type": "string", "description": "The repository: 'owner/repo' or a https://github.com/owner/repo URL."},
+                    "number":     {"type": "integer", "description": "The issue or pull request number."},
+                    "body":       {"type": "string", "description": "The comment text in Markdown."},
+                },
+                "required": ["owner_repo", "number", "body"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "github_pr_create",
+            "description": "Open a pull request. Push the branch with github_push first, then open the PR from head (the branch with the changes) into base (the target branch).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "owner_repo": {"type": "string", "description": "The repository: 'owner/repo' or a https://github.com/owner/repo URL."},
+                    "title":      {"type": "string", "description": "The pull request title."},
+                    "head":       {"type": "string", "description": "Branch with the changes ('user:branch' when it lives on a fork)."},
+                    "base":       {"type": "string", "description": "Branch to merge into, e.g. 'main'."},
+                    "body":       {"type": "string", "description": "Description in Markdown. Optional.", "default": ""},
+                    "draft":      {"type": "boolean", "description": "Open as a draft. Default false.", "default": False},
+                },
+                "required": ["owner_repo", "title", "head", "base"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "github_notifications",
+            "description": "List the connected account's GitHub notifications, newest first, and optionally mark the listed threads as read.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "limit":         {"type": "integer", "description": "How many to fetch, 1-50. Default 10.", "default": 10},
+                    "mark_read":     {"type": "boolean", "description": "Mark the listed threads as read after showing them. Default false.", "default": False},
+                    "all":           {"type": "boolean", "description": "Include already-read notifications. Default false.", "default": False},
+                    "participating": {"type": "boolean", "description": "Only threads the account participates in. Default false.", "default": False},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "github_discussion_create",
+            "description": "Start a GitHub Discussion in a repository category. Uses GraphQL (the REST API can only read discussions); the category name matches case-insensitively and empty picks the first one (usually 'General').",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "owner_repo": {"type": "string", "description": "The repository: 'owner/repo' or a https://github.com/owner/repo URL."},
+                    "title":      {"type": "string", "description": "The discussion title."},
+                    "body":       {"type": "string", "description": "The discussion body in Markdown. Optional.", "default": ""},
+                    "category":   {"type": "string", "description": "Category name, e.g. 'Ideas'. Empty = the repository's first category.", "default": ""},
+                },
+                "required": ["owner_repo", "title"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "github_graphql",
+            "description": "Run a GraphQL query or mutation against api.github.com/graphql with the connected token — for GitHub capabilities the other tools do not cover (discussion replies, reactions, projects).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query":     {"type": "string", "description": "The GraphQL document, e.g. 'query { viewer { login } }'."},
+                    "variables": {"type": "object", "description": "Variables for the document. Optional."},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "manage_plugin",
             "description": (
                 "Inspect and control Termux-AI plugins. Use this whenever the user "
@@ -1622,15 +1851,16 @@ TOOLS_DESCRIPTION = [
                 "own. If the session is already linked, 'setup' stops the gateway "
                 "and switches the plugin off instead (a pairing code is only "
                 "wanted for a re-link), so say that before calling it. "
-                "Enabling an account plugin (gmail, google_calendar, google_drive) "
-                "is not enough on its own — the Google account must grant access "
+                "Enabling an account plugin (gmail, google_calendar, google_drive, "
+                "github) is not enough on its own — the account must grant access "
                 "first. 'setup' (or 'enable') starts that permission request and "
                 "returns a URL the user has to open; after they confirm they "
                 "approved it, call the tool again with 'finish' to complete the "
-                "connection. 'disconnect' revokes the stored Google access. "
+                "connection. 'disconnect' revokes the stored access. "
                 "If the user approves on another device, pass the copied redirect "
-                "URL as 'code' with action 'finish'. The Google OAuth client must "
-                "be of application type 'Desktop app'."
+                "URL as 'code' with action 'finish'. The GitHub OAuth app needs a "
+                "loopback callback URL such as http://127.0.0.1/oauth/callback; "
+                "the port is ignored for loopback redirects."
             ),
             "parameters": {
                 "type": "object",
@@ -1646,8 +1876,8 @@ TOOLS_DESCRIPTION = [
                         "type": "string",
                         "description": (
                             "Plugin name: 'gmail', 'google_calendar', "
-                            "'google_drive' or 'whatsapp'. Required for every "
-                            "action except 'list'."
+                            "'google_drive', 'github' or 'whatsapp'. Required "
+                            "for every action except 'list'."
                         ),
                     },
                     "code": {
@@ -1747,7 +1977,8 @@ TOOLS_DESCRIPTION = [
                 "type": "object",
                 "properties": {
                     "name": {"type": "string", "description": "The name of the project."},
-                    "goal": {"type": "string", "description": "The main goal of the project."}
+                    "goal": {"type": "string", "description": "The main goal of the project."},
+                    "project_path": {"type": "string", "description": "Optional absolute path of the repository this project works on. When set, agent mode picks up that repo's AGENTS.md/CLAUDE.md project instructions."}
                 },
                 "required": ["name", "goal"]
             }
@@ -1956,6 +2187,16 @@ TOOLS_DESCRIPTION = [
                     "system_prompt": {
                         "type": "string",
                         "description": "Optional override for the system prompt sent to the sub-AI model. If omitted, a default delegation-focused system prompt is used.",
+                    },
+                    "profile": {
+                        "type": "string",
+                        "description": (
+                            "Optional named delegate profile (user-defined presets in "
+                            "config/delegate_profiles/*.md) that sets the intelligence tier, "
+                            "tool set, iteration cap and system prompt for the sub-AI. "
+                            "An explicitly passed argument still wins over the profile. "
+                            "An unknown name returns the list of available profiles."
+                        ),
                     },
                 },
                 "required": ["task"],
@@ -2224,7 +2465,7 @@ TOOLS_DESCRIPTION = [
                     },
                     "task_id": {
                         "type": "integer",
-                        "description": "ID of the task to check, uncheck, or delete.",
+                        "description": "ID of the task to check, uncheck, or delete. required for mentioned actions.",
                     },
                     "text": {
                         "type": "string",
@@ -2859,6 +3100,18 @@ def write_file(
         if segment_end < segment_start:
             return "[ERROR] segment_end must be >= segment_start"
 
+    # A record only exists for an edit that is really happening: validate
+    # the mode *before* the checkpoint below, so a typo does not grow the
+    # undo history with an edit that never happened.
+    if mode not in ("overwrite", "append", "prepend", "segment"):
+        return f"[ERROR] Invalid write mode: {mode}"
+
+    # Checkpoint the pre-edit state so /undo can take the change back.
+    # After the approvals, before the mutation — a record only exists for
+    # an edit that is really happening.
+    from core import edit_history
+    edit_history.record_original(p, f"write:{mode}")
+
     os.makedirs(os.path.dirname(p), exist_ok=True)
 
     try:
@@ -3110,6 +3363,9 @@ def find_replace(
             if not approved:
                 return reason
 
+            from core import edit_history
+            edit_history.record_original(p, "find_replace")
+
             with open(p, "w", encoding="utf-8") as f:
                 f.write(new_content)
 
@@ -3158,6 +3414,9 @@ def find_replace(
             "find_replace", p, "".join(lines))
         if not approved:
             return reason
+
+        from core import edit_history
+        edit_history.record_original(p, "find_replace:segment")
 
         with open(p, "w", encoding="utf-8") as f:
             f.writelines(lines)
@@ -5962,6 +6221,7 @@ def delegate_subtask(
     available_tools: list[str] | None = None,
     tool_call_iterations: int = 5,
     system_prompt: str | None = None,
+    profile: str | None = None,
     on_delta=None,
 ) -> str:
     """Delegate a subtask to a sub-AI, routed by intelligence level.
@@ -5997,13 +6257,29 @@ def delegate_subtask(
         tool_call_iterations: Max tool-calling rounds (0 disables tools).
         system_prompt: Override for the sub-AI system prompt.
     """
+    # A named user-defined profile (config/delegate_profiles/*.md) fills
+    # the defaults of the call; the caller's explicit values win.
+    if profile:
+        from delegate_profiles import apply_profile
+        merged, profile_error = apply_profile(
+            profile, intelligence, available_tools,
+            tool_call_iterations, system_prompt)
+        if profile_error:
+            log_write(f"[delegate_subtask] unknown profile: {profile}")
+            return profile_error
+        intelligence = merged["intelligence"]
+        available_tools = merged["available_tools"]
+        tool_call_iterations = merged["tool_call_iterations"]
+        system_prompt = merged["system_prompt"]
+
     level = normalize_intelligence_level(intelligence)
     # The expanded/collapsed preference decides how much of the delegation
     # is shown on screen.  It is read once here so the whole delegation
     # (request, sub-AI tool calls, their results, the final report) is
     # rendered consistently.
     expanded = display_state.is_expanded()
-    log_write(f"[delegate_subtask] intelligence:{level} task:{task[:80]}")
+    log_write(f"[delegate_subtask] intelligence:{level} task:{task[:80]}"
+              + (f" profile:{profile}" if profile else ""))
     print(f"{GRAY}[DELEGATE] → {level} | {task[:72]}{'...' if len(task) > 72 else ''}{RESET}")
 
     tool_call_iterations = max(0, int(tool_call_iterations))
@@ -6191,6 +6467,18 @@ def delegate_subtask(
                 try:
                     msg_dict, finish_reason, raw_json = _create_completion(
                         client, create_kwargs, on_delta)
+                    # Token accounting for the delegated worker — measured
+                    # when buffered, estimated when streamed. Best-effort.
+                    try:
+                        from usage_ledger import record_from_response
+                        record_from_response(
+                            cfg["pid"], cfg["name"], "delegate",
+                            raw_json,
+                            create_kwargs.get("messages", []),
+                            msg_dict.get("content", ""),
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
                     break
                 except Exception as exc:
                     if not (
@@ -8758,6 +9046,287 @@ def share_drive_file(file_id: str, email: str, role: str = "reader",
             f"(role={data.get('role', role)}, type={data.get('type', permission_type)}).")
 
 
+# ── GitHub plugin tools ────────────────────────────────────────────────────────
+
+
+def _github_fail(exc) -> str:
+    """Render a GitHub API/git error for the model."""
+    msg = str(exc)
+    if isinstance(exc, (github_oauth.OAuthError, github_api_module.GithubApiError)):
+        return f"[ERROR] {msg}"
+    return f"[ERROR] {msg}"
+
+
+def github_status() -> str:
+    """Report the GitHub plugin's connection state."""
+    try:
+        status = github_oauth.auth_status("github")
+    except Exception as exc:  # pragma: no cover - defensive
+        return f"[ERROR] Could not read GitHub status: {exc}"
+    if not status.get("client_configured"):
+        return ("GitHub has no OAuth client. Termux-AI normally ships with one "
+                "— set client_id/client_secret in config/github_oauth.json (or "
+                "GITHUB_CLIENT_ID/GITHUB_CLIENT_SECRET) to bring your own, then "
+                "run '/plugin setup github'.")
+    lines = [
+        f"GitHub plugin — {status.get('label', 'GitHub')}",
+        f"  OAuth client: configured",
+        f"  Connected: {'yes — ' + status.get('account', '') if status.get('authorized') else 'no'}",
+        f"  Token kind: {status.get('kind', 'oauth')}",
+        f"  Scopes: {', '.join(status.get('scopes', [])) or '(none)'}",
+        f"  Required scopes: {', '.join(status.get('required_scopes', []))}",
+    ]
+    if status.get("expiry"):
+        expired = "expired" if status.get("expired") else "valid"
+        lines.append(f"  Token: {expired} (expires {status.get('expiry')})")
+    if not status.get("authorized"):
+        lines.append("")
+        lines.append("Run '/plugin setup github' to connect.")
+    return "\n".join(lines)
+
+
+def github_list_repos(page: int = 1, per_page: int = 30,
+                      sort: str = "updated") -> str:
+    """List repositories the connected GitHub account has access to."""
+    try:
+        data = github_api_module.list_repos(page=page, per_page=per_page, sort=sort)
+    except github_api_module.GithubApiError as e:
+        return _github_fail(e)
+    if not data:
+        return "No repositories found."
+    lines = [f"Repositories ({len(data)}):"]
+    for item in data:
+        name = item.get("full_name", item.get("name", ""))
+        private = "private" if item.get("private") else "public"
+        desc = item.get("description") or ""
+        lines.append(f"  - {name}  [{private}] {desc}")
+    return "\n".join(lines)
+
+
+def github_clone(source: str, dest: str = "") -> str:
+    """Clone a GitHub repository into workspace/github/<repo>."""
+    try:
+        result = github_api_module.clone(source=source, dest=dest)
+    except github_api_module.GithubApiError as e:
+        return _github_fail(e)
+    return result["message"]
+
+
+def github_pull(repo_dir: str) -> str:
+    """Pull the latest changes of the current branch in a cloned repo."""
+    try:
+        result = github_api_module.pull(repo_dir=repo_dir)
+    except github_api_module.GithubApiError as e:
+        return _github_fail(e)
+    return result["message"]
+
+
+def github_push(repo_dir: str, message: str, branch: str = "",
+                add_all: bool = True, push: bool = True,
+                author_name: str = "", author_email: str = "") -> str:
+    """Commit changed files and push them to GitHub with the Orion co-author trailer."""
+    try:
+        result = github_api_module.commit_and_push(repo_dir=repo_dir,
+                                            message=message,
+                                            branch=branch or "",
+                                            add_all=add_all,
+                                            push=push,
+                                            author_name=author_name or "",
+                                            author_email=author_email or "")
+    except github_api_module.GithubApiError as e:
+        return _github_fail(e)
+    return result["message"]
+
+
+def github_api(method: str = "GET", path: str = "",
+               params: dict | None = None, body: dict | None = None) -> str:
+    """Make an authenticated GitHub REST API call."""
+    try:
+        result = github_api_module.api(method=method, path=path,
+                                params=params, body=body)
+    except github_api_module.GithubApiError as e:
+        return _github_fail(e)
+    body_data = result.get("body")
+    if body_data is None:
+        return f"GitHub API {method} {path}: {result.get('status')} — empty response."
+    try:
+        import json as _json
+        return _json.dumps(body_data, ensure_ascii=False, indent=2)
+    except Exception:
+        return str(body_data)
+
+
+def github_store_pat(token: str) -> str:
+    """Store a fine-grained Personal Access Token as the GitHub connection.
+
+    The alternative to the OAuth app: the user creates the PAT on GitHub
+    (fine-grained, Contents read+write on the repos it should touch) and
+    pastes it here.  The value is stored 0600 under data/github_tokens/ and
+    registered with the redaction filter — it never appears in logs.
+    """
+    value = (token or "").strip()
+    if not value:
+        return ("[ERROR] No token given. Create a fine-grained PAT at "
+                "https://github.com/settings/personal-access-tokens/new "
+                "(Repository access: only the repos it needs; Permissions: "
+                "Contents read+write) and paste the value.")
+    if len(value) < 20:
+        return "[ERROR] That does not look like a GitHub token — it is too short."
+    if not github_oauth.store_pat(value):
+        return "[ERROR] The token could not be stored on disk."
+    github_oauth._invalidate_status_cache()
+    account = ""
+    try:
+        account = github_oauth.resolve_account()
+    except Exception as exc:  # noqa: BLE001 — status lookup is best effort
+        print(f"[github_store_pat] account lookup failed: {exc}")
+    kind = "PAT stored"
+    if account:
+        return (f"{kind}. Connected as '{account}'. Use '/plugin status github' "
+                f"to see the connection state.")
+    return f"{kind}. Use '/plugin status github' to see the connection state."
+
+
+def github_issue_create(owner_repo: str, title: str, body: str = "",
+                        labels=None) -> str:
+    """Raise a new issue in a GitHub repository."""
+    try:
+        result = github_api_module.create_issue(owner_repo, title,
+                                                body=body, labels=labels)
+    except github_api_module.GithubApiError as e:
+        return _github_fail(e)
+    lines = [result.get("message", "Issue created.")]
+    if result.get("url"):
+        lines.append(f"  {result['url']}")
+    return "\n".join(lines)
+
+
+def github_issue_list(owner_repo: str, state: str = "open", limit: int = 10,
+                      labels=None, include_prs: bool = False) -> str:
+    """List a repository's issues; pull requests hidden unless asked for."""
+    try:
+        items = github_api_module.list_issues(owner_repo, state=state,
+                                              limit=limit, labels=labels)
+    except github_api_module.GithubApiError as e:
+        return _github_fail(e)
+    repo = github_api_module.normalize_repo(owner_repo)
+    issues = [i for i in items if include_prs or not i.get("pull_request")]
+    if not issues:
+        hint = (" Pull requests are hidden — pass include_prs=true to see them."
+                if items else "")
+        return f"No {state} issues on {repo}.{hint}"
+    heading = "Issues" if state == "all" else state.capitalize() + " issues"
+    lines = [f"{heading} on {repo} ({len(issues)}):"]
+    for item in issues:
+        kind = "PR" if item.get("pull_request") else "issue"
+        entry = f"  - #{item.get('number', '?')} [{kind}] {(item.get('title') or '').strip()}"
+        extras = []
+        label_names = sorted(str(l.get("name", "")) for l in
+                             (item.get("labels") or []) if isinstance(l, dict))
+        if label_names:
+            extras.append("labels: " + ", ".join(label_names))
+        if item.get("comments"):
+            extras.append(f"{item['comments']} comments")
+        if extras:
+            entry += "  (" + " · ".join(extras) + ")"
+        lines.append(entry)
+    return "\n".join(lines)
+
+
+def github_comment(owner_repo: str, number: int, body: str) -> str:
+    """Post a comment on an issue or pull request conversation."""
+    try:
+        result = github_api_module.create_comment(owner_repo, number, body)
+    except github_api_module.GithubApiError as e:
+        return _github_fail(e)
+    lines = [result.get("message", "Comment posted.")]
+    if result.get("url"):
+        lines.append(f"  {result['url']}")
+    return "\n".join(lines)
+
+
+def github_pr_create(owner_repo: str, title: str, head: str, base: str,
+                     body: str = "", draft: bool = False) -> str:
+    """Open a pull request from head into base."""
+    try:
+        result = github_api_module.create_pull_request(owner_repo, title,
+                                                       head, base, body=body,
+                                                       draft=draft)
+    except github_api_module.GithubApiError as e:
+        return _github_fail(e)
+    lines = [result.get("message", "Pull request opened.")]
+    if result.get("url"):
+        lines.append(f"  {result['url']}")
+    return "\n".join(lines)
+
+
+def github_notifications(limit: int = 10, mark_read: bool = False,
+                         all_: bool = False,
+                         participating: bool = False) -> str:
+    """List GitHub notifications, optionally marking the shown ones read."""
+    try:
+        items = github_api_module.list_notifications(
+            limit=limit, all_=all_, participating=participating)
+    except github_api_module.GithubApiError as e:
+        return _github_fail(e)
+    if not items:
+        return "No notifications — the inbox is clear."
+    lines = [f"Notifications ({len(items)}):"]
+    for item in items:
+        subject = item.get("subject") or {}
+        repo = (item.get("repository") or {}).get("full_name") or "?"
+        dot = "●" if item.get("unread") else "○"
+        entry = f"  {dot} [{subject.get('type', '?')}] {(subject.get('title') or '').strip()} — {repo}"
+        extras = [str(x) for x in (item.get("reason", ""),
+                                   str(item.get("updated_at") or "")[:10]) if x]
+        if extras:
+            entry += f" ({', '.join(extras)})"
+        lines.append(entry)
+    if mark_read:
+        marked, failed = 0, 0
+        for item in items:
+            try:
+                if github_api_module.mark_notification_read(item.get("id")):
+                    marked += 1
+                else:
+                    failed += 1
+            except github_api_module.GithubApiError:
+                failed += 1  # one bad thread must not hide the rest
+        summary = f"Marked {marked} of {len(items)} thread(s) as read."
+        if failed:
+            summary += f" ({failed} could not be marked.)"
+        lines.append(summary)
+    return "\n".join(lines)
+
+
+def github_discussion_create(owner_repo: str, title: str, body: str = "",
+                             category: str = "") -> str:
+    """Start a GitHub Discussion (GraphQL — REST can only read discussions)."""
+    try:
+        result = github_api_module.create_discussion(owner_repo, title, body,
+                                                     category=category)
+    except github_api_module.GithubApiError as e:
+        return _github_fail(e)
+    lines = [result.get("message", "Discussion started.")]
+    if result.get("url"):
+        lines.append(f"  {result['url']}")
+    return "\n".join(lines)
+
+
+def github_graphql(query: str, variables: dict | None = None) -> str:
+    """Run a GraphQL query/mutation with the connected GitHub token."""
+    try:
+        result = github_api_module.graphql(query, variables)
+    except github_api_module.GithubApiError as e:
+        return _github_fail(e)
+    data = result.get("data")
+    try:
+        import json as _json
+        return _json.dumps(data, ensure_ascii=False, indent=2)
+    except Exception:
+        return str(data)
+
+
 def ask_ai_simple(prompt: str, model_name: str = "openai/gpt-oss-120b", system_prompt: str = "", on_delta=None) -> str:
     """Execute a lightweight tool-free LLM completion for internal tasks (summaries, auto-replies)."""
     try:
@@ -9973,13 +10542,34 @@ def _plugin_state_line(plugin_name: str) -> str:
         return (f"{plugin_name}: {enabled}, connected"
                 + (f" as {account}" if account else ""))
     if not state.get("client_configured"):
+        what = "GitHub OAuth app" if state.get("service") == "github" \
+            else "Google OAuth client"
         return (f"{plugin_name}: {enabled}, NOT connected "
-                f"(no Google OAuth client configured yet)")
+                f"(no {what} configured yet)")
     return f"{plugin_name}: {enabled}, NOT connected (access not granted yet)"
 
 
 def _plugin_setup_prompt(plugin_name: str, service: str) -> str:
     """Start the consent flow and return the URL the user has to open."""
+    if service == "github":
+        info, error = github_oauth.begin_loopback_consent()
+        if error:
+            hint = github_oauth.client_setup_instructions()
+            return (f"[ERROR] Could not start the GitHub consent flow for "
+                    f"'{plugin_name}': {error}\n"
+                    f"{hint}")
+        url = info.get("url") or ""
+        lines = [f"'{plugin_name}' needs permission to access your GitHub account.",
+                 "",
+                 "Open this URL in the browser on this device and approve the request:"]
+        lines.append(f"  {url}")
+        lines.append("")
+        lines.append("If you approve it on another device instead, copy the "
+                     "address-bar URL (it contains ?code=...) and give it back to me.")
+        lines.append("")
+        lines.append("Tell me once you have approved it and I will finish connecting "
+                     "the account.")
+        return "\n".join(lines)
     info, error = google_oauth.begin_loopback_consent(service)
     if error:
         return (f"[ERROR] Could not start the Google consent flow for "
@@ -10128,18 +10718,25 @@ def manage_plugin(action: str = "list", plugin: str = "", code: str = "") -> str
                     + (f" as {account}" if account else "") + ".")
 
         service = state.get("service")
+        oauth_module = github_oauth if service == "github" else google_oauth
 
         # The user may have approved on another device and copied the
         # redirect URL — that is a complete code exchange on its own.
         if (code or "").strip():
-            ok, detail = google_oauth.complete_code_flow(service, code)
+            if service == "github":
+                ok, detail = oauth_module.complete_code_flow(code)
+            else:
+                ok, detail = oauth_module.complete_code_flow(service, code)
             if ok:
                 return (f"'{plugin}' is now connected"
                         + (f" as {detail}" if detail else "")
                         + ". Its tools are available.")
             return (f"[ERROR] '{plugin}' setup did not finish: {detail}")
 
-        outcome = google_oauth.finish_loopback_consent(service)
+        if service == "github":
+            outcome = oauth_module.finish_loopback_consent()
+        else:
+            outcome = oauth_module.finish_loopback_consent(service)
         if outcome.get("ok"):
             account = outcome.get("account") or ""
             return (f"'{plugin}' is now connected"
@@ -10153,7 +10750,12 @@ def manage_plugin(action: str = "list", plugin: str = "", code: str = "") -> str
     if action in ("disconnect", "revoke", "logout"):
         if not state.get("requires_setup"):
             return f"'{plugin}' has no account to disconnect."
-        google_oauth.revoke_token(state.get("service"))
+        service = state.get("service")
+        oauth_module = github_oauth if service == "github" else google_oauth
+        if service == "github":
+            oauth_module.revoke_token()
+        else:
+            oauth_module.revoke_token(service)
         return (f"'{plugin}' disconnected — access revoked. "
                 f"Run the setup again to reconnect it.")
 
@@ -10407,6 +11009,21 @@ _SUB_TOOL_FUNCS: dict = {
     "delete_drive_file":          delete_drive_file,
     "create_drive_folder":        create_drive_folder,
     "share_drive_file":           share_drive_file,
+    # GitHub plugin
+    "github_status":              github_status,
+    "github_list_repos":          github_list_repos,
+    "github_clone":               github_clone,
+    "github_pull":                github_pull,
+    "github_push":                github_push,
+    "github_api":                 github_api,
+    "github_store_pat":           github_store_pat,
+    "github_issue_create":        github_issue_create,
+    "github_issue_list":          github_issue_list,
+    "github_comment":             github_comment,
+    "github_pr_create":           github_pr_create,
+    "github_notifications":       github_notifications,
+    "github_discussion_create":   github_discussion_create,
+    "github_graphql":             github_graphql,
     # Platform wrappers (tools/wrapper_*.py)
     "get_contacts":               get_contacts,
     "get_contact_by_id":          get_contact_by_id,

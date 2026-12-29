@@ -823,7 +823,8 @@ class WhatsAppManager:
         return picked
 
     def start_server(self, timeout: float = 60.0,
-                     settle: float = 6.0) -> tuple[bool, str]:
+                     settle: float = 6.0,
+                     engine: bool = True) -> tuple[bool, str]:
         """Start the Termux-WP node gateway if it is not up yet.
 
         Returns ``(ok, message)``.  Starting it twice is harmless: a gateway
@@ -832,6 +833,13 @@ class WhatsAppManager:
 
         ``settle`` is the grace period the new process has to survive after
         the port opens before it is called ready.
+
+        ``engine=False`` boots the gateway with ``--no-engine``: the
+        API/WebSocket server comes up, the WhatsApp Web engine does not.
+        Used by the integration test (and as a degraded mode) when the
+        engine cannot come up — an unlinked session, or a WhatsApp Web
+        page the library cannot drive yet.  A gateway that is already
+        listening is reported as running either way.
         """
         with self._server_lock:
             if self.server_is_running():
@@ -862,8 +870,11 @@ class WhatsAppManager:
                 stdout = subprocess.DEVNULL
 
             try:
+                argv = [node_bin, str(bot_js)]
+                if not engine:
+                    argv.append("--no-engine")
                 proc = subprocess.Popen(
-                    [node_bin, str(bot_js)],
+                    argv,
                     cwd=str(BASE_DIR / "Termux-WP"),
                     stdout=stdout,
                     stderr=subprocess.STDOUT,

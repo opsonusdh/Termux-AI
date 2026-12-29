@@ -40,6 +40,15 @@ GOOGLE_TOKENS_DIR     = os.path.join(DATA_DIR,   "google_tokens")
 # code can be pasted in later, from another device, if the browser handoff
 # did not happen on this machine.
 GOOGLE_PENDING_FILE   = os.path.join(DATA_DIR,   "google_pending_auth.json")
+# GitHub OAuth client credentials for the GitHub plugin.  Same posture as the
+# Google files: an OAuth client id and secret the user creates once on GitHub,
+# kept out of api.keys on purpose (api.keys holds provider API keys).
+GITHUB_OAUTH_FILE     = os.path.join(CONFIG_DIR, "github_oauth.json")
+# GitHub tokens (access + refresh, or a pasted PAT). Directory 0700, files 0600.
+GITHUB_TOKENS_DIR     = os.path.join(DATA_DIR,   "github_tokens")
+# Pending authorization state (PKCE verifier + redirect URI + flow) so a
+# consent that was approved elsewhere can still be finished here.
+GITHUB_PENDING_FILE   = os.path.join(DATA_DIR,   "github_pending_auth.json")
 # Oversized tool results are written here instead of being pushed into the
 # model's context.  A tool that returns 50 KB of web page does not have to
 # spend 50 KB of context window: the head, the tail and a path are enough,

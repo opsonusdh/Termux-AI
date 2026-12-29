@@ -29,6 +29,7 @@ from core import confidential
 from core.tools import *
 from core.plugin_manager import plugin_manager
 from core import mcp_client
+from core import hooks as _hooks
 import context_manager as _cm
 import context_compressor as _cc
 import core.display_state as display_state
@@ -97,13 +98,22 @@ API_KEYS: dict[str, list[str]] = _load_api_keys()
 # The OAuth client secret and the Google refresh tokens are credentials this
 # runtime holds too, so they are registered with the redaction filter as
 # well.  A Google refresh token is an opaque string with no recognisable
-# shape — only the literal value identifies it.
+# shape — only the literal value identifies it.  The GitHub module does the
+# same for its client secret and stored tokens (GitHub token *shapes* are
+# recognised by pattern; the client secret is not, so it needs the literal).
 try:
     from core import google_oauth as _google_oauth
     _google_oauth.register_stored_secrets()
 except Exception as _oauth_reg_error:  # noqa: BLE001 — never block start-up
     print(f"{YELLOW}[WARN] Could not register the stored OAuth secrets "
           f"with the redaction filter: {_oauth_reg_error}{RESET}")
+
+try:
+    from core import github_oauth as _github_oauth_module
+    _github_oauth_module.register_stored_secrets()
+except Exception as _github_reg_error:  # noqa: BLE001 — never block start-up
+    print(f"{YELLOW}[WARN] Could not register the stored GitHub secrets "
+          f"with the redaction filter: {_github_reg_error}{RESET}")
 
 # Tracks whether we are currently executing an autonomous agent task
 _in_agent_mode = False
@@ -1685,14 +1695,15 @@ def _dispatch_tool(tool_call: dict, voice: bool = False, should_cancel=None) -> 
                 f"plugin '{plugin}' enabled but not connected",
                 error=True,
             )
+            _provider = "GitHub" if plugin == "github" else "Google"
             print(f"{RED}[ERROR] Tool '{name}' is not available yet: the "
                   f"'{plugin}' plugin is enabled but the account is not "
                   f"connected. Run '/plugin setup {plugin}' and approve the "
-                  f"Google permission request in the browser.{RESET}")
+                  f"{_provider} permission request in the browser.{RESET}")
             return (f"[ERROR] Tool '{name}' is not available yet: the "
                     f"'{plugin}' plugin is enabled but the account is not "
                     f"connected. Run '/plugin setup {plugin}' and approve the "
-                    f"Google permission request in the browser.")
+                    f"{_provider} permission request in the browser.")
         # The plugin manager is always in the tool context, so the model can
         # switch the plugin on itself — the runtime starts with it and the
         # tools are available in the next request of this very turn.
@@ -1709,6 +1720,21 @@ def _dispatch_tool(tool_call: dict, voice: bool = False, should_cancel=None) -> 
                 f"plugin='{plugin}') — its runtime starts with it and the "
                 f"tools become available immediately — or ask the user to run "
                 f"'/plugin enable {plugin}' and then retry.")
+
+    # Lifecycle hooks (config/hooks.json).  A pre_tool_use hook that exits
+    # 2 vetoes the call before any route runs; the veto is shown like any
+    # other refusal so the model can read what happened and adapt.
+    try:
+        hook_deny = _hooks.pre_tool_use(name, args)
+    except Exception:
+        hook_deny = None
+    if hook_deny:
+        runtime_log.log_tool_result(name, hook_deny, error=True)
+        _print_tool_header(name, args, display_state.is_expanded())
+        print(f"{RED}[ERROR] Tool '{name}' blocked by pre_tool_use hook: "
+              f"{hook_deny}{RESET}")
+        return (f"[PERMISSION DENIED] Tool '{name}' blocked by "
+                f"pre_tool_use hook: {hook_deny}")
 
     g = args.get
     # Lazy import for toggle_torch to avoid circular import
@@ -1825,6 +1851,7 @@ def _dispatch_tool(tool_call: dict, voice: bool = False, should_cancel=None) -> 
         "initialize_project": lambda: json.dumps(state_manager.initialize_project(
                                  name = g("name", ""),
                                  goal = g("goal", ""),
+                                 project_path = g("project_path"),
                              )),
         "add_subtask":     lambda: state_manager.add_subtask(
                                  description = g("description", ""),
@@ -1970,6 +1997,79 @@ def _dispatch_tool(tool_call: dict, voice: bool = False, should_cancel=None) -> 
                                 role            = g("role", "reader"),
                                 permission_type = g("permission_type", "user"),
                             ),
+        "github_status":      lambda: github_status(),
+        "github_list_repos":  lambda: github_list_repos(
+                                page     = int(g("page", 1)),
+                                per_page = int(g("per_page", 30)),
+                                sort     = g("sort", "updated"),
+                            ),
+        "github_clone":       lambda: github_clone(
+                                source = g("source", ""),
+                                dest   = g("dest", ""),
+                            ),
+        "github_pull":        lambda: github_pull(
+                                repo_dir = g("repo_dir", ""),
+                            ),
+        "github_push":        lambda: github_push(
+                                repo_dir = g("repo_dir", ""),
+                                message  = g("message", ""),
+                                branch   = g("branch", ""),
+                                add_all  = _safe_bool(g("add_all", True)),
+                                push     = _safe_bool(g("push", True)),
+                                author_name = g("author_name", ""),
+                                author_email = g("author_email", ""),
+                            ),
+        "github_api":         lambda: github_api(
+                                method = g("method", "GET"),
+                                path   = g("path", ""),
+                                params = g("params", None),
+                                body   = g("body", None),
+                            ),
+        "github_store_pat":   lambda: github_store_pat(
+                                token = g("token", ""),
+                            ),
+        "github_issue_create": lambda: github_issue_create(
+                                owner_repo = g("owner_repo", ""),
+                                title      = g("title", ""),
+                                body       = g("body", ""),
+                                labels     = g("labels", None),
+                            ),
+        "github_issue_list":  lambda: github_issue_list(
+                                owner_repo  = g("owner_repo", ""),
+                                state       = g("state", "open"),
+                                limit       = int(g("limit", 10)),
+                                labels      = g("labels", None),
+                                include_prs = _safe_bool(g("include_prs", False)),
+                            ),
+        "github_comment":     lambda: github_comment(
+                                owner_repo = g("owner_repo", ""),
+                                number     = int(g("number", 0)),
+                                body       = g("body", ""),
+                            ),
+        "github_pr_create":   lambda: github_pr_create(
+                                owner_repo = g("owner_repo", ""),
+                                title      = g("title", ""),
+                                head       = g("head", ""),
+                                base       = g("base", ""),
+                                body       = g("body", ""),
+                                draft      = _safe_bool(g("draft", False)),
+                            ),
+        "github_notifications": lambda: github_notifications(
+                                limit         = int(g("limit", 10)),
+                                mark_read     = _safe_bool(g("mark_read", False)),
+                                all_          = _safe_bool(g("all", False)),
+                                participating = _safe_bool(g("participating", False)),
+                            ),
+        "github_discussion_create": lambda: github_discussion_create(
+                                owner_repo = g("owner_repo", ""),
+                                title      = g("title", ""),
+                                body       = g("body", ""),
+                                category   = g("category", ""),
+                            ),
+        "github_graphql":     lambda: github_graphql(
+                                query     = g("query", ""),
+                                variables = g("variables", None),
+                            ),
         "manage_plugin":     lambda: manage_plugin(
                                 action = g("action", "list"),
                                 plugin = g("plugin", ""),
@@ -1982,6 +2082,7 @@ def _dispatch_tool(tool_call: dict, voice: bool = False, should_cancel=None) -> 
                                 available_tools     = g("available_tools", None),
                                 tool_call_iterations  = int(g("tool_call_iterations", 5)),
                                 system_prompt        = g("system_prompt", None),
+                                profile             = g("profile", None),
                              ),
         "generate_image":    lambda: generate_image(
                                  prompt    = g("prompt", ""),
@@ -2128,6 +2229,13 @@ def _dispatch_tool(tool_call: dict, voice: bool = False, should_cancel=None) -> 
         # Redact any credential material before it reaches the log, the
         # screen or the model — every tool result passes through here.
         normalized = confidential.redact_credentials(normalized)
+
+        # Post_tool_use hooks observe the finished result; they can never
+        # veto it, and a broken hook never breaks the result either.
+        try:
+            _hooks.post_tool_use(name, args, normalized)
+        except Exception:
+            pass
 
         # The result is logged the moment the tool returns — not when the
         # turn ends.
@@ -2578,6 +2686,7 @@ def _ask_with_slots(
     on_delta=None,
     should_cancel=None,
     failure_threshold: int = _SAME_STATUS_THRESHOLD,
+    usage_mode: str = "chat",
 ) -> str:
     _set_response_metadata({})
     should_cancel = _cancel_predicate(should_cancel)
@@ -2851,6 +2960,20 @@ def _ask_with_slots(
                 # 10-strike error counter.
                 forced_retry_key = None
                 _reset_error_counters(pid, model_name)
+
+                # Token accounting: measured when the provider reports it
+                # (buffered), estimated when the turn streamed (no usage
+                # block). The ledger write never breaks the turn.
+                try:
+                    from usage_ledger import record_from_response
+                    record_from_response(
+                        pid, model_name, usage_mode,
+                        raw_json,
+                        kwargs.get("messages", []),
+                        msg_dict.get("content", ""),
+                    )
+                except Exception:  # noqa: BLE001 — accounting is best-effort
+                    pass
 
                 reasoning = msg_dict.get("reasoning") or msg_dict.get(
                     "reasoning_content"
@@ -3493,6 +3616,10 @@ def ask_agent(
     system_content = SYSTEM_PROMPT+"\n---\n"+_AGENT_SYSTEM_PROMPT
     if memory_block:
         system_content = memory_block + "\n\n" + system_content
+    # Project instructions (AGENTS.md / CLAUDE.md of the repo being worked
+    # on, when one exists) — the same pickup every other harness honors.
+    from project_instructions import project_instructions_block
+    system_content = system_content + project_instructions_block()
     system_content = system_content + "\n\n" + runtime_context_block()
     config = app_config.load_config()
     threshold = int(config.get("agent_failure_threshold", _SAME_STATUS_THRESHOLD))
@@ -3500,6 +3627,7 @@ def ask_agent(
         prompt, history, voice, system_content, AGENT_MODEL_SLOTS,
         on_delta=on_delta,
         failure_threshold=threshold,
+        usage_mode="agent",
         **({"should_cancel": should_cancel} if should_cancel is not None else {}),
     )
 

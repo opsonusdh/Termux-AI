@@ -70,8 +70,9 @@ def _slot(provider_id: str, name: str, max_tokens: int | None = None) -> dict:
 
 
 MODEL_SLOTS: list[dict] = [
-    _slot("nvidia", "nvidia/nemotron-3-ultra-550b-a55b", 16384),
-    _slot("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b", 16384),
+#    _slot("nvidia", "nvidia/nemotron-3-ultra-550b-a55b", 16384),
+#    _slot("nvidia", "thinkingmachines/inkling-2-mini", 131072),
+    _slot("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b", 131072),
     _slot("nvidia", "nvidia/nemotron-3.5-lightning-30b-a3b", 16384),
     _slot("openrouter", "~recursive/flint-latest:free"),
     _slot("google", "gemini-flash-lite-latest"),
@@ -84,9 +85,10 @@ MODEL_SLOTS: list[dict] = [
 
 AGENT_MODEL_SLOTS: list[dict] = [
     _slot("openrouter", "~z-ai/glm-latest:free"),
-    _slot("google", "gemini-4-hydrogen"),
+    _slot("openrouter", "prime-intellect/intellect-4:free"),
+#    _slot("google", "gemini-4-hydrogen"),
 #    _slot("nvidia", "moonshotai/kimi-k3.1-pro", 65536),
-    _slot("google", "gemini-flash-latest"),
+#    _slot("google", "gemini-flash-latest"),
 #    _slot("nvidia", "minimaxai/minimax-m3.1-flash", 65536),
     _slot("nvidia", "z-ai/glm-5.3-flash", 131072),
     _slot("nvidia", "mistralai/mistral-large-4-1t-a52b", 262144),
