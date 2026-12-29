@@ -1,4 +1,4 @@
-# Termux-AI — Orion
+# Termux-AI - Orion
 
 A modular, self-correcting autonomous AI agent for Termux. Orion runs entirely on-device, uses free cloud LLM APIs for inference, and exposes a terminal chat loop with tool use, persistent memory, voice I/O and a full agentic execution layer.
 
@@ -311,4 +311,4 @@ Detailed feature and design notes live in [CHANGELOG.md](CHANGELOG.md#appendix--
 
 ## License
 
-MIT — see [LICENSE.md](LICENSE.md).
+MITNC — see [LICENSE.md](LICENSE.md).
