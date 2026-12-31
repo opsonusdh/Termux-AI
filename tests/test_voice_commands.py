@@ -519,48 +519,109 @@ def test_autolisten_with_speak_gets_the_startup_greeting(
 
 # -------------------------------------------------------------- /speaklatest
 
-def test_speaklatest_warns_when_speak_is_off_even_with_cached_audio(
-        store, monkeypatch, capsys):
-    monkeypatch.setattr(interface.speech, "has_latest_speech", lambda: True)
+def _patch_speaklatest_env(monkeypatch, latest_reply="", spoken="",
+                            cached=False):
+    """Deterministic /speaklatest state: MPV present, controlled cache."""
+    monkeypatch.setattr(interface, "HAS_MPV", True)
+    monkeypatch.setattr(interface, "_LATEST_REPLY_TEXT", latest_reply)
+    monkeypatch.setattr(
+        interface.speech, "has_latest_speech", lambda: cached)
+    monkeypatch.setattr(
+        interface.speech, "latest_spoken_text", lambda: spoken)
+
+
+def test_speaklatest_replays_cached_audio_even_when_speak_is_off(
+        store, monkeypatch):
+    store["tts_enabled"] = False
+    _patch_speaklatest_env(
+        monkeypatch, latest_reply="the reply", spoken="the reply", cached=True)
+    replayed = []
     monkeypatch.setattr(
         interface.speech, "replay_latest_speech",
-        lambda: pytest.fail("disabled speech must not start MPV"))
+        lambda: replayed.append(1) or speech.SpeechResult(True, False))
+    monkeypatch.setattr(
+        interface, "speak",
+        lambda *args, **kwargs: pytest.fail("replay must not synthesize"))
 
     assert interface._handle_speaklatest_command("/speaklatest") is True
-    assert "Speak is OFF" in capsys.readouterr().out
+    assert replayed == [1]
 
 
-def test_speaklatest_warns_when_no_complete_reply_is_cached(
-        store, monkeypatch, capsys):
+def test_speaklatest_replays_a_fresh_cache_without_synthesis(
+        store, monkeypatch):
     store["tts_enabled"] = True
-    monkeypatch.setattr(interface, "HAS_MPV", True)
-    monkeypatch.setattr(interface.speech, "has_latest_speech", lambda: False)
+    _patch_speaklatest_env(
+        monkeypatch, latest_reply="current reply",
+        spoken="current reply", cached=True)
+    replayed = []
+    monkeypatch.setattr(
+        interface.speech, "replay_latest_speech",
+        lambda: replayed.append(1) or speech.SpeechResult(True, False))
+    monkeypatch.setattr(
+        interface, "speak",
+        lambda *args, **kwargs: pytest.fail("replay must not synthesize"))
+
+    assert interface._handle_speaklatest_command("/speaklatest") is True
+    assert replayed == [1]
+
+
+def test_speaklatest_synthesizes_on_demand_when_nothing_was_spoken(
+        store, monkeypatch, capsys):
+    store["tts_enabled"] = False
+    _patch_speaklatest_env(
+        monkeypatch, latest_reply="Fresh unspoken reply.", cached=False)
     monkeypatch.setattr(
         interface.speech, "replay_latest_speech",
         lambda: pytest.fail("an empty buffer must not start MPV"))
+    spoken = []
+
+    def fake_speak(text, block=False):
+        spoken.append((text, block))
+        return "OK"
+
+    monkeypatch.setattr(interface, "speak", fake_speak)
 
     assert interface._handle_speaklatest_command("/speaklatest") is True
-    assert "Nothing has been completely spoken yet" in capsys.readouterr().out
+    assert spoken == [("Fresh unspoken reply.", True)]
+    assert "Synthesizing" in capsys.readouterr().out
 
 
-def test_speaklatest_replays_with_speak_on_and_autolisten_off(
+def test_speaklatest_synthesizes_when_the_cache_is_stale(
         store, monkeypatch):
-    store.update(tts_enabled=True, autolisten=False)
-    monkeypatch.setattr(interface, "HAS_MPV", True)
-    monkeypatch.setattr(interface.speech, "has_latest_speech", lambda: True)
-    calls = []
+    # The cache holds an older spoken reply while a newer one was never
+    # spoken: the latest reply must be synthesized, not the stale audio.
+    store["tts_enabled"] = True
+    _patch_speaklatest_env(
+        monkeypatch, latest_reply="newer reply",
+        spoken="older reply", cached=True)
     monkeypatch.setattr(
         interface.speech, "replay_latest_speech",
-        lambda: calls.append(1) or speech.SpeechResult(True, False))
+        lambda: pytest.fail("stale audio must not be replayed"))
+    spoken = []
+    monkeypatch.setattr(
+        interface, "speak",
+        lambda text, block=False: spoken.append((text, block)) or "OK")
 
     assert interface._handle_speaklatest_command("/speaklatest") is True
-    assert calls == [1]
+    assert spoken == [("newer reply", True)]
+
+
+def test_speaklatest_warns_when_no_reply_is_available(
+        store, monkeypatch, capsys):
+    store["tts_enabled"] = True
+    _patch_speaklatest_env(monkeypatch, latest_reply="", cached=False)
+    monkeypatch.setattr(
+        interface, "speak",
+        lambda *args, **kwargs: pytest.fail("nothing to synthesize"))
+
+    assert interface._handle_speaklatest_command("/speaklatest") is True
+    assert "no reply is available" in capsys.readouterr().out
 
 
 def test_speaklatest_reports_replay_failure(store, monkeypatch, capsys):
     store["tts_enabled"] = True
-    monkeypatch.setattr(interface, "HAS_MPV", True)
-    monkeypatch.setattr(interface.speech, "has_latest_speech", lambda: True)
+    _patch_speaklatest_env(
+        monkeypatch, latest_reply="the reply", spoken="the reply", cached=True)
     monkeypatch.setattr(
         interface.speech, "replay_latest_speech",
         lambda: speech.SpeechResult(False, False, "MPV replay failed"))
@@ -572,8 +633,8 @@ def test_speaklatest_reports_replay_failure(store, monkeypatch, capsys):
 def test_speaklatest_ctrl_c_warns_without_leaving_the_chat_loop(
         store, monkeypatch, capsys):
     store["tts_enabled"] = True
-    monkeypatch.setattr(interface, "HAS_MPV", True)
-    monkeypatch.setattr(interface.speech, "has_latest_speech", lambda: True)
+    _patch_speaklatest_env(
+        monkeypatch, latest_reply="the reply", spoken="the reply", cached=True)
 
     def interrupt_replay():
         raise KeyboardInterrupt
@@ -581,6 +642,28 @@ def test_speaklatest_ctrl_c_warns_without_leaving_the_chat_loop(
     monkeypatch.setattr(interface.speech, "replay_latest_speech", interrupt_replay)
     assert interface._handle_speaklatest_command("/speaklatest") is True
     assert "Replay interrupted" in capsys.readouterr().out
+
+
+def test_speaklatest_reports_synthesis_failure(store, monkeypatch, capsys):
+    store["tts_enabled"] = False
+    _patch_speaklatest_env(monkeypatch, latest_reply="a reply", cached=False)
+    monkeypatch.setattr(
+        interface, "speak",
+        lambda text, block=False: "[ERROR] every speech route failed")
+
+    assert interface._handle_speaklatest_command("/speaklatest") is True
+    out = capsys.readouterr().out
+    assert "did not finish" in out
+    assert "[ERROR] every speech route failed" in out
+
+
+def test_speaklatest_reports_interrupted_synthesis(store, monkeypatch, capsys):
+    store["tts_enabled"] = False
+    _patch_speaklatest_env(monkeypatch, latest_reply="a reply", cached=False)
+    monkeypatch.setattr(interface, "speak", lambda text, block=False: "Interrupted")
+
+    assert interface._handle_speaklatest_command("/speaklatest") is True
+    assert "Interrupted" in capsys.readouterr().out
 
 
 def test_speaklatest_rejects_arguments_and_leaves_other_commands_alone(
@@ -624,7 +707,8 @@ def test_speaklatest_runs_in_real_chat_loop_without_inference(
     monkeypatch.setattr(interface, "_other_sessions", lambda: [])
     monkeypatch.setattr(interface, "_start_whatsapp_runtime", lambda: False)
     monkeypatch.setattr(interface, "_notify_plugin_setups", lambda: None)
-    monkeypatch.setattr(interface.speech, "has_latest_speech", lambda: True)
+    _patch_speaklatest_env(
+        monkeypatch, latest_reply="the reply", spoken="the reply", cached=True)
     replayed = []
     monkeypatch.setattr(
         interface.speech, "replay_latest_speech",

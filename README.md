@@ -121,7 +121,7 @@ python -m web --port 5050
 
 Open the printed loopback URL (normally `http://127.0.0.1:5000/`). The browser UI uses native Web Components, ES modules, dialogs, Popover, and streaming fetch. Python parses and sanitizes Markdown with Mistune and Bleach; there is no React, npm install, frontend build step, or browser Markdown library. Responses stream over SSE, while one authenticated WebSocket carries settings, activity, and session revisions without recurring HTTP polling.
 
-- **Conversations:** The sidebar lists every `logs/session_*.json` record used by terminal session memory. Terminal and browser chats share the same IDs and JSON transcripts, with no Web/Terminal source labels or separate SQLite transcript. Sessions support resume, automatic titles, rename, delete, and chat/agent mode.
+- **Conversations:** The sidebar lists every `logs/session_*.json` record used by terminal session memory. Terminal and browser chats share the same IDs and JSON transcripts, with no Web/Terminal source labels or separate SQLite transcript. Sessions support resume, automatic titles (the question at first, then a short model-suggested name typed in over it after the first reply — a manual rename locks the title), rename, delete, and chat/agent mode.
 - **Navigation and reading:** Desktop conversation and composer gutters are 10%, mobile gutters are 5%, and short user messages shrink to fit. The sidebar collapses on desktop and mobile, and its desktop width is resizable with a pointer or keyboard.
 - **Answers and thinking:** Python-rendered Markdown, code blocks, tables, copy buttons, native reasoning, and working traces render in distinct channels. Expand thinking controls the default trace state.
 - **Voice and notifications:** Listen once and Auto listen use browser speech recognition. Speak and speaker buttons use Termux-AI's configured cloud speech rotation with Edge TTS fallback, streamed to browser audio rather than MPV. Raw PCM uses Web Audio; compressed audio uses media playback. Notifications use the Notification API when the page is in the background.
@@ -157,7 +157,7 @@ Saved chats have canonical `/sessions/<id>/` links, `/sessions` opens the sessio
 | `/autolisten true · false · toggle · status` | Control the automatic listen-and-send microphone loop |
 | `/speak true · false · toggle · status` | Control spoken replies, permission requests and questions |
 | `/setvoice`, `/setvoice status` | Choose the speech model and voices, or inspect the current selection |
-| `/speaklatest` | Replay the latest completely spoken reply from RAM without another synthesis request |
+| `/speaklatest` | Speak the latest reply — replay it from RAM when cached, or synthesize it on demand (works even when `/speak` is off and nothing was spoken) |
 | `start voice` / `stop voice` | Legacy switch: auto-listen + speak together |
 | `/expand` / `/collapse` (or `Ctrl+O`) | Toggle full tool/reasoning detail |
 | `/plugin list · status · enable · disable · setup · disconnect` | Manage plugins |
@@ -206,7 +206,7 @@ YOU > /setvoice         # choose a cloud model/voice and the edge-tts voice
 
 `/setvoice status` shows the active route and voices. In `auto` mode, speech starts with your preferred registered cloud model, tries the remaining registered routes after a failure, and finally uses `edge-tts`. Choose **edge-tts only** in `/setvoice` to disable cloud speech requests. Voice selections are remembered per model.
 
-Long replies are split at the latest suitable paragraph or sentence boundary within the model's character limit, with whitespace and hard-split fallbacks when necessary. Each chunk gets a fresh cloud-model attempt; if a later chunk falls back to Edge, already-played audio is not repeated. Playback waits for the actual audio duration instead of a flat 30-second cutoff. `/speaklatest` replays the latest complete reply from an in-process RAM cache without synthesis or network access; an incomplete or failed reply does not replace the previous complete cache.
+Long replies are split at the latest suitable paragraph or sentence boundary within the model's character limit, with whitespace and hard-split fallbacks when necessary. Each chunk gets a fresh cloud-model attempt; if a later chunk falls back to Edge, already-played audio is not repeated. Playback waits for the actual audio duration instead of a flat 30-second cutoff. `/speaklatest` speaks the latest complete reply: when the in-process RAM cache holds exactly that reply's audio it is replayed without synthesis or network access (an incomplete or failed reply does not replace the previous complete cache); when nothing was spoken — or `/speak` is off — the latest reply is synthesized on demand through the same cloud/Edge rotation, played, and kept in RAM so the next `/speaklatest` replays it without another request.
 
 The startup greeting belongs to hands-free voice mode: it plays only when **both** `/autolisten` and `/speak` are enabled. `/speak` by itself never greets you when the app opens.
 

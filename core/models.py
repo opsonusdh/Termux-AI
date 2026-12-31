@@ -70,8 +70,8 @@ def _slot(provider_id: str, name: str, max_tokens: int | None = None) -> dict:
 
 
 MODEL_SLOTS: list[dict] = [
-#    _slot("nvidia", "nvidia/nemotron-3-ultra-550b-a55b", 16384),
-#    _slot("nvidia", "thinkingmachines/inkling-2-mini", 131072),
+    _slot("nvidia", "nvidia/nemotron-3-ultra-550b-a55b", 16384),
+    _slot("nvidia", "thinkingmachines/inkling-2-mini", 131072),
     _slot("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b", 131072),
     _slot("nvidia", "nvidia/nemotron-3.5-lightning-30b-a3b", 16384),
     _slot("openrouter", "~recursive/flint-latest:free"),
@@ -88,7 +88,7 @@ AGENT_MODEL_SLOTS: list[dict] = [
     _slot("openrouter", "prime-intellect/intellect-4:free"),
 #    _slot("google", "gemini-4-hydrogen"),
 #    _slot("nvidia", "moonshotai/kimi-k3.1-pro", 65536),
-#    _slot("google", "gemini-flash-latest"),
+    _slot("google", "gemini-flash-latest"),
 #    _slot("nvidia", "minimaxai/minimax-m3.1-flash", 65536),
     _slot("nvidia", "z-ai/glm-5.3-flash", 131072),
     _slot("nvidia", "mistralai/mistral-large-4-1t-a52b", 262144),
@@ -136,6 +136,31 @@ DECISION_MODEL_SLOTS: list[dict] = [
         "provider_id": "google", "name": "gemini-3.5-flash",
         "api": "chat", "question": ("noul", "choice", "text"),
         "max_tokens": 256, "timeout": 15.0,
+    },
+]
+
+# Ordered conversation-naming rotation for the web interface.  After a
+# conversation's first reply, one of these routes is asked for a short
+# title phrase (web/server.py runs it in the background).  The list is
+# ordered cheapest-and-fastest first across the four chat providers and is
+# walked sequentially: a missing key or a failed call falls through to the
+# next route, and when none answers the title stays the question text.
+NAMING_MODEL_SLOTS: list[dict] = [
+    {
+        "provider_id": "groq", "name": "openai/gpt-oss-120b",
+        "api": "chat", "max_tokens": 64, "timeout": 8.0,
+    },
+    {
+        "provider_id": "nvidia", "name": "nvidia/nemotron-3.5-lightning-30b-a3b",
+        "api": "chat", "max_tokens": 64, "timeout": 8.0, "enable_thinking": False,
+    },
+    {
+        "provider_id": "google", "name": "gemini-flash-lite-latest",
+        "api": "chat", "max_tokens": 64, "timeout": 8.0,
+    },
+    {
+        "provider_id": "openrouter", "name": "~recursive/flint-latest:free",
+        "api": "chat", "max_tokens": 64, "timeout": 10.0,
     },
 ]
 
@@ -293,6 +318,7 @@ def free_route_violations(registries: dict | None = None) -> list[tuple[str, str
             "MODEL_SLOTS": MODEL_SLOTS,
             "AGENT_MODEL_SLOTS": AGENT_MODEL_SLOTS,
             "DECISION_MODEL_SLOTS": DECISION_MODEL_SLOTS,
+            "NAMING_MODEL_SLOTS": NAMING_MODEL_SLOTS,
             "SPEECH_MODEL_SLOTS": SPEECH_MODEL_SLOTS,
             "SUBAGENT_TIERS": SUBAGENT_TIERS,
         }

@@ -1661,6 +1661,41 @@ def create_app(
         def _emit_sse(payload: dict) -> None:
             sse_queue.put(payload)
 
+        def _spawn_title_naming(question: str, answer: str) -> None:
+            """Name the conversation in the background once its first reply
+            is saved.
+
+            One small fast model is asked for a short phrase, walking
+            ``NAMING_MODEL_SLOTS`` cheapest-first (see
+            ``suggest_conversation_title`` in core/tools.py).  When no route
+            answers the session simply keeps its question-as-title
+            placeholder, and a title renamed by the user is never
+            overwritten (``SessionStore.auto_title`` enforces the lock).
+            """
+
+            def _name() -> None:
+                try:
+                    from core.tools import suggest_conversation_title
+                    suggestion = suggest_conversation_title(question, answer)
+                    if not suggestion:
+                        return
+                    updated = store.auto_title(session_id, suggestion)
+                    if updated is None:
+                        return
+                    payload = {
+                        "type": "title",
+                        "title": updated["title"],
+                        "session": _session_page(store.get_session(session_id)),
+                    }
+                    _publish_event(payload)
+                    _emit_sse(payload)
+                except Exception as exc:  # naming must never break the turn
+                    runtime_log.log_note(f"conversation naming failed: {exc}", "error")
+
+            threading.Thread(
+                target=_name, name=f"orion-web-title-{session_id[:8]}", daemon=True
+            ).start()
+
         def _produce_turn() -> None:
             """Consume the runner and persist the outcome, thread-owned."""
             try:
@@ -1749,6 +1784,16 @@ def create_app(
                     if current["mode"] == "agent" and app_config.load_config().get("notify", True):
                         notifier.push("Termux-AI: Agent reply ready", current["title"])
                     _emit_sse(message_event)
+                    # The very first reply of a conversation replaces the
+                    # question-as-title placeholder with a model-suggested
+                    # phrase (in the background; the event above has already
+                    # reached the browser with the old title).
+                    if not any(message.get("role") == "assistant"
+                               for message in (current.get("messages") or [])):
+                        _spawn_title_naming(
+                            str(user_message.get("content") or ""),
+                            str(assistant.get("content") or ""),
+                        )
                 _publish_turn(broker.publish, session_id, run_id, {"type": "done"}, seq=_current_seq())
                 _emit_sse({"type": "done"})
             except Exception as exc:

@@ -71,14 +71,19 @@ class _UtteranceCapture:
         if audio:
             self._segments.append(_CachedSpeechSegment(audio, dict(slot)))
 
-    def commit(self) -> None:
-        """Atomically replace the last reply, never with an empty capture."""
+    def commit(self) -> bool:
+        """Atomically replace the last reply, never with an empty capture.
+
+        Returns whether a complete generation was actually published, so
+        the caller can tell a real success from a silent no-op.
+        """
         global _LATEST_SPEECH
         if not self._segments:
-            return
+            return False
         with _LATEST_SPEECH_LOCK:
             _LATEST_SPEECH = tuple(self._segments)
         self._segments.clear()
+        return True
 
 
 # No audio is written to disk or persistent state.  A thread-local capture
@@ -111,6 +116,25 @@ def has_latest_speech() -> bool:
     """Return whether a complete spoken reply is available for replay."""
     with _LATEST_SPEECH_LOCK:
         return bool(_LATEST_SPEECH)
+
+
+# The text the published audio cache was built from.  ``/speaklatest``
+# compares it with the latest assistant reply to tell a fresh cache from
+# one left over by an earlier, never-superseded utterance.
+_LATEST_SPEECH_TEXT: str = ""
+
+
+def note_spoken_text(text: str) -> None:
+    """Record the reply text the published audio cache was built from."""
+    global _LATEST_SPEECH_TEXT
+    with _LATEST_SPEECH_LOCK:
+        _LATEST_SPEECH_TEXT = str(text or "")
+
+
+def latest_spoken_text() -> str:
+    """Return the text behind the published cache ('' when nothing was)."""
+    with _LATEST_SPEECH_LOCK:
+        return _LATEST_SPEECH_TEXT
 
 
 @dataclass(frozen=True)

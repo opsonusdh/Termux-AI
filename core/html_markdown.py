@@ -112,9 +112,88 @@ UNINFORMATIVE_CLASS_TOKENS = {
     "wrapper", "inner", "outer", "content", "text", "main", "body", "page",
     "true", "false", "default", "primary", "secondary", "visible", "show",
     "hide", "open", "closed", "large", "small", "medium", "big",
+    "link", "button", "btn", "anchor", "href", "url", "outline", "focus", "group", "peer",
 }
 
 _WORDY_CLASS_RE = re.compile(r"^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$")
+
+
+# Regex patterns that identify utility-first CSS framework classes (Tailwind,
+# Bootstrap utilities, UnoCSS, Windi CSS, etc.). These classes describe
+# presentation only and carry no semantic meaning for a reader.
+_UTILITY_CLASS_PATTERNS = (
+    # Single-letter prefix + number/scale: p-4, m-2, w-1/2, h-full, max-w-3xl, min-h-screen
+    re.compile(r"^[a-z]-\d+(\.\d+)?$"),
+    re.compile(r"^[a-z]-\d+/\d+$"),
+    re.compile(r"^[a-z]-(full|screen|auto|initial|inherit|none|0)$"),
+    # Prefix + scale: max-w-3xl, min-h-screen, text-base, leading-tight
+    re.compile(r"^(max|min)-[a-z]+-(xs|sm|md|lg|xl|2xl|3xl|4xl|5xl|6xl|7xl|full|screen)$"),
+    re.compile(r"^(text|font|leading|tracking|opacity|z|order|flex|gap|space|divide|border|rounded|shadow|ring|inset|scale|rotate|translate|skew|origin|perspective|animate|duration|delay|ease|transition|will-change|transform|filter|backdrop|bg|from|via|to|gradient|grid|col|row|place|content|items|self|justify|align|flex|gap|space|divide)-[a-z0-9-]+$"),
+    # Arbitrary values: w-[300px], top-[10px], text-[#ff0000]
+    re.compile(r"^[a-z-]+-\[.+\]$"),
+    # State modifiers: hover:bg-blue-500, focus:ring-2, active:scale-95, dark:text-white
+    re.compile(r"^(hover|focus|active|disabled|group-hover|peer-hover|first|last|odd|even|visited|target|open|checked|default|required|valid|invalid|read-only|placeholder|file|marker|selection|before|after|first-letter|first-line|backdrop|dark|supports|has|where|not|is|any|host|host-context|slotted|deep|global|light|media|supports|layer|starting|page|print|screen|supports|container|supports)-.+$"),
+    # Color scales: text-red-500, bg-blue-100, border-gray-200, fill-current, stroke-current
+    re.compile(r"^(text|bg|border|fill|stroke|decoration|accent|caret|divide|ring|shadow|outline|gradient|from|via|to)-(transparent|current|inherit|black|white|slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)-(50|100|200|300|400|500|600|700|800|900|950)$"),
+    # Sizing scales: w-64, h-12, min-w-0, max-h-full, size-4
+    re.compile(r"^(min-|max-)?(w|h|size)-(xs|sm|md|lg|xl|2xl|3xl|4xl|5xl|6xl|7xl|full|screen|auto|min|max|fit|(\d+(\.\d+)?))$"),
+    # Spacing scales: p-4, m-2, px-4, py-2, mt-4, mb-2, ml-4, mr-2, gap-4, space-x-2, space-y-2,
+    # plus logical properties: ps-4 (padding-start), pe-4, ms-4 (margin-start), me-4
+    re.compile(r"^(p|m|px|py|pt|pr|pb|pl|ps|pe|mt|mr|mb|ml|ms|me|gap|space-x|space-y|inset-x|inset-y)-(xs|sm|md|lg|xl|2xl|3xl|4xl|5xl|6xl|7xl|full|screen|auto|(\d+(\.\d+)?))$"),
+    # Flex/grid: flex, grid, flex-1, flex-auto, flex-initial, flex-none, flex-row, flex-col, flex-wrap, flex-nowrap, flex-grow, flex-shrink, flex-basis, order-1, col-span-2, row-span-2, grid-cols-2, grid-rows-2
+    re.compile(r"^(flex|grid|col|row)-(start|end|span|auto|initial|inherit|none|row|col|wrap|nowrap|grow|shrink|basis|1|2|3|4|5|6|7|8|9|10|11|12)$"),
+    # Position: relative, absolute, fixed, sticky, static, inset-0, top-0, bottom-0, left-0, right-0, z-10,
+    # plus logical inset: start-0, end-0
+    re.compile(r"^(relative|absolute|fixed|sticky|static|inset|top|right|bottom|left|z|start|end)-(.+)$"),
+    # Display: block, inline, inline-block, hidden, flow-root, table, table-cell, table-row, table-caption
+    re.compile(r"^(block|inline|flow-root|table|table-caption|table-cell|table-column|table-column-group|table-footer-group|table-header-group|table-row-group|table-row|contents|list-item|hidden)$"),
+    # Overflow: overflow-auto, overflow-hidden, overflow-scroll, overflow-x-auto, overflow-y-auto, overflow-clip, overflow-visible
+    re.compile(r"^overflow-(auto|hidden|scroll|visible|clip|x-auto|x-hidden|x-scroll|y-auto|y-hidden|y-scroll)$"),
+    # Whitespace: whitespace-normal, whitespace-nowrap, whitespace-pre, whitespace-pre-line, whitespace-pre-wrap, whitespace-break-spaces
+    re.compile(r"^whitespace-(normal|nowrap|pre|pre-line|pre-wrap|break-spaces)$"),
+    # Text alignment: text-left, text-center, text-right, text-justify, text-start, text-end
+    re.compile(r"^text-(left|center|right|justify|start|end)$"),
+    # Font weight: font-thin, font-extralight, font-light, font-normal, font-medium, font-semibold, font-bold, font-extrabold, font-black
+    re.compile(r"^font-(thin|extralight|light|normal|medium|semibold|bold|extrabold|black)$"),
+    # Tracking: tracking-tighter, tracking-tight, tracking-normal, tracking-wide, tracking-wider, tracking-widest
+    re.compile(r"^tracking-(tighter|tight|normal|wide|wider|widest)$"),
+    # Leading: leading-none, leading-tight, leading-snug, leading-normal, leading-relaxed, leading-loose
+    re.compile(r"^leading-(none|tight|snug|normal|relaxed|loose|3|4|5|6|7|8|9|10)$"),
+    # Break: break-normal, break-words, break-all, break-keep
+    re.compile(r"^break-(normal|words|all|keep)$"),
+    # Decoration: underline, line-through, no-underline
+    re.compile(r"^(underline|line-through|no-underline)$"),
+    # Transform: uppercase, lowercase, capitalize, normal-case
+    re.compile(r"^(uppercase|lowercase|capitalize|normal-case)$"),
+    # Align: align-baseline, align-top, align-middle, align-bottom, align-text-top, align-text-bottom
+    re.compile(r"^align-(baseline|top|middle|bottom|text-top|text-bottom)$"),
+    # Bare utility class names (no dash): flex, grid, block, inline, hidden, absolute, relative, fixed, static, sticky
+    re.compile(r"^(flex|grid|block|inline|hidden|absolute|relative|fixed|static|sticky|inline-block|inline-flex|inline-grid|flow-root|table|table-caption|table-cell|table-column|table-column-group|table-footer-group|table-header-group|table-row-group|table-row|contents|list-item)$"),
+    # Margin/padding shorthands: mx-auto, my-4, mx-4, ms-auto, ps-4, pe-4, me-4, etc.
+    re.compile(r"^(m|p|mx|my|mt|mr|mb|ml|ms|me|px|py|pt|pr|pb|pl|ps|pe)-(auto|0|xs|sm|md|lg|xl|2xl|3xl|4xl|5xl|6xl|7xl|full|screen|\d+(\.\d+)?)$"),
+    # Pointer events, outline, cursor, user-select, resize, appearance
+    re.compile(r"^(pointer-events|outline|cursor|user-select|resize|appearance)-(none|auto|default|pointer|text|move|not-allowed|grab|grabbing|ew|ns|nwse|nesw|col-resize|row-resize|all|vertical|horizontal|contain|cover|none|inherit)$"),
+    # Outline bare: outline-none, outline-link, outline-offset-*
+    re.compile(r"^outline-(none|auto|link|offset-\d+)$"),
+    # Cursor bare
+    re.compile(r"^cursor-(auto|default|pointer|wait|text|move|help|not-allowed|grab|grabbing|e-resize|n-resize|ne-resize|nw-resize|w-resize|sw-resize|s-resize|se-resize|ew-resize|ns-resize|nesw-resize|nwse-resize|col-resize|row-resize|all-scroll|zoom-in|zoom-out)$"),
+    # Common utility classes that are single words or hyphenated: outline-none, pointer-events-none, etc.
+    re.compile(r"^(outline|pointer|events|select|resize|appearance)-(none|auto)$"),
+    # Object fit: object-cover, object-contain, object-fill, object-none, object-scale-down
+    re.compile(r"^object-(contain|cover|fill|none|scale-down|bottom|center|left|right|top)$"),
+    # Aspect ratio: aspect-auto, aspect-square, aspect-video, aspect-[4/3]
+    re.compile(r"^aspect-(auto|square|video)|^aspect-\[\d+/\d+\]$"),
+)
+
+
+def _is_utility_class(token: str) -> bool:
+    """True if the class token matches a utility-first CSS framework pattern."""
+    for pattern in _UTILITY_CLASS_PATTERNS:
+        if pattern.match(token):
+            return True
+    return False
+
+
 
 
 # ── small helpers ────────────────────────────────────────────────────────────
@@ -582,6 +661,8 @@ def _label_from_class(el: Tag) -> str:
             return token.replace("-", " ").replace("_", " ")
     for token in _classes(el):
         if token in UNINFORMATIVE_CLASS_TOKENS or token in VALUE_CLASS_TOKENS:
+            continue
+        if _is_utility_class(token):
             continue
         if len(token) < 2 or len(token) > 40:
             continue

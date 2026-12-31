@@ -318,6 +318,11 @@
     .session-spinner { animation: session-spin .8s linear infinite; }
     @keyframes session-spin { to { transform: rotate(360deg); } }
   }
+  /* Conversation auto-naming: while a suggested title is being retyped
+     (backspace erase, then typing — web/static/app.js #animateTitle) a
+     terminal-style caret rides the text in the topbar heading and in every
+     session row, so the transition reads as typing rather than flicker. */
+  .title-typing::after { content: ""; display: inline-block; width: 2px; height: .92em; margin-left: 2px; vertical-align: -.12em; background: var(--focus); }
   .session-details { display: flex; grid-column: 1 / -1; align-items: center; justify-content: space-between; gap: 8px; }
   .session-time, .session-message-count { color: var(--faint); font: 10px var(--font-mono); }
   .session-empty { margin: 24px 10px; color: var(--muted); font-size: 13px; line-height: 1.7; }

@@ -502,6 +502,40 @@ class TestTheMarkdownConverter:
         out = self._md('<label>Name</label><input value="Orion">')
         assert "Orion" in out
 
+    def test_css_utility_classes_do_not_become_labels(self):
+        # Utility-first frameworks (Tailwind and friends) put presentation
+        # classes on everything.  They are not labels, so a Tailwind page
+        # must not come out as nested "p 4 / flex / max w 3xl" junk.
+        html = ('<div class="max-w-3xl p-4 relative">'
+                '<p class="flex text-base font-bold">Hello</p>'
+                '<span class="mx-auto outline-none cursor-pointer w-64">X</span>'
+                '</div>')
+        out = self._md(html)
+        for junk in ("max w 3xl", "p 4", "flex", "relative",
+                     "text base", "font bold", "mx auto",
+                     "outline none", "cursor pointer", "w 64"):
+            assert junk not in out.lower().replace("**", "")
+        assert "Hello" in out
+
+    def test_logical_and_object_utilities_do_not_become_labels(self):
+        # ps-11 (padding-start), start-0 (logical inset) and object-cover
+        # leaked through the first version of the utility filter.
+        html = ('<img class="object-cover start-0 ps-11" src="x.png" alt="A">'
+                '<p class="end-0 me-4 aspect-video">Tail</p>')
+        out = self._md(html)
+        for junk in ("object cover", "start 0", "ps 11", "end 0", "me 4",
+                     "aspect video"):
+            assert junk not in out.lower().replace("**", "")
+        assert "A" in out
+
+    def test_semantic_classes_still_become_labels(self):
+        # The utility filter must not swallow class names that carry
+        # meaning -- the label is the only clue to what the value is.
+        out = self._md('<div class="product-card"><span class="price">$9</span>'
+                       '<span class="article-title">News</span></div>')
+        assert "**price**: $9" in out or "- **price**: $9" in out
+        assert "article title" in out.lower().replace("**", "")
+
 
 class TestFindingElements:
     def _soup(self, html):

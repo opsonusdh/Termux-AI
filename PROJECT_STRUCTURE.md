@@ -297,7 +297,7 @@ reflection.attempt_correction()
 | `/session new` | Close the current conversation context; keep mode/plugins |
 | `/session list\|new\|resume\|save\|delete\|draft` | Manage persisted sessions; resume prints readable chat |
 | `/uploadcap size\|status` | Set or inspect the remote browser per-file upload cap |
-| `/speaklatest` | Replay the latest complete spoken reply from RAM |
+| `/speaklatest` | Speak the latest reply — replay from RAM when cached, synthesize on demand otherwise |
 | `/plugin list\|status\|setup\|enable\|disable\|disconnect` | Plugin state and activation |
 | `/help` / `/commands` | The command list |
 

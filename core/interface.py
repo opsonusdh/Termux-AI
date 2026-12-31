@@ -723,24 +723,44 @@ def _handle_setvoice_command(command_low: str) -> bool:
     return True
 
 
+# The newest completed assistant reply, kept for on-demand /speaklatest
+# synthesis when it was never spoken (or the RAM cache holds an older one).
+_LATEST_REPLY_TEXT = ""
+
+
+def _remember_latest_reply(reply: str) -> None:
+    """Keep the newest completed reply text for /speaklatest."""
+    global _LATEST_REPLY_TEXT
+    text = str(reply or "").strip()
+    if text:
+        _LATEST_REPLY_TEXT = text
+
+
 def _handle_speaklatest_command(command_low: str) -> bool:
-    """Replay the latest completely spoken reply from this process's RAM."""
+    """Speak the latest assistant reply: replay RAM audio or synthesize it.
+
+    Works regardless of the ``/speak`` switch.  When the RAM cache holds the
+    audio of exactly the latest reply, it is replayed without synthesis or
+    network.  Otherwise — nothing was ever spoken, speak was off, or the
+    cache is an older reply — the latest reply text is synthesized through
+    the normal cloud/Edge rotation, played, and kept in RAM so the next
+    /speaklatest replays it without another request.
+    """
     if command_low.startswith("/speaklatest "):
         print(ui.notice("warn", "Usage: /speaklatest"))
         return True
     if command_low != "/speaklatest":
         return False
 
-    if not _read_config().get("tts_enabled", False):
+    if not HAS_MPV:
         print(ui.notice(
-            "warn", "Speak is OFF — use /speak on before /speaklatest."))
-    elif not speech.has_latest_speech():
-        print(ui.notice(
-            "warn", "Nothing has been completely spoken yet in this session."))
-    elif not HAS_MPV:
-        print(ui.notice(
-            "warn", "MPV is unavailable, so the cached audio cannot be replayed."))
-    else:
+            "warn", "MPV is unavailable, so audio cannot be played."))
+        return True
+
+    latest_text = _LATEST_REPLY_TEXT.strip()
+    spoken_text = speech.latest_spoken_text().strip()
+    if speech.has_latest_speech() and (
+            not latest_text or spoken_text == latest_text):
         try:
             result = speech.replay_latest_speech()
         except KeyboardInterrupt:
@@ -749,6 +769,21 @@ def _handle_speaklatest_command(command_low: str) -> bool:
         if not result.played:
             print(ui.notice(
                 "warn", result.detail or "Cached audio could not be replayed."))
+        return True
+
+    if not latest_text:
+        print(ui.notice(
+            "warn",
+            "Nothing has been spoken yet and no reply is available "
+            "to synthesize in this session."))
+        return True
+
+    print(ui.notice("info", "Synthesizing the latest reply…"))
+    status = speak(latest_text, block=True)
+    if status != "OK":
+        print(ui.notice(
+            "muted" if status == "Interrupted" else "warn",
+            f"Speaking the latest reply did not finish: {status}"))
     return True
 
 
@@ -2143,6 +2178,7 @@ def chat_loop():
             narration_only = _finish_streamed_reply(
                 streamer, "AI (Voice) >", reply)
             if not narration_only:
+                _remember_latest_reply(reply)
                 speak(reply, block=True)
             runtime_log.log_assistant_reply(reply, voice=True)
             history.append({"role": "user",      "content": greeting_prompt})
@@ -2298,11 +2334,14 @@ def chat_loop():
         # Legacy project runner: /agent auto
         if command_low in ("/agent auto", "agent auto"):
             from core.agent_auto import run_agent_steps
+
+            def _on_agent_auto_result(result: str) -> None:
+                print(render_markdown_terminal(f"**Agent Status:** {result}"))
+                _remember_latest_reply(str(result))
+
             run_agent_steps(
                 voice=config.get("tts_enabled", False) and HAS_TTS,
-                on_result=lambda result: print(
-                    render_markdown_terminal(f"**Agent Status:** {result}")
-                ),
+                on_result=_on_agent_auto_result,
             )
             # Send notification when agent auto work is done
             if config.get("notify", True):
@@ -2331,8 +2370,10 @@ def chat_loop():
                     narration_only = _finish_streamed_reply(
                         streamer, "Agent AI >", reply)
                     runtime_log.log_assistant_reply(reply, agent=True)
-                    if config.get("tts_enabled") and HAS_TTS and not narration_only:
-                        speak(reply, block=True)
+                    if not narration_only:
+                        _remember_latest_reply(reply)
+                        if config.get("tts_enabled") and HAS_TTS:
+                            speak(reply, block=True)
                     metadata = get_last_response_metadata()
                     assistant_msg = {"role": "assistant", "content": reply}
                     if metadata.get("reasoning_details"):
@@ -2451,8 +2492,10 @@ def chat_loop():
             narration_only = _finish_streamed_reply(
                 streamer, "Agent AI >", reply)
             runtime_log.log_assistant_reply(reply, agent=True)
-            if config.get("tts_enabled") and HAS_TTS and not narration_only:
-                speak(reply, block=True)
+            if not narration_only:
+                _remember_latest_reply(reply)
+                if config.get("tts_enabled") and HAS_TTS:
+                    speak(reply, block=True)
             metadata = get_last_response_metadata()
             assistant_msg = {"role": "assistant", "content": reply}
             if metadata.get("reasoning_details"):
@@ -2514,8 +2557,10 @@ def chat_loop():
             runtime_log.log_assistant_reply(reply)
 
         narration_only = _finish_streamed_reply(streamer, header, reply)
-        if config.get("tts_enabled") and HAS_TTS and not narration_only:
-            speak(reply, block=True)
+        if not narration_only:
+            _remember_latest_reply(reply)
+            if config.get("tts_enabled") and HAS_TTS:
+                speak(reply, block=True)
 
         # Close the chunk with the final reply, then trigger background summarization.
         _cm.close_chunk(reply)

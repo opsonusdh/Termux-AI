@@ -411,6 +411,9 @@ class SessionStore:
                 if len(clean_title) > 120:
                     raise ValueError("title cannot exceed 120 characters")
                 record["title"] = clean_title
+                # A rename typed by a person locks the title: the model
+                # suggestion route (auto_title) must never overwrite it.
+                record["title_locked"] = True
             if mode is not None:
                 if mode not in _VALID_MODES:
                     raise ValueError("mode must be 'chat' or 'agent'")
@@ -418,6 +421,31 @@ class SessionStore:
             if title is None and mode is None:
                 return self._session_dict(canonical, record, path, full=True)
             self._migrate(record)
+            record["updated"] = _now()
+            self._write(path, record)
+            return self._session_dict(canonical, record, path, full=True)
+
+    def auto_title(self, session_id: str, title: str) -> dict | None:
+        """Apply a model-suggested title unless the user renamed the chat.
+
+        The web conversation-naming route calls this in the background after
+        a session's first reply.  A manual rename goes through
+        ``update_session``, which locks the title; a locked title is never
+        replaced here — ``None`` tells the caller the suggestion was
+        declined, and the session keeps its current title.
+        """
+        clean_title = " ".join(str(title or "").split()).strip()
+        if not clean_title:
+            return None
+        if len(clean_title) > 120:
+            clean_title = clean_title[:120].rstrip() or clean_title[:120]
+        with _STORE_LOCK:
+            canonical = _safe_id(session_id)
+            path, record = self._read(canonical)
+            if record.get("title_locked"):
+                return None
+            self._migrate(record)
+            record["title"] = clean_title
             record["updated"] = _now()
             self._write(path, record)
             return self._session_dict(canonical, record, path, full=True)

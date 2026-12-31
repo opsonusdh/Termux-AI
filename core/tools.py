@@ -3541,13 +3541,15 @@ def _wait_for_port(port: int, timeout: float = 15.0) -> bool:
 
 # ── CDP (Chrome DevTools Protocol) WEBSOCKET HELPERS ──────────────────────────────
 
-def _send_cdp(ws, method: str, params: dict | None = None, msg_id: int = 1, timeout: float = 10) -> dict:
+def _send_cdp(ws, method: str, params: dict | None = None, msg_id: int = 1, timeout: float = 10, session: dict | None = None) -> dict:
     """
     Send a Chrome DevTools Protocol command over a WebSocket connection
     and return the matching response.
 
     CDP sends both command responses (with matching 'id') and event
     notifications (no 'id'). We read until we get the response we want.
+    If a session dict is provided, any event notifications received while
+    waiting are captured into session["cdp_events"].
     """
     msg: dict = {"id": msg_id, "method": method}
     if params:
@@ -3567,12 +3569,178 @@ def _send_cdp(ws, method: str, params: dict | None = None, msg_id: int = 1, time
             data = json.loads(raw)
         except (json.JSONDecodeError, TypeError):
             continue
+        # Event notifications have no 'id' field; capture them if session provided
+        if session is not None and isinstance(data, dict) and "id" not in data:
+            method_name = data.get("method")
+            if method_name in ("Runtime.consoleAPICalled", "Runtime.exceptionThrown", "Log.entryAdded"):
+                session.setdefault("cdp_events", []).append(data)
+            continue
         if isinstance(data, dict) and "id" in data and data["id"] == msg_id:
             return data
     return {"error": {"message": "timeout waiting for CDP response"}}
 
 
-def _wait_for_load(ws, timeout: float = 12.0, msg_id: int = 4) -> tuple:
+def _drain_cdp_events(ws, session: dict, max_wait: float = 0.5) -> list[dict]:
+    """
+    Drain any pending CDP event notifications from the websocket.
+
+    CDP sends events like Runtime.consoleAPICalled, Runtime.exceptionThrown,
+    Log.entryAdded without an 'id' field. These arrive asynchronously and
+    would otherwise be read by the next _send_cdp call and discarded.
+    This function collects them into session["cdp_events"] and returns
+    the newly captured events formatted for display.
+    """
+    import select
+    events = []
+    sock = getattr(ws, "sock", None)
+    if not sock:
+        return events
+    deadline = time.monotonic() + max_wait
+    while time.monotonic() < deadline:
+        r, _, _ = select.select([sock], [], [], 0.05)
+        if not r:
+            break
+        try:
+            raw = ws.recv()
+        except Exception:
+            break
+        if not raw:
+            continue
+        try:
+            data = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        # Event notifications have no 'id' field; responses do.
+        if isinstance(data, dict) and "id" not in data:
+            method = data.get("method")
+            if method in ("Runtime.consoleAPICalled", "Runtime.exceptionThrown", "Log.entryAdded"):
+                events.append(data)
+    if events:
+        session.setdefault("cdp_events", []).extend(events)
+    return events
+
+
+def _format_cdp_events(events: list[dict]) -> str:
+    """Format captured CDP events into a human-readable summary."""
+    if not events:
+        return ""
+    # Deduplicate events based on their signature
+    seen = set()
+    unique_events = []
+    for ev in events:
+        method = ev.get("method")
+        params = ev.get("params", {})
+        if method == "Runtime.consoleAPICalled":
+            ctype = params.get("type", "log")
+            args = params.get("args", [])
+            text = " ".join(str(a.get("value", a.get("description", ""))) for a in args)
+            sig = f"console:{ctype}:{text}"
+        elif method == "Runtime.exceptionThrown":
+            details = params.get("exceptionDetails", {})
+            exc = details.get("exception", {})
+            desc = exc.get("description") or exc.get("value") or details.get("text", "Uncaught exception")
+            first_line = str(desc).split("\n")[0]
+            sig = f"exception:{first_line}"
+        elif method == "Log.entryAdded":
+            entry = params.get("entry", {})
+            level = entry.get("level", "info")
+            text = entry.get("text", "")
+            url = entry.get("url", "")
+            sig = f"log:{level}:{text}:{url}"
+        else:
+            sig = str(ev)
+        if sig not in seen:
+            seen.add(sig)
+            unique_events.append(ev)
+    lines = ["--- console / network events ---"]
+    for ev in unique_events:
+        method = ev.get("method")
+        params = ev.get("params", {})
+        if method == "Runtime.consoleAPICalled":
+            ctype = params.get("type", "log")
+            # Only show warnings, errors, and assertions -- skip regular logs
+            if ctype not in ("warning", "error", "assert"):
+                continue
+            level = "warning" if ctype == "warning" else "error"
+            args = params.get("args", [])
+            parts = []
+            for a in args:
+                if "value" in a:
+                    val = a["value"]
+                    if isinstance(val, (dict, list)):
+                        try:
+                            parts.append(json.dumps(val, ensure_ascii=False))
+                        except Exception:
+                            parts.append(str(val))
+                    else:
+                        parts.append(str(val))
+                elif a.get("preview", {}).get("properties"):
+                    props = a["preview"]["properties"]
+                    items = [f"{p.get('name', '')}: {p.get('value', '')}" for p in props]
+                    subtype = a["preview"].get("subtype")
+                    if subtype == "array":
+                        parts.append(f"[{', '.join(items)}]")
+                    else:
+                        parts.append(f"{{{', '.join(items)}}}")
+                elif a.get("description"):
+                    parts.append(a["description"])
+                else:
+                    parts.append(a.get("type", ""))
+            text = " ".join(parts)
+            frames = params.get("stackTrace", {}).get("callFrames", [])
+            loc = ""
+            if frames:
+                f = frames[0]
+                u = f.get("url", "")
+                ln = f.get("lineNumber")
+                cn = f.get("columnNumber")
+                if u:
+                    loc = f" ({u}:{ln}:{cn})"
+                elif ln is not None:
+                    loc = f" (line {ln}:{cn})"
+            lines.append(f"[{level.upper()}] {text}{loc}")
+
+        elif method == "Runtime.exceptionThrown":
+            details = params.get("exceptionDetails", {})
+            exc = details.get("exception", {})
+            desc = exc.get("description") or exc.get("value") or details.get("text", "Uncaught exception")
+            first_line = str(desc).split("\n")[0]
+            url = details.get("url", "")
+            ln = details.get("lineNumber")
+            cn = details.get("columnNumber")
+            if not url and details.get("stackTrace", {}).get("callFrames"):
+                f = details["stackTrace"]["callFrames"][0]
+                url = f.get("url", "")
+                if ln is None:
+                    ln = f.get("lineNumber")
+                if cn is None:
+                    cn = f.get("columnNumber")
+            loc = ""
+            if url:
+                loc = f" ({url}:{ln}:{cn})"
+            elif ln is not None:
+                loc = f" (line {ln}:{cn})"
+            lines.append(f"[ERROR] {first_line}{loc}")
+
+        elif method == "Log.entryAdded":
+            entry = params.get("entry", {})
+            level = entry.get("level", "info")
+            source = entry.get("source", "log")
+            text = entry.get("text", "")
+            url = entry.get("url", "")
+            ln = entry.get("lineNumber")
+            src_str = f"({source}) " if source and source not in ("console", "exception") else ""
+            loc = ""
+            if url:
+                loc = f" [{url}]"
+            elif ln is not None:
+                loc = f" (line {ln})"
+            lines.append(f"[{level.upper()}] {src_str}{text}{loc}")
+
+    return "\n".join(lines)
+
+
+def _wait_for_load(ws, timeout: float = 12.0, msg_id: int = 4, session: dict | None = None) -> tuple:
     """
     Poll document.readyState until 'complete' or timeout.
 
@@ -3591,7 +3759,7 @@ def _wait_for_load(ws, timeout: float = 12.0, msg_id: int = 4) -> tuple:
         resp = _send_cdp(ws, "Runtime.evaluate", {
             "expression": "document.readyState",
             "returnByValue": True
-        }, msg_id)
+        }, msg_id, session=session)
         msg_id += 1
         result = resp.get("result", {}).get("result", {})
         val = result.get("value", "loading")
@@ -3613,13 +3781,13 @@ def _wait_for_load(ws, timeout: float = 12.0, msg_id: int = 4) -> tuple:
     return False, msg_id
 
 
-def _evaluate_js(ws, js: str, msg_id: int = 6, timeout: float = 10) -> tuple:
+def _evaluate_js(ws, js: str, msg_id: int = 6, timeout: float = 10, session: dict | None = None) -> tuple:
     """Evaluate JavaScript in the page context and return (value, error)."""
     resp = _send_cdp(ws, "Runtime.evaluate", {
         "expression": js,
         "returnByValue": True,
         "awaitPromise": True
-    }, msg_id, timeout=timeout)
+    }, msg_id, timeout=timeout, session=session)
 
     if "error" in resp:
         return None, resp["error"].get("message", "CDP error")
@@ -4076,7 +4244,7 @@ def _type_text(ws, text: str, msg_id: int) -> bool:
     return True
 
 
-def _perform_actions(ws, actions: list, start_msg_id: int) -> tuple:
+def _perform_actions(ws, actions: list, start_msg_id: int, session: dict | None = None) -> tuple:
     """
     Perform a sequence of actions (click, input, wait, scroll, press, select,
     evaluate).
@@ -4253,7 +4421,7 @@ def _perform_actions(ws, actions: list, start_msg_id: int) -> tuple:
                 elif direction not in ("down", "bottom"):
                     delta = abs(delta)
                 js = "window.scrollBy(0, %d);" % int(delta)
-            _evaluate_js(ws, js, msg_id=msg_id)
+            _evaluate_js(ws, js, msg_id=msg_id, session=session)
             msg_id += 1
             results.append("scrolled")
 
@@ -4305,7 +4473,7 @@ def _perform_actions(ws, actions: list, start_msg_id: int) -> tuple:
                 "el.dispatchEvent(new Event('change',{bubbles:true}));"
                 "return 'ok';})()"
             )
-            result, err = _evaluate_js(ws, js, msg_id=msg_id)
+            result, err = _evaluate_js(ws, js, msg_id=msg_id, session=session)
             msg_id += 1
             if err:
                 results.append("select error: " + str(err))
@@ -4319,7 +4487,7 @@ def _perform_actions(ws, actions: list, start_msg_id: int) -> tuple:
                 return (False,
                         "Evaluate action requires an 'expression' field",
                         msg_id, results)
-            result, err = _evaluate_js(ws, expr, msg_id=msg_id)
+            result, err = _evaluate_js(ws, expr, msg_id=msg_id, session=session)
             msg_id += 1
             if err:
                 results.append("evaluate error: " + str(err))
@@ -4346,13 +4514,19 @@ def _perform_actions(ws, actions: list, start_msg_id: int) -> tuple:
         else:
             return (False, "Unknown action type: " + str(action_type), msg_id, results)
 
+        # Only wait for page load after actions that can cause navigation.
+        # click: links and buttons navigate.  press: Enter submits the enclosing
+        # form.  select: onchange handlers navigate on some pages.  evaluate:
+        # arbitrary JavaScript can assign window.location.  input, scroll, find
+        # and wait never navigate on their own, so they just honour wait_after.
         if wait_after > 0:
             time.sleep(wait_after)
-            # Wait for any navigation/load triggered by the action
-            _loaded, msg_id = _wait_for_load(ws, timeout=10, msg_id=msg_id)
+            if action_type in ("click", "press", "select", "evaluate"):
+                # The action might have triggered navigation; wait for the
+                # new page to load so the extraction does not race it.
+                _loaded, msg_id = _wait_for_load(ws, timeout=10, msg_id=msg_id, session=session)
 
     return (True, "", msg_id, results)
-
 
 def _cleanup_chrome(proc) -> None:
     """Terminate Chrome subprocess and all its children, then clean up user data."""
@@ -4550,14 +4724,20 @@ def _web_scrape_fallback(url: str, selector: str = None, max_chars: int = 12000,
     Best-effort handling of actions:
       - input: fills the form field and submits the enclosing form (POST or GET).
       - click: if the element is an <a> link, follows its href to fetch the target URL.
+      - find:  lists the clickable elements (tag, text, selector) so a later
+        click can be aimed by label or index.
       - wait:  no-op (pass-through).
+      - scroll: no-op (pass-through, noted).
+      - press: no-op (pass-through, noted).
+      - select: no-op (pass-through, noted).
+      - evaluate: no-op (pass-through, noted).
     Actions that cannot be fulfilled are noted in the output, and text extraction
     proceeds on whatever page state is available.
     """
     try:
         headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"}
         action_notes = []
-
+        resp = None
         # Process actions before fetching the final page
         if actions:
             for i, action in enumerate(actions):
@@ -4571,11 +4751,33 @@ def _web_scrape_fallback(url: str, selector: str = None, max_chars: int = 12000,
                     time.sleep(min(aw, 3.0))
                     continue
 
+                if atype == "scroll":
+                    # Scrolling is a no-op in fallback mode (no JS execution)
+                    action_notes.append(f"[NOTE] Scroll action ignored in fallback mode: {aselect or atext or 'unknown target'}")
+                    continue
+
+                if atype == "press":
+                    # Key presses are a no-op in fallback mode
+                    key = action.get("key", "Enter")
+                    action_notes.append(f"[NOTE] Press key '{key}' ignored in fallback mode")
+                    continue
+
+                if atype == "select":
+                    # No JS execution, so onchange handlers cannot fire
+                    value = action.get("value", action.get("text", ""))
+                    action_notes.append(f"[NOTE] Select option '{value}' ignored in fallback mode (no JS execution): {aselect}")
+                    continue
+
+                if atype == "evaluate":
+                    # JavaScript evaluation is a no-op in fallback mode
+                    expr = action.get("expression", "")
+                    action_notes.append(f"[NOTE] Evaluate expression ignored in fallback mode: {expr[:80]}{'...' if len(expr) > 80 else ''}")
+                    continue
+
                 # Fetch the page so we can find the element
                 resp = requests.get(url, headers=headers, timeout=12)
                 resp.raise_for_status()
                 soup = BeautifulSoup(resp.text, "html.parser")
-
                 if atype == "find":
                     # List the clickable things, so a click can be aimed by
                     # label instead of by guessed coordinates.
@@ -4674,12 +4876,12 @@ def _web_scrape_fallback(url: str, selector: str = None, max_chars: int = 12000,
                         time.sleep(min(aw, 3.0))
                     continue
 
-                if atype not in ("click", "input", "wait", "find"):
+                if atype not in ("click", "input", "wait", "find", "scroll", "press", "select", "evaluate"):
                     action_notes.append(f"[WARNING] Unknown action type: {atype}")
 
         # Final fetch and extraction — use the last response from the actions loop
         # if available, otherwise do a fresh GET.
-        if actions and 'resp' in dir() and resp is not None:
+        if resp is not None:
             # Use the last response from the actions loop
             pass
         else:
@@ -4726,7 +4928,6 @@ def _web_scrape_fallback(url: str, selector: str = None, max_chars: int = 12000,
         return text[:max_chars] if len(text) > max_chars else text
     except Exception as e:
         return f"[ERROR] Web scrape failed: {e}"
-
 
 
 
@@ -5117,9 +5318,12 @@ def _browser_wait_for_content(session: dict,
         session["_content_fp_since"] = quiet_since
         if (info.get("ready") == "complete"
                 and (now - quiet_since) >= _BROWSER_CONTENT_SETTLE):
+            # Drain any CDP events that arrived during the wait
+            _drain_cdp_events(ws, session, max_wait=0.1)
             return {"settled": True, "waited": round(now - started, 2),
                     "info": info}
         if now >= deadline:
+            _drain_cdp_events(ws, session, max_wait=0.1)
             return {"settled": False, "waited": round(now - started, 2),
                     "info": info}
         time.sleep(_BROWSER_CONTENT_POLL)
@@ -5570,12 +5774,14 @@ def _browser_start(url: str = "") -> tuple[dict | None, str]:
         "user_data_dir": user_data_dir, "url": url, "title": "",
         "created": time.time(), "last_used": time.time(),
         "msg_id": 4, "screenshots": 0,
+        "cdp_events": [],  # captured console warnings, errors, exceptions, network errors
     }
-    _send_cdp(ws, "Runtime.enable", {}, 1)
-    _send_cdp(ws, "Page.enable", {}, 2)
+    _send_cdp(ws, "Runtime.enable", {}, 1, session=session)
+    _send_cdp(ws, "Page.enable", {}, 2, session=session)
+    _send_cdp(ws, "Log.enable", {}, 3, session=session)
 
     if url:
-        nav = _send_cdp(ws, "Page.navigate", {"url": url}, session["msg_id"])
+        nav = _send_cdp(ws, "Page.navigate", {"url": url}, session["msg_id"], session=session)
         session["msg_id"] += 1
         if "error" in nav:
             err = nav.get("error", {})
@@ -5583,7 +5789,7 @@ def _browser_start(url: str = "") -> tuple[dict | None, str]:
             _browser_destroy(session)
             return None, f"[ERROR] Navigation to {url} failed: {err_msg}"
         _loaded, session["msg_id"] = _wait_for_load(
-            ws, timeout=15, msg_id=session["msg_id"])
+            ws, timeout=15, msg_id=session["msg_id"], session=session)
         # The page can report a finished load while its background script is
         # still filling the result list, so the content is given a moment to
         # settle before anything is read from it.
@@ -5684,7 +5890,7 @@ def browser(
         action_results: list[str] = []
         if actions:
             ok, msg, mid, action_results = _perform_actions(
-                session["ws"], actions, session["msg_id"])
+                session["ws"], actions, session["msg_id"], session=session)
             session["msg_id"] = mid
             if not ok:
                 return "[ERROR] Action failed: " + msg
@@ -5703,10 +5909,16 @@ def browser(
         html_text = ""
         if extract_html:
             html_text = _browser_extract_html(session, selector)
+
+        # Drain any CDP events captured during page load/actions
+        _drain_cdp_events(session["ws"], session, max_wait=0.1)
+        cdp_events_text = _format_cdp_events(session.get("cdp_events", []))
+
         out = (_browser_header(session, shot)
                + "\n--- page (markdown) ---\n" + content
                + ("\n--- page html ---\n" + html_text if extract_html else "")
                + (_format_action_results(action_results) if action_results else "")
+               + (("\n" + cdp_events_text) if cdp_events_text else "")
                + _browser_content_note(ready)
                + ("\n[Keep using browser_id='" + session["id"]
                   + "' to interact with this page.]"
@@ -5730,13 +5942,13 @@ def browser(
             if not url:
                 return "[ERROR] browser(action='navigate') requires a url."
             nav = _send_cdp(session["ws"], "Page.navigate", {"url": url},
-                            session["msg_id"])
+                            session["msg_id"], session=session)
             session["msg_id"] += 1
             if "error" in nav:
                 err = nav.get("error", {})
                 err_msg = err.get("message", "unknown") if isinstance(err, dict) else str(err)
                 return "[ERROR] Navigation to " + url + " failed: " + err_msg
-            _wait_for_load(session["ws"], timeout=15)
+            _wait_for_load(session["ws"], timeout=15, session=session)
 
         elif action == "screenshot":
             shot = _browser_screenshot(session, label=browser_id)
@@ -5774,8 +5986,15 @@ def browser(
                 content = _browser_extract_markdown(session, selector)
             if len(content) > max_chars:
                 content = content[:max_chars]
+
+            # Drain any CDP events captured during page load
+            _drain_cdp_events(session["ws"], session, max_wait=0.1)
+            cdp_events_text = _format_cdp_events(session.get("cdp_events", []))
+
             lines.append("\n--- page (markdown) ---\n" + content)
             lines.append(_browser_content_note(ready))
+            if cdp_events_text:
+                lines.append(cdp_events_text)
             if extract_html:
                 html_text = _browser_extract_html(session, selector)
                 lines.append("\n--- page html ---\n" + html_text)
@@ -5789,7 +6008,7 @@ def browser(
                 return ("[ERROR] browser(action='act') requires an actions list "
                         "(click/input/wait/scroll/press/select/evaluate).")
             ok, msg, mid, action_results = _perform_actions(
-                session["ws"], actions, session["msg_id"])
+                session["ws"], actions, session["msg_id"], session=session)
             session["msg_id"] = mid
             if not ok:
                 return "[ERROR] Action failed: " + msg
@@ -5813,10 +6032,16 @@ def browser(
         html_text = ""
         if extract_html:
             html_text = _browser_extract_html(session, selector)
+
+        # Drain any CDP events captured during page load/actions
+        _drain_cdp_events(session["ws"], session, max_wait=0.1)
+        cdp_events_text = _format_cdp_events(session.get("cdp_events", []))
+
         return (_browser_header(session, shot)
                 + "\n--- page (markdown) ---\n" + content
                 + ("\n--- page html ---\n" + html_text if extract_html else "")
                 + (_format_action_results(action_results) if action_results else "")
+                + (("\n" + cdp_events_text) if cdp_events_text else "")
                 + _browser_content_note(ready))
 
     return ("[ERROR] Unknown browser action '" + str(action) + "'. "
@@ -5877,7 +6102,7 @@ def browse_web(url: str, selector: str = "", max_chars: int = 12000,
         action_results: list[str] = []
         if actions:
             ok, msg, mid, action_results = _perform_actions(
-                session["ws"], actions, session["msg_id"])
+                session["ws"], actions, session["msg_id"], session=session)
             session["msg_id"] = mid
             if not ok:
                 return f"[ERROR] Action failed: {msg}"
@@ -5901,6 +6126,10 @@ def browse_web(url: str, selector: str = "", max_chars: int = 12000,
         if extract_html:
             html_text = _browser_extract_html(session, selector)
 
+        # Drain any remaining CDP events and format them
+        _drain_cdp_events(session["ws"], session, max_wait=0.1)
+        cdp_events_text = _format_cdp_events(session.get("cdp_events", []))
+
         header = f"[{session.get('title') or url}] {session.get('url') or url}"
         if shot:
             header += (f"\n[Screenshot saved to {shot} — attached to this "
@@ -5910,6 +6139,8 @@ def browse_web(url: str, selector: str = "", max_chars: int = 12000,
             out += f"\n--- page html ---\n{html_text}"
         if action_results:
             out += _format_action_results(action_results)
+        if cdp_events_text:
+            out += "\n" + cdp_events_text
         out += _browser_content_note(ready)
         return out
     except Exception as exc:
@@ -7797,7 +8028,10 @@ def _speak_blocking(text: str, debug: bool = False) -> str:
             # Publishing happens only after the final chunk has played.  Early
             # returns and interruptions discard this capture, preserving the
             # previous complete reply instead of caching a partial one.
-            utterance.commit()
+            if utterance.commit():
+                # The RAM cache now holds exactly this text, so
+                # /speaklatest can tell a fresh cache from a stale one.
+                _speech.note_spoken_text(text)
         return "OK"
     except KeyboardInterrupt:
         return "Interrupted"
@@ -7805,13 +8039,19 @@ def _speak_blocking(text: str, debug: bool = False) -> str:
         return f"[EXCEPTION] {e}"
 
 
-def speak(text: str, block: bool = False) -> None:
+def speak(text: str, block: bool = False) -> str | None:
+    """Speak ``text``; a blocking call returns the playback status string.
+
+    The status is ``"OK"`` on success, ``"Interrupted"`` on Ctrl+C, and an
+    ``[ERROR] …``/``[EXCEPTION] …`` message on failure.  The non-blocking
+    form returns ``None`` immediately.
+    """
     global _speak_thread
     if block:
-        _speak_blocking(text)
-    else:
-        _speak_thread = threading.Thread(target=_speak_blocking, args=(text,), daemon=True)
-        _speak_thread.start()
+        return _speak_blocking(text)
+    _speak_thread = threading.Thread(target=_speak_blocking, args=(text,), daemon=True)
+    _speak_thread.start()
+    return None
 
 
 def sleep_mode() -> str:
@@ -10288,6 +10528,69 @@ def make_decision(question: str, options: list[str] | None = None,
 
     return {"answer": "", "why": "every decision route failed",
             "model": "none", "confidence": 0.0}
+
+
+# ── CONVERSATION NAMING ───────────────────────────────────────────────────────
+#
+# The web interface titles a fresh conversation with the user's question and
+# then, once the first reply is saved, asks one small fast model for a real
+# phrase.  The rotation lives in core.models.NAMING_MODEL_SLOTS: cheapest and
+# fastest provider first, walked sequentially — a missing key, a provider
+# error or an unusable reply falls through to the next route, and when no
+# route answers the caller keeps the question-as-title default.
+
+_TITLE_WRAP_CHARS = "`*\"'\u201c\u201d\u2018\u2019\u00ab\u00bb "
+
+
+def _clean_title_suggestion(raw: str, max_length: int = 48) -> str:
+    """Reduce a model's reply to a single-line short title phrase.
+
+    Strips wrapping quotes/markup and "Title:"-style prefixes, collapses
+    whitespace, and cuts at a word boundary.  Returns "" when nothing
+    usable remains — never a fabricated placeholder.
+    """
+    text = " ".join(str(raw or "").split())
+    text = re.sub(r"^\s*(?:here(?:'s| is)? (?:a )?)?title\s*:\s*",
+                  "", text, flags=re.IGNORECASE)
+    text = text.strip(_TITLE_WRAP_CHARS)
+    if len(text) > max_length:
+        text = text[:max_length].rsplit(" ", 1)[0]
+    return text.strip(_TITLE_WRAP_CHARS).rstrip(".!?,;:…")
+
+
+def suggest_conversation_title(question: str, answer_preview: str) -> str | None:
+    """Ask the naming chain for one short phrase that names a conversation.
+
+    Walks ``core.models.NAMING_MODEL_SLOTS`` in order (cheapest and fastest
+    first) and returns the first usable phrase, or ``None`` when every
+    route is unavailable — the caller then keeps the existing title.
+    """
+    from core.models import NAMING_MODEL_SLOTS
+
+    question_text = " ".join(str(question or "").split())
+    if not question_text:
+        return None
+    answer_text = " ".join(str(answer_preview or "").split())[:200] or "(no answer text)"
+    messages = [
+        {"role": "system", "content": (
+            "You name chat conversations. Answer with one short title phrase "
+            "of at most five words. No quotes, no trailing punctuation, no explanation.")},
+        {"role": "user", "content": (
+            "Here is the question:\n"
+            f"{question_text[:400]}\n\n"
+            "Here are the first words of the answer:\n"
+            f"{answer_text}\n\n"
+            "Suggest one small phrase to name this conversation.")},
+    ]
+    for slot in NAMING_MODEL_SLOTS:
+        content, _model = _decision_call_chat(
+            slot, messages, slot.get("max_tokens") or 64, slot.get("timeout", 8.0))
+        if not content:
+            continue
+        title = _clean_title_suggestion(content)
+        if title:
+            return title
+    return None
 
 
 # ── USER INTERACTION TOOLS ────────────────────────────────────────────────────

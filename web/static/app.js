@@ -50,6 +50,8 @@ class OrionApp extends HTMLElement {
   #remoteAttachments = false;
   #maxUploadBytes = 10 * 1024 * 1024;
   #noticeTimer = null;
+  #titleAnim = null;
+  #titleAnimToken = 0;
   #deviceRoots = [];
   #remoteFiles = [];
   #liveSocket = null;
@@ -593,6 +595,18 @@ class OrionApp extends HTMLElement {
     this.#activitySyncing = true;
     const previous = this.#state.sessions;
     try {
+      // While a title animation is erasing/typing, snapshots already carry
+      // the new server-side title. Keep the old one until the animation
+      // commits, or the final name would flash over the letters mid-flight.
+      if (this.#titleAnim) {
+        payload = {
+          ...payload,
+          sessions: (payload.sessions || []).map((session) =>
+            session.id === this.#titleAnim.sessionId
+              ? { ...session, title: this.#titleAnim.from }
+              : session),
+        };
+      }
       this.#serverActive = new Set(payload.active_sessions || []);
       for (const item of payload.active || []) {
         if (item.cancelling) this.#stoppingSessions.add(item.session_id);
@@ -789,6 +803,12 @@ class OrionApp extends HTMLElement {
     const sessionId = payload.session_id;
     const event = payload.event;
     if (!sessionId || !event?.type) return;
+    if (event.type === "title") {
+      // Idempotent (title comparison inside), so unlike stream events it
+      // applies even while this device's own SSE run is still active.
+      this.#applyTitleEvent(sessionId, event);
+      return;
+    }
     const viewing = this.#state.active?.id === sessionId;
     const run = this.#runs.get(sessionId);
     if (run && !run.remote && payload.run_id !== undefined) {
@@ -1601,6 +1621,7 @@ class OrionApp extends HTMLElement {
 
   #updateSession(session) {
     const index = this.#state.sessions.findIndex((item) => item.id === session.id);
+    const previousTitle = index >= 0 ? this.#state.sessions[index].title : null;
     if (index >= 0) this.#state.sessions[index] = { ...this.#state.sessions[index], ...session };
     else this.#state.sessions.push(session);
     this.#state.sessions = sortedSessions(this.#state.sessions);
@@ -1610,6 +1631,101 @@ class OrionApp extends HTMLElement {
       this.#renderHeader();
     }
     this.#renderSessions();
+    // A title arriving from anywhere other than the running animation
+    // (a manual rename, a rename from another device) supersedes it.
+    if (
+      previousTitle && session.title && session.title !== previousTitle
+      && this.#titleAnim && this.#titleAnim.target !== session.title
+    ) {
+      this.#cancelTitleAnimation();
+    }
+  }
+
+  #cancelTitleAnimation() {
+    const anim = this.#titleAnim;
+    this.#titleAnim = null;
+    if (anim?.timer) clearInterval(anim.timer);
+    if (anim) this.#setTitleCaret(anim.sessionId, false);
+  }
+
+  #setTitleCaret(sessionId, on) {
+    const header = this.#elements["conversation-title"];
+    if (header && this.#state.active?.id === sessionId) {
+      header.classList.toggle("title-typing", on);
+    }
+    document.querySelectorAll(
+      `[data-session-id="${CSS.escape(sessionId)}"] .session-title`)
+      .forEach((el) => el.classList.toggle("title-typing", on));
+  }
+
+  #applyTitleEvent(sessionId, event) {
+    const title = String(event.title || "").trim();
+    if (!title) return;
+    const anim = this.#titleAnim;
+    if (anim && anim.sessionId === sessionId && anim.target === title) return;
+    const known = this.#state.sessions.find((session) => session.id === sessionId);
+    if (!known) {
+      // Unknown chat (list still loading, other filters): just merge the page.
+      if (event.session) this.#updateSession(event.session);
+      return;
+    }
+    if (known.title === title) return;
+    const previous = known.title;
+    // Refresh message counts/preview now, but keep rendering the old title
+    // so the animation below is the first place the new name appears.
+    if (event.session) this.#updateSession({ ...event.session, title: previous });
+    this.#animateTitle(sessionId, previous, title);
+  }
+
+  #animateTitle(sessionId, fromTitle, targetTitle) {
+    this.#cancelTitleAnimation();
+    // The reduced-motion contract elsewhere in this file: same outcome, no
+    // character-by-character performance.
+    if (matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      this.#updateSession({ id: sessionId, title: targetTitle });
+      return;
+    }
+    const token = ++this.#titleAnimToken;
+    const header = this.#elements["conversation-title"];
+    const activeHere = () => this.#state.active?.id === sessionId;
+    const rowTitles = () => document.querySelectorAll(
+      `[data-session-id="${CSS.escape(sessionId)}"] .session-title`);
+    const paint = (text) => {
+      if (activeHere()) {
+        header.textContent = text;
+        header.classList.add("title-typing");
+      }
+      rowTitles().forEach((row) => {
+        row.textContent = text;
+        row.classList.add("title-typing");
+      });
+    };
+    const finish = () => {
+      if (this.#titleAnim?.token === token) this.#titleAnim = null;
+      clearInterval(timer);
+      this.#setTitleCaret(sessionId, false);
+      this.#updateSession({ id: sessionId, title: targetTitle });
+    };
+    // Backspace the placeholder away, pause, then type the suggested name.
+    let phase = "erase";
+    let pos = fromTitle.length;
+    let pause = 9;  // ticks of hold between erase and type (~220 ms)
+    const timer = setInterval(() => {
+      if (this.#titleAnim?.token !== token) {
+        clearInterval(timer);
+        return;
+      }
+      if (phase === "erase") {
+        paint(fromTitle.slice(0, Math.max(0, --pos)));
+        if (pos <= 0) phase = "pause";
+      } else if (phase === "pause") {
+        if (--pause <= 0) phase = "type";
+      } else {
+        paint(targetTitle.slice(0, ++pos));
+        if (pos >= targetTitle.length) finish();
+      }
+    }, 24);
+    this.#titleAnim = { token, timer, sessionId, from: fromTitle, target: targetTitle };
   }
 
   #syncSlashMenu() {
@@ -2216,6 +2332,8 @@ class OrionApp extends HTMLElement {
           }
           this.#renderSessions();
           this.#browserNotification(sessionId, event.message);
+        } else if (event.type === "title") {
+          this.#applyTitleEvent(sessionId, event);
         } else if (event.type === "cancelled") {
           this.#dismissAsks(sessionId);
           run.cancelled = true;

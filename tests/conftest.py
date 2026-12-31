@@ -85,3 +85,22 @@ def _fast_browser_settle(monkeypatch):
 
     monkeypatch.setattr(tools, "_BROWSER_CONTENT_SETTLE", 0.05)
     monkeypatch.setattr(tools, "_BROWSER_CONTENT_POLL", 0.01)
+
+
+@pytest.fixture(autouse=True)
+def _offline_naming_route(monkeypatch):
+    """Unit tests must never call the conversation-naming providers.
+
+    Any web test that saves a session's *first* reply starts the background
+    naming thread (web/server.py), which walks ``NAMING_MODEL_SLOTS`` — real
+    provider keys and real network from an ordinary unit test.  The chat
+    caller behind that walk is stubbed here to answer nothing, so the
+    fallback (keep the question as the title) runs everywhere; the naming
+    tests patch ``_decision_call_chat`` or ``suggest_conversation_title``
+    themselves, overriding this stub for the duration of the test.
+    """
+    from core import tools
+
+    monkeypatch.setattr(
+        tools, "_decision_call_chat",
+        lambda slot, messages, max_tokens, timeout: (None, slot["name"]))

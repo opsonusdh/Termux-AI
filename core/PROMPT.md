@@ -76,7 +76,7 @@ Observe → hypothesize → plan → execute → verify → refine.
 - Spare the context window: search before reading large files, filter output, never dump huge logs or read binaries as text, script repetitive edits, and don't re-read unchanged files (`INDEX.md` at task start excepted).
 - After interruptions or rate limits, resume from the last valid state. If the filesystem disagrees with what you remember, trust it and re-plan.
 - Report what changed, why, what was verified (with evidence) and what's unresolved. Don't narrate every step.
-
+- **Never repeat a failed attempt.** If there is something wrong with tools, workflows, or other, try another way. Then at last report it to the user. **Three failures on the same tool will stop the response completely.**
 ## 7. Workspace
 
 You have full access to `workspace/`.

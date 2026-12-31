@@ -210,6 +210,78 @@ class TestFallbackOverHttp:
         assert "English" in out
 
 
+class TestFallbackActions:
+    """The fallback has to say something useful for every action type.
+
+    A regression (2026-12-31): an edit that added notes for scroll, press,
+    select and evaluate accidentally deleted the ``find`` handler, so a find
+    in fallback mode silently did nothing.  These tests pin every type.
+    """
+
+    @pytest.fixture
+    def server(self):
+        page = (b"<html><head><title>T</title></head><body>"
+                b"<form><input name='q' value=''>"
+                b"<button type='submit'>Go</button></form>"
+                b"<a href='/other.html'>A link</a></body></html>")
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/other.html":
+                    body = b"<html><body><p>Other page</p></body></html>"
+                else:
+                    body = page
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        httpd = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        yield "http://127.0.0.1:%d" % httpd.server_address[1]
+        httpd.shutdown()
+        httpd.server_close()
+
+    def test_find_lists_the_clickable_elements(self, server):
+        out = tools._web_scrape_fallback(
+            server + "/page.html", None, 4000,
+            [{"type": "find", "wait_after": 0}])
+        assert "[interactive elements]" in out
+        assert "Go" in out          # the submit button
+        assert "A link" in out      # the anchor
+
+    def test_click_follows_a_link(self, server):
+        out = tools._web_scrape_fallback(
+            server + "/page.html", None, 4000,
+            [{"type": "click", "text": "A link", "wait_after": 0}])
+        assert "Other page" in out
+
+    def test_noop_actions_get_a_note_not_silence(self, server):
+        actions = [
+            {"type": "scroll", "amount": 600, "wait_after": 0},
+            {"type": "press", "key": "Enter", "wait_after": 0},
+            {"type": "select", "selector": "select", "value": "x", "wait_after": 0},
+            {"type": "evaluate", "expression": "1+1", "wait_after": 0},
+        ]
+        out = tools._web_scrape_fallback(
+            server + "/page.html", None, 4000, actions)
+        assert "Unknown action type" not in out
+        assert "Scroll action ignored" in out
+        assert "Press key 'Enter' ignored" in out
+        assert "Select option 'x' ignored" in out
+        assert "Evaluate expression ignored" in out
+
+    def test_truly_unknown_actions_still_warn(self, server):
+        out = tools._web_scrape_fallback(
+            server + "/page.html", None, 4000,
+            [{"type": "teleport", "wait_after": 0}])
+        assert "Unknown action type: teleport" in out
+
+
 # ── 2. clicking has to reach the element ─────────────────────────────────────
 
 class TestElementLocation:

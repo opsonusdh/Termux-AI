@@ -706,3 +706,75 @@ def test_edge_stream_is_teed_to_mpv_and_ram_for_identical_replay(monkeypatch):
     assert edge_calls == []  # no synthesis, even locally
     assert len(players) == 1
     assert bytes(players[0][0].input.data) == payload
+
+
+# ------------------------------- spoken-text tracking for on-demand /speaklatest
+
+def test_commit_reports_whether_a_generation_was_published(monkeypatch):
+    monkeypatch.setattr(speech, "_LATEST_SPEECH_TEXT", "")
+    with speech.capture_latest_utterance() as utterance:
+        # An empty capture must not publish anything.
+        assert utterance.commit() is False
+    assert not speech.has_latest_speech()
+
+    slot = make_nvidia_slot()
+    monkeypatch.setattr(speech.subprocess, "Popen", lambda *a, **k: FakePlayer())
+    with speech.capture_latest_utterance() as utterance:
+        assert speech._play_audio_response(
+            FakeResponse(200, chunks=[b"audio-bytes"]), slot).played
+        assert utterance.commit() is True
+    assert speech.has_latest_speech()
+
+
+def test_spoken_text_is_recorded_only_after_a_successful_generation(
+        monkeypatch):
+    monkeypatch.setattr(speech, "_LATEST_SPEECH_TEXT", "older reply")
+    monkeypatch.setattr(speech, "_LATEST_SPEECH", ())
+    monkeypatch.setattr(tools.app_config, "load_config", lambda: {
+        "speech_provider": "auto",
+        "edge_tts_voice": "en-GB-SoniaNeural",
+    })
+
+    # A failed generation keeps the previously recorded text.
+    monkeypatch.setattr(
+        speech, "play_speech",
+        lambda text: speech.SpeechResult(False, True, "cloud unavailable"))
+    monkeypatch.setattr(
+        tools, "_speak_edge",
+        lambda text, voice: "[ERROR] edge-tts missing")
+    assert tools._speak_blocking("failed reply") != "OK"
+    assert speech.latest_spoken_text() == "older reply"
+    assert not speech.has_latest_speech()
+
+    # A successful generation records exactly the reply it spoke.
+    def fake_play(text):
+        # Played audio is normally teed into the active capture; mirror that.
+        speech._capture_audio(b"audio-bytes", {"provider_id": "p", "name": "m"})
+        return speech.SpeechResult(True, False)
+
+    monkeypatch.setattr(speech, "play_speech", fake_play)
+    monkeypatch.setattr(
+        tools, "_speak_edge",
+        lambda text, voice: pytest.fail("cloud success must not reach Edge"))
+    assert tools.speak("fresh spoken reply", block=True) == "OK"
+    assert speech.latest_spoken_text() == "fresh spoken reply"
+    assert speech.has_latest_speech()
+
+
+def test_speak_non_blocking_returns_none_without_recording(monkeypatch):
+    monkeypatch.setattr(speech, "_LATEST_SPEECH_TEXT", "")
+    monkeypatch.setattr(tools.app_config, "load_config", lambda: {
+        "speech_provider": "auto",
+        "edge_tts_voice": "en-GB-SoniaNeural",
+    })
+
+    class _LazyThread:
+        def __init__(self, *args, **kwargs):
+            self.started = False
+
+        def start(self):
+            self.started = True
+
+    monkeypatch.setattr(tools.threading, "Thread", _LazyThread)
+    assert tools.speak("hello", block=False) is None
+    assert speech.latest_spoken_text() == ""

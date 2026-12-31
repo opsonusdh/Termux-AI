@@ -39,6 +39,24 @@ from core import models as models_mod  # noqa: E402
 from core import tools as tools_mod  # noqa: E402
 
 
+_REAL_DECISION_CALL_CHAT = tools_mod._decision_call_chat
+
+
+@pytest.fixture(autouse=True)
+def _real_decision_call_chat(monkeypatch):
+    """This module exercises the real chat caller through a faked OpenAI.
+
+    The suite-wide offline naming stub (tests/conftest.py
+    ``_offline_naming_route``) shadows ``tools._decision_call_chat`` for
+    every test so a web test can never reach a real provider.  That guard
+    is right everywhere except here: these tests assert on the request the
+    real caller sends, so the un-patched function — captured at import
+    time, before any fixture has run — is put back for this module's tests.
+    """
+    monkeypatch.setattr(tools_mod, "_decision_call_chat",
+                        _REAL_DECISION_CALL_CHAT)
+
+
 def _typed_slot(*types, name="fake/typed-decision-model"):
     """A decisions route that implements the given question types."""
     return {

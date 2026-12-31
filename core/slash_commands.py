@@ -37,7 +37,7 @@ TERMINAL_SLASH_COMMANDS = SLASH_COMMANDS + (
     {
         "name": "speaklatest",
         "usage": "/speaklatest",
-        "description": "Replay the latest completely spoken reply from RAM.",
+        "description": "Speak the latest reply: replay it from RAM when cached, or synthesize it on demand.",
         "aliases": [],
     },
 )
